@@ -2,9 +2,9 @@ package service
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/fabrica-net/xnet"
 	"github.com/go-pantheon/fabrica-util/errors"
@@ -24,27 +24,26 @@ import (
 type TunnelService struct {
 	intrav1.UnimplementedTunnelServiceServer
 
-	log *log.Helper
+	log *slog.Logger
 	mgr *core.Manager
 	svc *service.PlayerServices
 }
 
-func NewTunnelService(logger log.Logger, mgr *core.Manager, svc *service.PlayerServices) intrav1.TunnelServiceServer {
+func NewTunnelService(logger *slog.Logger, mgr *core.Manager, svc *service.PlayerServices) intrav1.TunnelServiceServer {
 	return &TunnelService{
-		log: log.NewHelper(log.With(logger, "module", "player/intra/tunnel")),
+		log: logger.With("module", "player/intra/tunnel"),
 		mgr: mgr,
 		svc: svc,
 	}
 }
 
 func (s *TunnelService) Tunnel(stream intrav1.TunnelService_TunnelServer) (err error) {
+	ctx := xcontext.TransferToServerContext(stream.Context())
 	defer func() {
 		if err != nil {
-			s.log.Errorf("tunnel error: %+v", err)
+			s.log.ErrorContext(ctx, "tunnel error", "error", err)
 		}
 	}()
-
-	ctx := xcontext.TransferToServerContext(stream.Context())
 
 	if !life.IsGateContext(ctx) {
 		return errors.Errorf("must be called by Gateway. status=%d", xcontext.Status(ctx))

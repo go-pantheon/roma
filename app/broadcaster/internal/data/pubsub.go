@@ -2,8 +2,8 @@ package data
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -16,13 +16,13 @@ type PubSubMessage struct {
 
 type PubSubManager struct {
 	redis  redis.UniversalClient
-	logger *log.Helper
+	logger *slog.Logger
 }
 
-func NewPubSubManager(rdb redis.UniversalClient, logger log.Logger) *PubSubManager {
+func NewPubSubManager(rdb redis.UniversalClient, logger *slog.Logger) *PubSubManager {
 	return &PubSubManager{
 		redis:  rdb,
-		logger: log.NewHelper(logger),
+		logger: logger,
 	}
 }
 

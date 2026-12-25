@@ -10,7 +10,7 @@ import (
 
 func (do *StorageDomain) Cost(ctx core.Context, toCosts *gamedata.Costs) (err error) {
 	if err = do.Recover(ctx); err != nil {
-		do.log.WithContext(ctx).Errorf("recover failed before cost. uid=%d %+v", ctx.UID(), err)
+		do.log.ErrorContext(ctx, "recover failed before cost", "uid", ctx.UID(), "error", err)
 	}
 
 	if err = do.CanCost(ctx, toCosts); err != nil {

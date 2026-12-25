@@ -53,7 +53,7 @@ func WithSilent(silent bool) WithAddArg {
 
 func (do *StorageDomain) Add(ctx core.Context, opts ...WithAddArg) error {
 	if err := do.Recover(ctx); err != nil {
-		do.log.WithContext(ctx).Errorf("recover failed before add. uid=%d %+v", ctx.UID(), err)
+		do.log.ErrorContext(ctx, "recover failed before add", "uid", ctx.UID(), "error", err)
 	}
 
 	arg := &addArg{}

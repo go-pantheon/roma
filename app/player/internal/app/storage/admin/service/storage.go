@@ -2,8 +2,8 @@ package service
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/roma/app/player/internal/app/storage/admin/biz"
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	adminv1 "github.com/go-pantheon/roma/gen/api/server/player/admin/storage/v1"
@@ -14,12 +14,12 @@ type StorageAdmin struct {
 
 	mgr *core.Manager
 	uc  *biz.StorageUseCase
-	log *log.Helper
+	log *slog.Logger
 }
 
-func NewStorageAdmin(logger log.Logger, mgr *core.Manager, uc *biz.StorageUseCase) adminv1.StorageAdminServer {
+func NewStorageAdmin(logger *slog.Logger, mgr *core.Manager, uc *biz.StorageUseCase) adminv1.StorageAdminServer {
 	return &StorageAdmin{
-		log: log.NewHelper(log.With(logger, "module", "player/storage/admin/service")),
+		log: logger.With("module", "player/storage/admin/service"),
 		mgr: mgr,
 		uc:  uc,
 	}

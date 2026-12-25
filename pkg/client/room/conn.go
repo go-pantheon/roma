@@ -1,8 +1,9 @@
 package room
 
 import (
-	"github.com/go-kratos/kratos/v2/log"
-	"github.com/go-kratos/kratos/v2/registry"
+	"log/slog"
+
+	"github.com/go-kratos/kratos/v3/registry"
 	"github.com/go-pantheon/fabrica-kit/router/balancer"
 	"github.com/go-pantheon/fabrica-kit/router/conn"
 	"github.com/go-pantheon/fabrica-kit/router/routetable"
@@ -18,7 +19,7 @@ type Conn struct {
 	*conn.Conn
 }
 
-func NewConn(logger log.Logger, rt *RouteTable, r registry.Discovery) (*Conn, error) {
+func NewConn(logger *slog.Logger, rt *RouteTable, r registry.Discovery) (*Conn, error) {
 	conn, err := conn.NewConn(serviceName, balancer.TypeReader, logger, rt, r)
 	if err != nil {
 		return nil, err

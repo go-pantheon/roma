@@ -1,9 +1,10 @@
 package registry
 
 import (
-	"github.com/go-kratos/kratos/v2/log"
-	"github.com/go-kratos/kratos/v2/transport/grpc"
-	"github.com/go-kratos/kratos/v2/transport/http"
+	"log/slog"
+
+	"github.com/go-kratos/kratos/v3/transport/grpc"
+	"github.com/go-kratos/kratos/v3/transport/http"
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
 )
 
@@ -19,10 +20,10 @@ func NewDevRegistrar(svc climsg.DevServiceServer) *DevRegistrar {
 
 func (r *DevRegistrar) GrpcRegister(s *grpc.Server) {
 	climsg.RegisterDevServiceServer(s, r.svc)
-	log.Infof("Register dev gRPC service")
+	slog.Info("Register dev gRPC service")
 }
 
 func (r *DevRegistrar) HttpRegister(s *http.Server) {
 	climsg.RegisterDevServiceHTTPServer(s, r.svc)
-	log.Infof("Register dev HTTP service")
+	slog.Info("Register dev HTTP service")
 }

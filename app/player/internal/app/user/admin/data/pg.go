@@ -3,9 +3,9 @@ package data
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-util/data/db/pg"
 	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/admin/domain"
@@ -21,14 +21,14 @@ const (
 var _ domain.UserRepo = (*userPostgresRepo)(nil)
 
 type userPostgresRepo struct {
-	log  *log.Helper
+	log  *slog.Logger
 	data *pg.DB
 }
 
-func NewUserPostgresRepo(data *pg.DB, logger log.Logger) (domain.UserRepo, error) {
+func NewUserPostgresRepo(data *pg.DB, logger *slog.Logger) (domain.UserRepo, error) {
 	r := &userPostgresRepo{
 		data: data,
-		log:  log.NewHelper(log.With(logger, "module", "player/user/gate/data")),
+		log:  logger.With("module", "player/user/gate/data"),
 	}
 
 	return r, nil

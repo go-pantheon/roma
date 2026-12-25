@@ -2,8 +2,8 @@ package domain
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 )
@@ -14,14 +14,14 @@ type UserRepo interface {
 }
 
 type UserDomain struct {
-	log  *log.Helper
+	log  *slog.Logger
 	repo UserRepo
 }
 
-func NewUserDomain(pr UserRepo, logger log.Logger) *UserDomain {
+func NewUserDomain(pr UserRepo, logger *slog.Logger) *UserDomain {
 	return &UserDomain{
 		repo: pr,
-		log:  log.NewHelper(log.With(logger, "module", "player/user/admin/domain")),
+		log:  logger.With("module", "player/user/admin/domain"),
 	}
 }
 

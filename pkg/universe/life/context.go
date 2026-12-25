@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/metadata"
+	"github.com/go-kratos/kratos/v3/metadata"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 )
 

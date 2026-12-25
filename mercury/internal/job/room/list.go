@@ -8,16 +8,16 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func NewGmList() *job.Job {
+func NewRoomList() *job.Job {
 	j := &job.Job{
-		T: job.TypeDev,
+		T: job.TypeRoom,
 	}
 
-	j.Tasks = append(j.Tasks, room.NewRoomListTask(&climsg.CSRoomList{}, assertGmList))
+	j.Tasks = append(j.Tasks, room.NewRoomListTask(&climsg.CSRoomList{}, assertRoomList))
 
 	return j
 }
 
-func assertGmList(ctx core.Worker, cs, sc proto.Message) (err error) {
+func assertRoomList(ctx core.Worker, cs, sc proto.Message) (err error) {
 	return nil
 }

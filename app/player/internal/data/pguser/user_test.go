@@ -44,7 +44,7 @@ func (m *mockPgxRow) Scan(dest ...any) error {
 
 func convertAssign(dest, src any) error {
 	destVal := reflect.ValueOf(dest)
-	if destVal.Kind() != reflect.Ptr {
+	if destVal.Kind() != reflect.Pointer {
 		return errors.New("destination not a pointer")
 	}
 

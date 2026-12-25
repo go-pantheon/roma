@@ -14,11 +14,11 @@ const poolTemplate = `
 package {{ .Package }}
 
 import (
+	{{- if .HasOneof }}
+	"fmt"
+	"log/slog"
+	{{- end }}
 	"sync"
-
-	{{ if .HasOneof }}
-		"github.com/go-kratos/kratos/v2/log"
-	{{ end }}
 )
 
 var (
@@ -60,7 +60,7 @@ func (pool *{{ .Name | ToLowerCamel }}Pool) Put(p *{{ .Name }}) {
 			    {{ $msgName | ToLowerCamel }}{{ .Name | ToUpperCamel }}Pool.put(p.Module.(*{{ $msgName }}_{{ .Name | ToUpperCamel }}))
 				{{- end }}
 				default:
-					log.Errorf("{{ $msgName }} put invalid type: %T", p.{{ .Name | ToUpperCamel }})
+					slog.Error("{{ $msgName }} put invalid type", "type", fmt.Sprintf("%T", p.{{ .Name | ToUpperCamel }}))
 			  }
 			}
 		{{- else if .IsMap }}

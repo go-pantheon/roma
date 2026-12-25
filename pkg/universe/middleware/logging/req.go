@@ -2,9 +2,8 @@ package logging
 
 import (
 	"context"
-	"fmt"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/fabrica-net/xnet"
@@ -13,7 +12,7 @@ import (
 	jsoniter "github.com/json-iterator/go"
 )
 
-func Req(ctx context.Context, log *log.Helper, p xnet.TunnelMessage, filter func(mod, seq int32) bool) {
+func Req(ctx context.Context, logger *slog.Logger, p xnet.TunnelMessage, filter func(mod, seq int32) bool) {
 	if !profile.IsDev() {
 		return
 	}
@@ -39,11 +38,12 @@ func Req(ctx context.Context, log *log.Helper, p xnet.TunnelMessage, filter func
 		err = errors.Join(err, jsonerr)
 	}
 
-	msg := fmt.Sprintf("[REQU] uid=%d i=%d seq=<%d-%d> oid=%d", xcontext.UIDOrZero(ctx), p.GetIndex(), mod, seq, p.GetObj())
+	msg := "[REQU]"
+	logger = logger.With("uid", xcontext.UIDOrZero(ctx), "index", p.GetIndex(), "mod", mod, "seq", seq, "oid", p.GetObj())
 
 	if err != nil {
-		log.WithContext(ctx).Debugf("%s err=%s", msg, err.Error())
+		logger.DebugContext(ctx, msg, "error", err)
 	} else {
-		log.WithContext(ctx).Debugf("%s body=%s", msg, str)
+		logger.DebugContext(ctx, msg, "body", str)
 	}
 }

@@ -3,9 +3,9 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/biz"
@@ -17,13 +17,13 @@ import (
 type RechargeAdmin struct {
 	adminv1.UnimplementedRechargeAdminServer
 
-	log *log.Helper
+	log *slog.Logger
 	uc  *biz.RechargeUseCase
 }
 
-func NewRechargeAdmin(logger log.Logger, uc *biz.RechargeUseCase) adminv1.RechargeAdminServer {
+func NewRechargeAdmin(logger *slog.Logger, uc *biz.RechargeUseCase) adminv1.RechargeAdminServer {
 	return &RechargeAdmin{
-		log: log.NewHelper(log.With(logger, "module", "player/recharge/admin/service")),
+		log: logger.With("module", "player/recharge/admin/service"),
 		uc:  uc,
 	}
 }
@@ -47,7 +47,7 @@ func (s *RechargeAdmin) GetOrderList(ctx context.Context, req *adminv1.GetOrderL
 	for _, p := range protos {
 		u, err := toOrderProto(p)
 		if err != nil {
-			s.log.WithContext(ctx).Errorf("proto to order proto failed. %+v", err)
+			s.log.ErrorContext(ctx, "proto to order proto failed", "error", err)
 			continue
 		}
 

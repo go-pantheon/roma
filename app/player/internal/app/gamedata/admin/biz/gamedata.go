@@ -2,20 +2,20 @@ package biz
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	"github.com/go-pantheon/roma/gamedata"
 	adminv1 "github.com/go-pantheon/roma/gen/api/server/player/admin/gamedata/v1"
 )
 
 type GamedataUseCase struct {
-	log *log.Helper
+	log *slog.Logger
 }
 
-func NewGamedataUseCase(mgr *core.Manager, logger log.Logger) *GamedataUseCase {
+func NewGamedataUseCase(mgr *core.Manager, logger *slog.Logger) *GamedataUseCase {
 	uc := &GamedataUseCase{
-		log: log.NewHelper(log.With(logger, "module", "player/gamedata/admin/biz")),
+		log: logger.With("module", "player/gamedata/admin/biz"),
 	}
 
 	return uc

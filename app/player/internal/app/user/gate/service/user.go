@@ -2,8 +2,8 @@ package service
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/biz"
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
@@ -11,14 +11,14 @@ import (
 
 type UserService struct {
 	climsg.UnimplementedUserServiceServer
-	log *log.Helper
+	log *slog.Logger
 
 	uc *biz.UserUseCase
 }
 
-func NewUserService(logger log.Logger, uc *biz.UserUseCase) climsg.UserServiceServer {
+func NewUserService(logger *slog.Logger, uc *biz.UserUseCase) climsg.UserServiceServer {
 	return &UserService{
-		log: log.NewHelper(log.With(logger, "module", "player/user/gate/service")),
+		log: logger.With("module", "player/user/gate/service"),
 		uc:  uc,
 	}
 }

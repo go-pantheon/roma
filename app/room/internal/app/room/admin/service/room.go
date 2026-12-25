@@ -2,8 +2,8 @@ package service
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/roma/app/room/internal/app/room/admin/biz"
 	adminv1 "github.com/go-pantheon/roma/gen/api/server/room/admin/room/v1"
 )
@@ -11,13 +11,13 @@ import (
 type RoomAdmin struct {
 	adminv1.UnimplementedRoomAdminServer
 
-	log *log.Helper
+	log *slog.Logger
 	uc  *biz.RoomUseCase
 }
 
-func NewRoomAdmin(logger log.Logger, uc *biz.RoomUseCase) adminv1.RoomAdminServer {
+func NewRoomAdmin(logger *slog.Logger, uc *biz.RoomUseCase) adminv1.RoomAdminServer {
 	return &RoomAdmin{
-		log: log.NewHelper(log.With(logger, "module", "room/admin/service/room")),
+		log: logger.With("module", "room/admin/service/room"),
 		uc:  uc,
 	}
 }

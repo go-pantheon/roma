@@ -23,8 +23,8 @@ func TryNewRange(coords []uint64, values []int64) (*Range, error) {
 
 	ranges := make([]*Pair, len(coords)/2)
 
-	for i := range len(coords) / 2 {
-		r, err := TryNewPair(coords[i*2], coords[i*2+1], values[i])
+	for i, value := range values {
+		r, err := TryNewPair(coords[i*2], coords[i*2+1], value)
 		if err != nil {
 			return nil, errors.Wrap(err, "failed to create range")
 		}

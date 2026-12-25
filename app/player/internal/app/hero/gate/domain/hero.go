@@ -1,7 +1,8 @@
 package domain
 
 import (
-	"github.com/go-kratos/kratos/v2/log"
+	"log/slog"
+
 	"github.com/go-pantheon/roma/app/player/internal/app/hero/gate/domain/object"
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	"github.com/go-pantheon/roma/gamedata"
@@ -9,12 +10,12 @@ import (
 )
 
 type HeroDomain struct {
-	log *log.Helper
+	log *slog.Logger
 }
 
-func NewHeroDomain(logger log.Logger) *HeroDomain {
+func NewHeroDomain(logger *slog.Logger) *HeroDomain {
 	return &HeroDomain{
-		log: log.NewHelper(log.With(logger, "module", "player/hero/gate/domain")),
+		log: logger.With("module", "player/hero/gate/domain"),
 	}
 }
 

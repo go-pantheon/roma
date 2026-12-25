@@ -1,72 +1,91 @@
 package biz
 
 import (
-	"github.com/go-kratos/kratos/v2/log"
+	"context"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/domain"
-	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/domain/object"
-	"github.com/go-pantheon/roma/app/room/internal/core"
-	climsg "github.com/go-pantheon/roma/gen/api/client/message"
+	"github.com/go-pantheon/roma/app/room/internal/placement"
+	"github.com/go-pantheon/roma/pkg/space"
 )
 
 type RoomUseCase struct {
-	log *log.Helper
-	mgr *core.Manager
-	do  *domain.RoomDomain
+	directory domain.Directory
+	runtime   *space.Runtime
+	shard     placement.Shard
+	drain     func()
 }
 
-func NewRoomUseCase(mgr *core.Manager,
-	do *domain.RoomDomain,
-	logger log.Logger,
-) *RoomUseCase {
-	uc := &RoomUseCase{
-		log: log.NewHelper(log.With(logger, "module", "room/room/gate/biz")),
-		mgr: mgr,
-		do:  do,
+func NewRoomUseCase(repo domain.Directory, shard placement.Shard) (*RoomUseCase, func()) {
+	runtime := space.NewRuntime(repo, func(id int64, err error) {
+		slog.Error("room checkpoint failed, dropping provisional state", "id", id, "error", err)
+	})
+	drain := sync.OnceFunc(func() {
+		ctx := context.Background()
+		if err := runtime.Stop(ctx); err != nil {
+			slog.ErrorContext(ctx, "room drain incomplete", "error", err)
+		}
+	})
+	return &RoomUseCase{directory: repo, runtime: runtime, shard: shard, drain: drain}, drain
+}
+
+// Drain closes admission before deregistration. Wire also calls it on startup failure.
+func (uc *RoomUseCase) Drain() { uc.drain() }
+
+func (uc *RoomUseCase) identity(ctx context.Context, body int64) (int64, int64, error) {
+	uid, oid := xcontext.UIDOrZero(ctx), xcontext.OIDOrZero(ctx)
+	if uid <= 0 || !uc.shard.Owns(oid) || body != 0 && body != oid {
+		return 0, 0, space.ErrInvalid
 	}
-
-	mgr.RegisterOnCreatedEvent(uc.onCreated)
-	mgr.RegisterMinuteTick(uc.onMinuteTick)
-	mgr.RegisterSecondTick(uc.onSecondTick)
-
-	return uc
+	return uid, oid, nil
 }
 
-func (uc *RoomUseCase) onCreated(ctx core.Context) error {
-	uc.log.WithContext(ctx).Debugf("room is created. id=%d", ctx.OID())
-	return nil
+func (uc *RoomUseCase) Execute(ctx context.Context, c space.Command) (space.State, error) {
+	uid, oid, err := uc.identity(ctx, c.ID)
+	if err != nil {
+		return space.State{}, err
+	}
+	c.Actor, c.ID = uid, oid
+	return uc.runtime.Execute(ctx, c, time.Now().Unix())
 }
 
-func (uc *RoomUseCase) onMinuteTick(ctx core.Context) error {
-	uc.log.WithContext(ctx).Debugf("room on minute tick. id=%d", ctx.OID())
-	return nil
+func (uc *RoomUseCase) List(ctx context.Context, page, size int64) ([]space.State, error) {
+	if _, _, err := uc.identity(ctx, 0); err != nil {
+		return nil, err
+	}
+	if page == 0 {
+		page = 1
+	}
+	if size == 0 {
+		size = 20
+	}
+	if page < 1 || page > 10000 || size < 1 || size > 100 {
+		return nil, space.ErrInvalid
+	}
+	return uc.directory.List(ctx, (page-1)*size, size)
 }
 
-func (uc *RoomUseCase) onSecondTick(ctx core.Context) error {
-	uc.log.WithContext(ctx).Debugf("room on second tick. id=%d", ctx.OID())
-	return nil
-}
-
-func (uc *RoomUseCase) RoomList(ctx core.Context, cs *climsg.CSRoomList) (*climsg.SCRoomList, error) {
-	sc := &climsg.SCRoomList{}
-
-	return sc, nil
-}
-
-func (uc *RoomUseCase) CreateRoom(ctx core.Context, cs *climsg.CSCreateRoom) (*climsg.SCCreateRoom, error) {
-	sc := &climsg.SCCreateRoom{}
-
-	room := ctx.Room()
-
-	sc.Room = room.EncodeClient()
-	sc.Code = climsg.SCCreateRoom_Succeeded
-
-	uc.updateRoomInfo(ctx, room)
-
-	ctx.Changed()
-
-	return sc, nil
-}
-
-func (uc *RoomUseCase) updateRoomInfo(c core.Context, room *object.Room) {
-	//	TODO sync data with player service
+func (uc *RoomUseCase) Detail(ctx context.Context, id int64) (space.State, error) {
+	uid, oid, err := uc.identity(ctx, id)
+	if err != nil {
+		return space.State{}, err
+	}
+	s, err := uc.runtime.Load(ctx, oid)
+	if err != nil {
+		return space.State{}, err
+	}
+	if s.Closed {
+		return space.State{}, space.ErrMissing
+	}
+	if uid != s.Owner {
+		s.Invitees = nil
+		s.Requests = nil
+	}
+	if !s.Has(uid) {
+		s.Members = nil
+	}
+	return s, nil
 }

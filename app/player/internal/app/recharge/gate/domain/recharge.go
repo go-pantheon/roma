@@ -2,146 +2,183 @@ package domain
 
 import (
 	"context"
+	"errors"
+	"log/slog"
+	"maps"
+	"math"
+	"strings"
+	"time"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/profile"
-	"github.com/go-pantheon/fabrica-kit/xerrors"
-	"github.com/go-pantheon/roma/app/player/internal/app/recharge/gate/domain/object"
 	"github.com/go-pantheon/roma/app/player/internal/app/recharge/gate/rechargeerrs"
 	"github.com/go-pantheon/roma/app/player/internal/app/recharge/pkg"
 	"github.com/go-pantheon/roma/app/player/internal/conf"
-	"github.com/go-pantheon/roma/app/player/internal/core"
 	"github.com/go-pantheon/roma/gamedata"
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
-	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
-	"github.com/pkg/errors"
 )
 
-type Verifiable interface {
-	verifyReceipt(ctx core.Context, receipt []byte, productId int64) (reset *ResetOrderInfo, err error) // verify receipt and create order
+const ttl = 10 * time.Second
+
+type Purchase struct {
+	App         string `json:"app"`
+	ProductID   string `json:"product_id"`
+	PurchasedMS int64  `json:"purchased_ms"`
+	Token       string `json:"token"`
+}
+
+type transaction struct {
+	id string
+	Purchase
+}
+
+type Entitlement struct {
+	ProductID int64            `json:"product_id"`
+	Cents     int64            `json:"cents"`
+	Prize     map[int64]uint64 `json:"prize"`
+}
+
+type OrderInfo struct {
+	Purchase
+	Entitlement Entitlement `json:"entitlement"`
+}
+
+type Order struct {
+	Store   pkg.Store
+	TransID string
+	UID     int64
+	Info    OrderInfo
+}
+
+func (o Order) Valid() bool {
+	_, err := pkg.StoreFromString(string(o.Store))
+	e := o.Info.Entitlement
+	return err == nil && o.UID > 0 && strings.TrimSpace(o.TransID) != "" &&
+		o.Info.App != "" && o.Info.ProductID != "" && o.Info.Token != "" && o.Info.PurchasedMS > 0 &&
+		e.ProductID > 0 && e.Cents > 0
+}
+
+func (o Order) matches(other Order) bool {
+	// A refreshed Apple receipt can contain the same transaction in a different envelope.
+	if o.Store == pkg.StoreApple {
+		other.Info.Token = o.Info.Token
+	}
+	a, b := o.Info.Entitlement, other.Info.Entitlement
+	return o.Store == other.Store && o.TransID == other.TransID && o.UID == other.UID &&
+		o.Info.Purchase == other.Info.Purchase && a.ProductID == b.ProductID && a.Cents == b.Cents && maps.Equal(a.Prize, b.Prize)
 }
 
 type OrderRepo interface {
-	Create(ctx context.Context, order *dbv1.OrderProto) (err error)
-	GetByTransId(ctx context.Context, store pkg.Store, transId string) (*dbv1.OrderProto, error)
-	UpdateAckState(ctx context.Context, store pkg.Store, transId string, ack dbv1.OrderAckState) error
+	// InsertIfAbsent never overwrites an order. Get decides whether a replay matches.
+	InsertIfAbsent(ctx context.Context, order Order) error
+	Get(ctx context.Context, store pkg.Store, transID string) (Order, error)
 }
 
-type Receipts struct {
-	Store         pkg.Store `json:"Store"`
-	TransactionID string    `json:"TransactionID"`
-	Payload       string    `json:"Payload"`
-}
-
-type ResetOrderInfo struct {
-	Store    pkg.Store
-	TransIds []string
+// Principal is supplied by an authenticated session or a trusted server job.
+type Principal interface {
+	context.Context
+	UID() int64
 }
 
 type RechargeDomain struct {
-	log    *log.Helper
 	repo   OrderRepo
 	google *googleCli
 	apple  *appleCli
 }
 
-func NewRechargeDomain(logger log.Logger, label *conf.Label, c *conf.Recharge, repo OrderRepo) (do *RechargeDomain, err error) {
-	do = &RechargeDomain{
-		log:  log.NewHelper(log.With(logger, "module", "player/recharge/gate/domain/recharge")),
-		repo: repo,
+func NewRechargeDomain(_ *slog.Logger, label *conf.Label, c *conf.Recharge, repo OrderRepo) (*RechargeDomain, error) {
+	if !profile.IsProdStr(label.GetProfile()) {
+		return nil, rechargeerrs.ErrProfileDev
 	}
-
-	do.apple = newAppleCli(logger, repo, c.Apple)
-	do.google, err = newGoogleCli(logger, label, c.Google, repo)
-
+	var google *googleCli
+	var err error
+	if c.GetGoogle() != nil && c.Google.GetJson() != "" {
+		google, err = newGoogleCli(c.GetGoogle())
+	}
 	if err != nil {
-		return
+		return nil, err
 	}
-
-	return do, nil
+	return &RechargeDomain{repo: repo, google: google, apple: newAppleCli(c.GetApple())}, nil
 }
 
-func (do *RechargeDomain) VerifyRecharge(ctx core.Context, arg *climsg.RechargeParamProto, productId int64) (reset *ResetOrderInfo, err error) {
-	if arg == nil {
-		return nil, errors.Errorf("recharge arg is nil")
+func (do *RechargeDomain) VerifyRecharge(ctx Principal, arg *climsg.RechargeParamProto, productID int64, txID string) (*Entitlement, error) {
+	if ctx.UID() <= 0 || strings.TrimSpace(txID) == "" || len(arg.GetPayload()) == 0 {
+		return nil, rechargeerrs.ErrApiVerify
 	}
-
-	var cli Verifiable
-
-	switch pkg.Store(arg.Store) {
+	if productID <= 0 || arg.ProductId != productID {
+		return nil, rechargeerrs.ErrProductId
+	}
+	d := gamedata.GetRechargeProductData(productID)
+	if d == nil || d.ProductID == 0 || d.ProductID > math.MaxInt64 || d.Price == 0 || d.Price > math.MaxInt64 {
+		return nil, rechargeerrs.ErrProductId
+	}
+	grant := Entitlement{ProductID: productID, Cents: int64(d.Price), Prize: maps.Clone(d.Prize)}
+	store := pkg.Store(arg.Store)
+	var txs []transaction
+	var err error
+	switch store {
 	case pkg.StoreGoogle:
-		cli = do.google
+		if do.google == nil {
+			return nil, rechargeerrs.ErrApiVerify
+		}
+		txs, err = do.google.verifyReceipt(ctx, arg.Payload, int64(d.ProductID))
 	case pkg.StoreApple:
-		cli = do.apple
+		txs, err = do.apple.verifyReceipt(ctx, arg.Payload, int64(d.ProductID))
 	default:
-		return nil, errors.Wrapf(rechargeerrs.ErrRechargeType, "store=%s", arg.Store)
+		return nil, rechargeerrs.ErrRechargeType
 	}
-
-	if profile.IsDev() {
-		if err = do.AddUserRecharge(ctx, productId); err != nil {
-			return nil, err
-		}
-		// return if dev
-		return &ResetOrderInfo{
-			Store: pkg.Store(arg.Store),
-		}, nil
-	}
-
-	reset, err = cli.verifyReceipt(ctx, arg.Payload, productId)
 	if err != nil {
 		return nil, err
 	}
-
-	if err = do.AddUserRecharge(ctx, productId); err != nil {
+	var selected *transaction
+	for i := range txs {
+		if txs[i].id != txID {
+			continue
+		}
+		if selected != nil {
+			return nil, rechargeerrs.ErrConflict
+		}
+		selected = &txs[i]
+	}
+	if selected == nil {
+		return nil, rechargeerrs.ErrNotPurchased
+	}
+	o := Order{Store: store, TransID: txID, UID: ctx.UID(), Info: OrderInfo{Purchase: selected.Purchase, Entitlement: grant}}
+	if err := do.confirm(ctx, o); err != nil {
 		return nil, err
 	}
-
-	return reset, nil
+	return &grant, nil
 }
 
-func (do *RechargeDomain) ResetOrderAck(ctx core.Context, reset *ResetOrderInfo) {
-	switch reset.Store {
-	case pkg.StoreGoogle, pkg.StoreApple:
-	default:
-		do.log.WithContext(ctx).Errorf("reset order ack failed, unknown store. store=%s", reset.Store)
-		return
+func (do *RechargeDomain) confirm(ctx context.Context, o Order) error {
+	if !o.Valid() {
+		return rechargeerrs.ErrApiVerify
 	}
-
-	for _, transId := range reset.TransIds {
-		if err := do.repo.UpdateAckState(ctx, reset.Store, transId, dbv1.OrderAckState_ORDER_ACK_STATE_PENDING); err != nil {
-			do.log.WithContext(ctx).Errorf("reset order ack failed. transId=%s, store=%s, err=%s", transId, reset.Store, err.Error())
-		}
+	writeErr := do.repo.InsertIfAbsent(ctx, o)
+	if writeErr != nil || ctx.Err() != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
 	}
-}
-
-func checkOrder(ctx context.Context, repo OrderRepo, store pkg.Store, transId string) error {
-	order, err := repo.GetByTransId(ctx, store, transId)
+	stored, err := do.repo.Get(ctx, o.Store, o.TransID)
 	if err != nil {
-		if errors.Is(err, xerrors.ErrDBRecordNotFound) {
-			return nil
-		}
-
-		return err
+		return errors.Join(writeErr, err)
 	}
-
-	if order == nil {
-		return nil
+	if !o.matches(stored) {
+		return rechargeerrs.ErrConflict
 	}
-
-	return errors.Wrapf(rechargeerrs.ErrExisted, "store=%s transId=%s", store, transId)
-}
-
-func (do *RechargeDomain) AddUserRecharge(ctx core.Context, productId int64) error {
-	d := gamedata.GetRechargeProductData(productId)
-	if d == nil {
-		return errors.Wrapf(rechargeerrs.ErrProductId, "productId=%d", productId)
-	}
-
-	if err := ctx.User().Recharge().AddRecharge(int64(d.Price)); err != nil {
-		return errors.WithMessagef(err, "productId=%d price=%d", productId, d.Price)
-	}
-
-	ctx.Changed(object.ModuleKey)
-
 	return nil
+}
+
+// GetEntitlement reads the original grant even if the catalog has since changed.
+func GetEntitlement(ctx Principal, repo OrderRepo, store pkg.Store, transID string) (Entitlement, error) {
+	o, err := repo.Get(ctx, store, transID)
+	if err != nil {
+		return Entitlement{}, err
+	}
+	if o.UID != ctx.UID() || o.Store != store || o.TransID != transID || !o.Valid() {
+		return Entitlement{}, rechargeerrs.ErrConflict
+	}
+	grant := o.Info.Entitlement
+	grant.Prize = maps.Clone(grant.Prize)
+	return grant, nil
 }

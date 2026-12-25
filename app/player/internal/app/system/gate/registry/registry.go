@@ -1,9 +1,10 @@
 package registry
 
 import (
-	"github.com/go-kratos/kratos/v2/log"
-	"github.com/go-kratos/kratos/v2/transport/grpc"
-	"github.com/go-kratos/kratos/v2/transport/http"
+	"log/slog"
+
+	"github.com/go-kratos/kratos/v3/transport/grpc"
+	"github.com/go-kratos/kratos/v3/transport/http"
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
 )
 
@@ -19,10 +20,10 @@ type SystemRegistrar struct {
 
 func (r *SystemRegistrar) GrpcRegister(s *grpc.Server) {
 	climsg.RegisterSystemServiceServer(s, r.svc)
-	log.Infof("Register system tcp gRPC service")
+	slog.Info("Register system tcp gRPC service")
 }
 
 func (r *SystemRegistrar) HttpRegister(s *http.Server) {
 	climsg.RegisterSystemServiceHTTPServer(s, r.svc)
-	log.Infof("Register system tcp HTTP service")
+	slog.Info("Register system tcp HTTP service")
 }

@@ -2,8 +2,8 @@ package biz
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/admin/domain"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain/userregister"
 	"github.com/go-pantheon/roma/app/player/internal/core"
@@ -12,14 +12,14 @@ import (
 )
 
 type UserUseCase struct {
-	log *log.Helper
+	log *slog.Logger
 	mgr *core.Manager
 	do  *domain.UserDomain
 }
 
-func NewUserUseCase(mgr *core.Manager, do *domain.UserDomain, logger log.Logger) *UserUseCase {
+func NewUserUseCase(mgr *core.Manager, do *domain.UserDomain, logger *slog.Logger) *UserUseCase {
 	uc := &UserUseCase{
-		log: log.NewHelper(log.With(logger, "module", "player/user/admin/biz")),
+		log: logger.With("module", "player/user/admin/biz"),
 		mgr: mgr,
 		do:  do,
 	}

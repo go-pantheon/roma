@@ -20,7 +20,7 @@ version:
 .PHONY: wire
 # Generate wire
 wire:
-	@cd cmd/server && wire
+	$(MAKE) -C ../.. wire WIRE_TARGET=./app/$(notdir $(CURDIR))/cmd/server
 
 .PHONY: build
 # Build executable file

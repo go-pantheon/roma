@@ -6,7 +6,7 @@
 <p align="center">
 <a href="https://github.com/go-pantheon/roma/actions"><img src="https://github.com/go-pantheon/roma/workflows/Go/badge.svg" alt="构建状态"></a>
 <a href="https://github.com/go-pantheon/roma/releases"><img src="https://img.shields.io/github/v/release/go-pantheon/roma" alt="最新版本"></a>
-<a href="https://github.com/go-kratos/kratos"><img src="https://img.shields.io/badge/Kratos-v2.8.4-blue" alt="Kratos"></a>
+<a href="https://github.com/go-kratos/kratos"><img src="https://img.shields.io/badge/Kratos-v3.0.0-blue" alt="Kratos"></a>
 <a href="https://pkg.go.dev/github.com/go-pantheon/roma"><img src="https://pkg.go.dev/badge/github.com/go-pantheon/roma" alt="GoDoc"></a>
 <a href="https://goreportcard.com/report/github.com/go-pantheon/roma"><img src="https://goreportcard.com/badge/github.com/go-pantheon/roma" alt="Go Report Card"></a>
 <a href="https://github.com/go-pantheon/roma/blob/main/LICENSE"><img src="https://img.shields.io/github/license/go-pantheon/roma" alt="许可证"></a>
@@ -16,6 +16,8 @@
 <p align="center">
   <a href="README.md">English</a> | <a href="README_zh.md">中文</a>
 </p>
+
+[房间路由与恢复](docs/spaces.md) · [订单权益与结算](docs/settlement.md)
 
 ## 关于 Roma
 
@@ -166,7 +168,7 @@ graph TB
     TeamData -.->|"数据存储"| MongoDB
 
     PlayerAPI -.->|"路由管理"| Redis
-    RoomAPI -.->|"路由管理"| Redis
+    RoomAPI -.->|"大厅目录"| Redis
     TeamAPI -.->|"路由管理"| Redis
 
     PlayerAPI -.->|"服务注册"| Etcd
@@ -200,8 +202,8 @@ Roma 使用以下核心技术：
 
 | 技术/组件     | 用途               | 版本    |
 | ------------- | ------------------ | ------- |
-| Go            | 主要开发语言       | 1.24+   |
-| go-kratos     | 微服务框架         | v2.8.4  |
+| Go            | 主要开发语言       | 1.27.5+   |
+| go-kratos     | 微服务框架         | v3.0.0  |
 | gRPC          | 服务间通信         | v1.73.0 |
 | Protobuf      | 数据序列化         | v1.36.6 |
 | etcd          | 服务发现与注册     | v3.6.1  |
@@ -483,7 +485,7 @@ package service
 import (
     "context"
 
-    "github.com/go-kratos/kratos/v2/log"
+    "log/slog"
     "github.com/go-pantheon/roma/app/player/internal/app/newmodule/gate/biz"
     "github.com/go-pantheon/roma/app/player/internal/core"
     climsg "github.com/go-pantheon/roma/gen/api/client/message"
@@ -493,12 +495,12 @@ type NewModuleService struct {
     climsg.UnimplementedNewModuleServiceServer
 
     uc  *biz.NewModuleUseCase
-    log *log.Helper
+    log *slog.Logger
 }
 
-func NewNewModuleService(logger log.Logger, uc *biz.NewModuleUseCase) climsg.NewModuleServiceServer {
+func NewNewModuleService(logger *slog.Logger, uc *biz.NewModuleUseCase) climsg.NewModuleServiceServer {
     return &NewModuleService{
-        log: log.NewHelper(log.With(logger, "module", "player/newmodule/gate/service")),
+        log: logger.With("module", "player/newmodule/gate/service"),
         uc:  uc,
     }
 }
@@ -516,17 +518,17 @@ func (s *NewModuleService) Echo(ctx context.Context, cs *climsg.CSEcho) (*climsg
 package biz
 
 import (
-    "github.com/go-kratos/kratos/v2/log"
+    "log/slog"
     "github.com/go-pantheon/roma/app/player/internal/app/newmodule/gate/domain"
     "github.com/go-pantheon/roma/app/player/internal/core"
     climsg "github.com/go-pantheon/roma/gen/api/client/message"
 )
 
-func NewNewModuleUseCase(mgr *core.Manager, logger log.Logger,
+func NewNewModuleUseCase(mgr *core.Manager, logger *slog.Logger,
     newmoduleDo *domain.NewModuleDomain,
 ) *NewModuleUseCase {
     uc := &NewModuleUseCase{
-        log:         log.NewHelper(log.With(logger, "module", "player/newmodule/gate/biz")),
+        log:         logger.With("module", "player/newmodule/gate/biz"),
         mgr:         mgr,
         newmoduleDo: newmoduleDo,
     }
@@ -538,7 +540,7 @@ func NewNewModuleUseCase(mgr *core.Manager, logger log.Logger,
 }
 
 type NewModuleUseCase struct {
-    log         *log.Helper
+    log         *slog.Logger
     mgr         *core.Manager
     newmoduleDo *domain.NewModuleDomain
 }
@@ -555,7 +557,7 @@ func (uc *NewModuleUseCase) Echo(ctx core.Context, cs *climsg.CSEcho) (*climsg.S
     // 调用领域服务处理业务逻辑
     result, err := uc.newmoduleDo.ProcessEcho(ctx, cs.Msg)
     if err != nil {
-        uc.log.WithContext(ctx).Errorf("process echo failed: %+v", err)
+        uc.log.ErrorContext(ctx, "process echo failed", "error", err)
         sc.Code = climsg.SCEcho_ErrUnspecified
         return sc, nil
     }
@@ -577,18 +579,18 @@ func (uc *NewModuleUseCase) Echo(ctx core.Context, cs *climsg.CSEcho) (*climsg.S
 package domain
 
 import (
-    "github.com/go-kratos/kratos/v2/log"
+    "log/slog"
     "github.com/go-pantheon/roma/app/player/internal/core"
     // "github.com/go-pantheon/roma/app/player/internal/app/newmodule/gate/domain/object"
 )
 
 type NewModuleDomain struct {
-    log *log.Helper
+    log *slog.Logger
 }
 
-func NewNewModuleDomain(logger log.Logger) *NewModuleDomain {
+func NewNewModuleDomain(logger *slog.Logger) *NewModuleDomain {
     return &NewModuleDomain{
-        log: log.NewHelper(log.With(logger, "module", "player/newmodule/gate/domain")),
+        log: logger.With("module", "player/newmodule/gate/domain"),
     }
 }
 
@@ -600,7 +602,7 @@ func (do *NewModuleDomain) ProcessEcho(ctx core.Context, msg string) (string, er
     // 例如：验证权限、检查条件、更新状态等
     processedMsg := "Echo: " + msg
 
-    do.log.WithContext(ctx).Infof("processed echo message: %s -> %s", msg, processedMsg)
+    do.log.InfoContext(ctx, "processed echo message", "input", msg, "output", processedMsg)
 
     return processedMsg, nil
 }
@@ -665,9 +667,9 @@ func (o *NewModuleData) EncodeClient() *climsg.NewModuleProto {
 package registry
 
 import (
-    "github.com/go-kratos/kratos/v2/log"
-    "github.com/go-kratos/kratos/v2/transport/grpc"
-    "github.com/go-kratos/kratos/v2/transport/http"
+    "log/slog"
+    "github.com/go-kratos/kratos/v3/transport/grpc"
+    "github.com/go-kratos/kratos/v3/transport/http"
     climsg "github.com/go-pantheon/roma/gen/api/client/message"
 )
 
@@ -683,12 +685,12 @@ type NewModuleRegistrar struct {
 
 func (r *NewModuleRegistrar) GrpcRegister(s *grpc.Server) {
     climsg.RegisterNewModuleServiceServer(s, r.svc)
-    log.Infof("Register newmodule gRPC service")
+    slog.Info("Register newmodule gRPC service")
 }
 
 func (r *NewModuleRegistrar) HttpRegister(s *http.Server) {
     climsg.RegisterNewModuleServiceHTTPServer(s, r.svc)
-    log.Infof("Register newmodule HTTP service")
+    slog.Info("Register newmodule HTTP service")
 }
 ```
 

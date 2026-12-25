@@ -1,11 +1,11 @@
 package biz
 
 import (
+	"log/slog"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-util/xtime"
 	"github.com/go-pantheon/roma/app/player/internal/app/basic/gate/domain/object"
 	statusobj "github.com/go-pantheon/roma/app/player/internal/app/status/gate/domain/object"
@@ -22,15 +22,15 @@ const (
 )
 
 type UserUseCase struct {
-	log       *log.Helper
+	log       *slog.Logger
 	mgr       *core.Manager
 	do        *domain.UserDomain
 	storageDo *storagedo.StorageDomain
 }
 
-func NewUserUseCase(mgr *core.Manager, do *domain.UserDomain, storageDo *storagedo.StorageDomain, logger log.Logger) *UserUseCase {
+func NewUserUseCase(mgr *core.Manager, do *domain.UserDomain, storageDo *storagedo.StorageDomain, logger *slog.Logger) *UserUseCase {
 	uc := &UserUseCase{
-		log:       log.NewHelper(log.With(logger, "module", "player/user/gate/biz")),
+		log:       logger.With("module", "player/user/gate/biz"),
 		mgr:       mgr,
 		do:        do,
 		storageDo: storageDo,

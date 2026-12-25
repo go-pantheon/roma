@@ -2,11 +2,12 @@ package data
 
 import (
 	"bytes"
+	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"text/template"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-util/camelcase"
 	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/roma/vulcan/app/gamedata/internal/parser/field"
@@ -330,7 +331,8 @@ func NewDataService(project string, sh sheet.Sheet) *DataService {
 
 		return nil
 	}); err != nil {
-		log.Fatalf("walk field metadata error. %+v", err)
+		slog.Error("walk field metadata failed", "error", err)
+		os.Exit(1)
 	}
 
 	if err := sh.WalkSubFieldMetadata(func(md *field.Metadata) error {
@@ -368,7 +370,8 @@ func NewDataService(project string, sh sheet.Sheet) *DataService {
 
 		return nil
 	}); err != nil {
-		log.Fatalf("walk sub field metadata error. %+v", err)
+		slog.Error("walk sub field metadata failed", "error", err)
+		os.Exit(1)
 	}
 
 	return s

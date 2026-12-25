@@ -2,8 +2,8 @@ package data
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	servicev1 "github.com/go-pantheon/roma/gen/api/server/broadcaster/service/push/v1"
 	"github.com/go-pantheon/roma/pkg/client/broadcaster"
 	"github.com/go-pantheon/roma/pkg/universe/constants"
@@ -11,13 +11,13 @@ import (
 
 type PushRepo struct {
 	publisher *broadcaster.Publisher
-	log       *log.Helper
+	log       *slog.Logger
 }
 
-func NewPushRepo(publisher *broadcaster.Publisher, logger log.Logger) *PushRepo {
+func NewPushRepo(publisher *broadcaster.Publisher, logger *slog.Logger) *PushRepo {
 	return &PushRepo{
 		publisher: publisher,
-		log:       log.NewHelper(log.With(logger, "module", "universe/data/push")),
+		log:       logger.With("module", "universe/data/push"),
 	}
 }
 
@@ -31,11 +31,11 @@ func (r *PushRepo) Pushs(c context.Context, uid int64, protos []*servicev1.PushB
 
 	err := r.publisher.Push(ctx, uid, protos)
 	if err != nil {
-		r.log.WithContext(ctx).Errorf("push failed for uid=%d: %v", uid, err)
+		r.log.ErrorContext(ctx, "push failed", "uid", uid, "error", err)
 		return err
 	}
 
-	r.log.WithContext(ctx).Debugf("push success for uid=%d", uid)
+	r.log.DebugContext(ctx, "push success", "uid", uid)
 	return nil
 }
 
@@ -49,11 +49,11 @@ func (r *PushRepo) Multicasts(c context.Context, uids []int64, protos []*service
 
 	err := r.publisher.Multicast(ctx, uids, protos)
 	if err != nil {
-		r.log.WithContext(ctx).Errorf("multicast failed for uids=%v: %v", uids, err)
+		r.log.ErrorContext(ctx, "multicast failed", "uids", uids, "error", err)
 		return err
 	}
 
-	r.log.WithContext(ctx).Debugf("multicast success for %d uids", len(uids))
+	r.log.DebugContext(ctx, "multicast success", "uid_count", len(uids))
 	return nil
 }
 
@@ -67,10 +67,10 @@ func (r *PushRepo) Broadcasts(c context.Context, protos []*servicev1.PushBody) e
 
 	err := r.publisher.Broadcast(ctx, protos)
 	if err != nil {
-		r.log.WithContext(ctx).Errorf("broadcast failed: %v", err)
+		r.log.ErrorContext(ctx, "broadcast failed", "error", err)
 		return err
 	}
 
-	r.log.WithContext(ctx).Debugf("broadcast success")
+	r.log.DebugContext(ctx, "broadcast success")
 	return nil
 }

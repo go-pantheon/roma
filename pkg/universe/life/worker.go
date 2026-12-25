@@ -3,12 +3,12 @@ package life
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/router/routetable"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
@@ -48,7 +48,7 @@ type Worker struct {
 	nextRTRenewAt    time.Time
 	rtRenewFailCount int
 
-	log      *log.Helper
+	log      *slog.Logger
 	status   intrav1.OnlineStatus
 	referer  string
 	clientIP string
@@ -69,7 +69,7 @@ type Worker struct {
 
 func newWorker(
 	ctx context.Context,
-	log *log.Helper,
+	log *slog.Logger,
 	appRouteTable routetable.ReNewalRouteTable,
 	replier Responsive,
 	broadcaster Broadcastable,
@@ -99,7 +99,7 @@ func newWorker(
 	w.referer = xcontext.GateReferer(ctx)
 	w.clientIP = xcontext.ClientIP(ctx)
 
-	w.log.WithContext(ctx).Debugf("create worker. %s", w.LogInfo())
+	w.logger().DebugContext(ctx, "create worker")
 
 	return w
 }
@@ -199,7 +199,7 @@ func (w *Worker) runResponseLoop(ctx context.Context) error {
 			}
 
 			if err := w.ExecuteSend(msg); err != nil {
-				w.log.WithContext(ctx).Errorf("worker execute reply failed. i=%d seq=<%d-%d> %s %+v", msg.GetIndex(), msg.GetMod(), msg.GetSeq(), w.LogInfo(), err)
+				w.logger().ErrorContext(ctx, "worker execute reply failed", "index", msg.GetIndex(), "mod", msg.GetMod(), "seq", msg.GetSeq(), "error", err)
 			}
 		case msg, ok := <-w.ConsumeBroadcast():
 			if !ok {
@@ -207,7 +207,7 @@ func (w *Worker) runResponseLoop(ctx context.Context) error {
 			}
 
 			if err := w.ExecuteBroadcast(ctx, msg); err != nil {
-				w.log.WithContext(ctx).Errorf("worker execute broadcast failed. %s %+v", w.LogInfo(), err)
+				w.logger().ErrorContext(ctx, "worker execute broadcast failed", "error", err)
 			}
 		}
 	}
@@ -227,7 +227,7 @@ func (w *Worker) runPersistLoop(ctx context.Context) error {
 				if errors.Is(err, xerrors.ErrDBRecordNotAffected) {
 					return err
 				} else {
-					w.log.WithContext(ctx).Errorf("worker persist failed. %s %+v", w.LogInfo(), err)
+					w.logger().ErrorContext(ctx, "worker persist failed", "error", err)
 				}
 			}
 		}
@@ -500,6 +500,10 @@ func (w *Worker) Referer() string {
 
 func (w *Worker) ClientIP() string {
 	return w.clientIP
+}
+
+func (w *Worker) logger() *slog.Logger {
+	return w.log.With("id", w.ID(), "status", w.Status().String(), "referer", w.Referer(), "client_ip", w.ClientIP())
 }
 
 func (w *Worker) LogInfo() string {

@@ -2,10 +2,10 @@ package service
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"sync"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/roma/app/player/internal/app/gamedata/admin/biz"
 	adminv1 "github.com/go-pantheon/roma/gen/api/server/player/admin/gamedata/v1"
 )
@@ -14,15 +14,15 @@ type GamedataAdmin struct {
 	adminv1.UnimplementedGamedataAdminServer
 	sync.Once
 
-	log *log.Helper
+	log *slog.Logger
 	uc  *biz.GamedataUseCase
 
 	itemListMsg *adminv1.GetItemListResponse
 }
 
-func NewGamedataAdmin(logger log.Logger, uc *biz.GamedataUseCase) *GamedataAdmin {
+func NewGamedataAdmin(logger *slog.Logger, uc *biz.GamedataUseCase) *GamedataAdmin {
 	a := &GamedataAdmin{
-		log: log.NewHelper(log.With(logger, "module", "player/gamedata/admin/service")),
+		log: logger.With("module", "player/gamedata/admin/service"),
 		uc:  uc,
 	}
 

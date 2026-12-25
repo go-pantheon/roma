@@ -7,8 +7,7 @@
 package main
 
 import (
-	"github.com/go-kratos/kratos/v2"
-	"github.com/go-kratos/kratos/v2/log"
+	"github.com/go-kratos/kratos/v3"
 	"github.com/go-pantheon/fabrica-net/http/health"
 	"github.com/go-pantheon/roma/app/player/internal/app/dev/gate/biz"
 	"github.com/go-pantheon/roma/app/player/internal/app/dev/gate/cmds/cmdregistrar"
@@ -63,12 +62,13 @@ import (
 	service6 "github.com/go-pantheon/roma/gen/app/player/service"
 	"github.com/go-pantheon/roma/pkg/client/broadcaster"
 	data3 "github.com/go-pantheon/roma/pkg/universe/data"
+	"log/slog"
 )
 
 // Injectors from wire.go:
 
 // initApp init kratos application.
-func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge, confRegistry *conf.Registry, confData *conf.Data, logger log.Logger, healthServer *health.Server) (*kratos.App, func(), error) {
+func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge, confRegistry *conf.Registry, confData *conf.Data, logger *slog.Logger, healthServer *health.Server) (*kratos.App, func(), error) {
 	universalClient, cleanup, err := data.NewRedisClient(confData)
 	if err != nil {
 		return nil, nil, err
@@ -187,7 +187,7 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 		cleanup()
 		return nil, nil, err
 	}
-	app := newApp(logger, httpServer, grpcServer, healthServer, label, registryRegistrar)
+	app := newApp(httpServer, grpcServer, healthServer, label, registryRegistrar)
 	return app, func() {
 		cleanup4()
 		cleanup3()

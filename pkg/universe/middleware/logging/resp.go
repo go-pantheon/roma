@@ -2,10 +2,9 @@ package logging
 
 import (
 	"context"
-	"fmt"
+	"log/slog"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/fabrica-net/xnet"
@@ -28,7 +27,7 @@ func DefaultFilter(mod, seq int32) bool {
 	return true
 }
 
-func Resp(ctx context.Context, log *log.Helper, uid int64, out xnet.TunnelMessage, delay time.Duration, filter func(mod, seq int32) bool) {
+func Resp(ctx context.Context, logger *slog.Logger, uid int64, out xnet.TunnelMessage, delay time.Duration, filter func(mod, seq int32) bool) {
 	if !profile.IsDev() {
 		return
 	}
@@ -58,11 +57,12 @@ func Resp(ctx context.Context, log *log.Helper, uid int64, out xnet.TunnelMessag
 		tag = "RESP"
 	}
 
-	msg := fmt.Sprintf("[%s] uid=%d color=%s i=%d seq=<%d-%d> oid=%d delay=%.2fms", tag, uid, xcontext.Color(ctx), out.GetIndex(), out.GetMod(), out.GetSeq(), out.GetObj(), delay.Seconds()*1000)
+	msg := "[" + tag + "]"
+	logger = logger.With("uid", uid, "color", xcontext.Color(ctx), "index", out.GetIndex(), "mod", out.GetMod(), "seq", out.GetSeq(), "oid", out.GetObj(), "delay_ms", delay.Seconds()*1000)
 
 	if err != nil {
-		log.WithContext(ctx).Debugf("%s err=%s", msg, err.Error())
+		logger.DebugContext(ctx, msg, "error", err)
 	} else {
-		log.WithContext(ctx).Debugf("%s body=%s", msg, str)
+		logger.DebugContext(ctx, msg, "body", str)
 	}
 }

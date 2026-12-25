@@ -2,8 +2,8 @@ package service
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/app/broadcaster/biz"
 	v1 "github.com/go-pantheon/roma/gen/api/server/broadcaster/service/push/v1"
 )
@@ -12,13 +12,13 @@ type BroadcasterService struct {
 	v1.UnimplementedPushServiceServer
 
 	uc     *biz.BroadcasterUsecase
-	logger *log.Helper
+	logger *slog.Logger
 }
 
-func NewBroadcasterService(uc *biz.BroadcasterUsecase, logger log.Logger) *BroadcasterService {
+func NewBroadcasterService(uc *biz.BroadcasterUsecase, logger *slog.Logger) *BroadcasterService {
 	return &BroadcasterService{
 		uc:     uc,
-		logger: log.NewHelper(logger),
+		logger: logger,
 	}
 }
 

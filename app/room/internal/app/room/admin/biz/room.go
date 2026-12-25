@@ -2,27 +2,25 @@ package biz
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/roma/app/room/internal/app/room/admin/domain"
-	"github.com/go-pantheon/roma/app/room/internal/core"
 	adminv1 "github.com/go-pantheon/roma/gen/api/server/room/admin/room/v1"
 )
 
 type RoomUseCase struct {
-	log *log.Helper
-	mgr *core.Manager
-	do  *domain.RoomDomain
+	log *slog.Logger
+
+	do *domain.RoomDomain
 }
 
-func NewRoomUseCase(mgr *core.Manager,
-	do *domain.RoomDomain,
-	logger log.Logger,
+func NewRoomUseCase(do *domain.RoomDomain,
+	logger *slog.Logger,
 ) *RoomUseCase {
 	uc := &RoomUseCase{
-		log: log.NewHelper(log.With(logger, "module", "room/admin/biz/room")),
-		mgr: mgr,
-		do:  do,
+		log: logger.With("module", "room/admin/biz/room"),
+
+		do: do,
 	}
 
 	return uc

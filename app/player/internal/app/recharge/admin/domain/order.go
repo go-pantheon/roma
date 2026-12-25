@@ -2,8 +2,8 @@ package domain
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/roma/app/player/internal/app/recharge/pkg"
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
 )
@@ -15,14 +15,14 @@ type OrderRepo interface {
 }
 
 type OrderDomain struct {
-	log  *log.Helper
+	log  *slog.Logger
 	repo OrderRepo
 }
 
-func NewOrderDomain(pr OrderRepo, logger log.Logger) *OrderDomain {
+func NewOrderDomain(pr OrderRepo, logger *slog.Logger) *OrderDomain {
 	return &OrderDomain{
 		repo: pr,
-		log:  log.NewHelper(log.With(logger, "module", "player/recharge/admin/domain/order")),
+		log:  logger.With("module", "player/recharge/admin/domain/order"),
 	}
 }
 

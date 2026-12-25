@@ -1,9 +1,10 @@
 package registry
 
 import (
-	"github.com/go-kratos/kratos/v2/log"
-	"github.com/go-kratos/kratos/v2/transport/grpc"
-	"github.com/go-kratos/kratos/v2/transport/http"
+	"log/slog"
+
+	"github.com/go-kratos/kratos/v3/transport/grpc"
+	"github.com/go-kratos/kratos/v3/transport/http"
 	adminv1 "github.com/go-pantheon/roma/gen/api/server/player/admin/storage/v1"
 )
 
@@ -19,10 +20,10 @@ type StorageRegistrar struct {
 
 func (r *StorageRegistrar) GrpcRegister(s *grpc.Server) {
 	adminv1.RegisterStorageAdminServer(s, r.svc)
-	log.Infof("Register storage admin gRPC service")
+	slog.Info("Register storage admin gRPC service")
 }
 
 func (r *StorageRegistrar) HttpRegister(s *http.Server) {
 	adminv1.RegisterStorageAdminHTTPServer(s, r.svc)
-	log.Infof("Register storage admin HTTP service")
+	slog.Info("Register storage admin HTTP service")
 }

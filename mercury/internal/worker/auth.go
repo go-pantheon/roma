@@ -94,16 +94,17 @@ func (w *Worker) handshakePack(ctx context.Context, token string, cliPub []byte)
 	}
 
 	req := &clipkt.Packet{
-		Mod:  int32(climod.ModuleID_System),
-		Seq:  int32(cliseq.SystemSeq_Handshake),
-		Data: data,
+		RouteId: w.UID(),
+		Mod:     int32(climod.ModuleID_System),
+		Seq:     int32(cliseq.SystemSeq_Handshake),
+		Data:    data,
 	}
 
 	if ret, err = proto.Marshal(req); err != nil {
 		return nil, errors.Wrap(err, "proto marshal failed")
 	}
 
-	w.log.WithContext(ctx).Infof("send handshake. len=%d token=%s", len(ret), cs.Token)
+	w.log.InfoContext(ctx, "send handshake", "length", len(ret))
 
 	return ret, nil
 }

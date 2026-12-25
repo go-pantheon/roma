@@ -1,12 +1,15 @@
 package task
 
 import (
-	"fmt"
 	"log/slog"
+	"math"
+	"math/rand/v2"
 	"reflect"
+	"sync"
 
 	climod "github.com/go-pantheon/roma/gen/api/client/module"
 	clipkt "github.com/go-pantheon/roma/gen/api/client/packet"
+	cliseq "github.com/go-pantheon/roma/gen/api/client/sequence"
 	"github.com/go-pantheon/roma/mercury/internal/core"
 	"github.com/pkg/errors"
 	"google.golang.org/protobuf/proto"
@@ -17,10 +20,14 @@ var _ Taskable = (*CommonTask)(nil)
 type AssertFunc func(ctx core.Worker, cs, sc proto.Message) error
 
 type CommonTask struct {
-	T      Type
-	Mod    climod.ModuleID
-	Seq    int32
-	scType reflect.Type
+	T        Type
+	Mod      climod.ModuleID
+	Seq      int32
+	ObjectID int64
+	scType   reflect.Type
+
+	// Workshop shares each task across workers. Only retries by the same user share an ID.
+	createIDs sync.Map // UID -> room ID
 
 	CS     proto.Message
 	Assert AssertFunc
@@ -80,20 +87,29 @@ func (t *CommonTask) CSPacket() *clipkt.Packet {
 	}
 }
 
-func (t *CommonTask) GetObj(ctx core.Worker) int64 {
-	user, err := ctx.GetClientUser()
-	if err != nil {
-		return 0
+func (t *CommonTask) RouteID(ctx core.Worker) (int64, error) {
+	if t.Mod != climod.ModuleID_Room {
+		return ctx.UID(), nil
+	}
+	if t.Seq == int32(cliseq.RoomSeq_RoomList) {
+		return 0, nil
 	}
 
-	fmt.Println(user.Basic.Name)
-
-	switch t.Mod {
-	case climod.ModuleID_Room:
-		return 0
-	default:
-		return ctx.UID()
+	id := t.ObjectID
+	if req, ok := t.CS.(interface{ GetRoomId() int64 }); ok && req.GetRoomId() != 0 {
+		if id != 0 && id != req.GetRoomId() {
+			return 0, errors.Errorf("room_id %d conflicts with route %d", req.GetRoomId(), id)
+		}
+		id = req.GetRoomId()
 	}
+	if id == 0 && t.Seq == int32(cliseq.RoomSeq_CreateRoom) {
+		stored, _ := t.createIDs.LoadOrStore(ctx.UID(), 1+rand.Int64N(math.MaxInt64))
+		id = stored.(int64)
+	}
+	if id <= 0 {
+		return 0, errors.Errorf("positive room ID required for seq=%d", t.Seq)
+	}
+	return id, nil
 }
 
 func (t *CommonTask) CommonAssert(ctx core.Worker, mod climod.ModuleID, seq int32, cs, sc proto.Message) error {

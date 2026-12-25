@@ -1,7 +1,8 @@
 package biz
 
 import (
-	"github.com/go-kratos/kratos/v2/log"
+	"log/slog"
+
 	"github.com/go-pantheon/roma/app/player/internal/app/dev/gate/cmds"
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
@@ -9,16 +10,16 @@ import (
 )
 
 type DevUseCase struct {
-	log     *log.Helper
+	log     *slog.Logger
 	mgr     *core.Manager
 	cmds    map[string]map[string]cmds.Commandable
 	listMsg *climsg.SCDevList
 }
 
-func NewDevUseCase(mgr *core.Manager, logger log.Logger,
+func NewDevUseCase(mgr *core.Manager, logger *slog.Logger,
 ) *DevUseCase {
 	uc := &DevUseCase{
-		log:  log.NewHelper(log.With(logger, "module", "player/dev/gate/biz")),
+		log:  logger.With("module", "player/dev/gate/biz"),
 		mgr:  mgr,
 		cmds: make(map[string]map[string]cmds.Commandable),
 	}

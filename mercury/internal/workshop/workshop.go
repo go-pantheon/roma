@@ -2,11 +2,11 @@ package workshop
 
 import (
 	"context"
+	"log/slog"
 	"math/rand"
 	"sync"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/fabrica-util/xsync"
 	"github.com/go-pantheon/roma/mercury/internal/core"
@@ -17,14 +17,14 @@ import (
 type Workshop struct {
 	xsync.Stoppable
 
-	logger  log.Logger
+	logger  *slog.Logger
 	Name    string
 	Jobs    []*job.Job
 	WIDs    []int64
 	Workers map[int64]*worker.Worker
 }
 
-func NewWorkshop(name string, logger log.Logger) *Workshop {
+func NewWorkshop(name string, logger *slog.Logger) *Workshop {
 	ws := &Workshop{
 		Stoppable: xsync.NewStopper(10 * time.Second),
 		logger:    logger,
@@ -46,7 +46,7 @@ func (ws *Workshop) AddJob(js ...*job.Job) {
 	ws.Jobs = append(ws.Jobs, js...)
 
 	for _, j := range js {
-		log.Infof("[workshop-%s] add job: %d", ws.Name, j.T)
+		ws.logger.Info("workshop added job", "workshop", ws.Name, "job", j.T)
 	}
 }
 
@@ -76,11 +76,11 @@ func (ws *Workshop) Run(ctx context.Context) error {
 					return errors.Wrapf(err, "[worker-%d] start failed", w.UID())
 				}
 
-				w.Log().Infof("[worker-%d] start at: %s", w.UID(), st.Format("15:04:05"))
+				w.Log().InfoContext(ctx, "worker started", "uid", w.UID(), "start_at", st.Format("15:04:05"))
 
 				w.WaitStopped()
 
-				w.Log().Infof("[worker-%d] completed. used: %s", w.UID(), time.Since(st).String())
+				w.Log().InfoContext(ctx, "worker completed", "uid", w.UID(), "duration", time.Since(st))
 
 				return nil
 			})

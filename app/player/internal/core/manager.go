@@ -2,8 +2,8 @@ package core
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
 	"github.com/go-pantheon/roma/app/player/internal/client/self"
@@ -15,7 +15,7 @@ type Manager struct {
 	*life.Manager
 }
 
-func NewManager(logger log.Logger, rt *self.SelfRouteTable, userDo *domain.UserDomain, pusher *data.PushRepo) (*Manager, func()) {
+func NewManager(logger *slog.Logger, rt *self.SelfRouteTable, userDo *domain.UserDomain, pusher *data.PushRepo) (*Manager, func()) {
 	newPersister := func(ctx context.Context, uid int64, allowBorn bool) (persister life.Persistent, born bool, err error) {
 		return newUserPersister(ctx, userDo, uid, allowBorn)
 	}
@@ -28,7 +28,7 @@ func NewManager(logger log.Logger, rt *self.SelfRouteTable, userDo *domain.UserD
 
 	return m, func() {
 		if err := stopFunc(); err != nil {
-			log.Errorf("stop manager failed. %+v", err)
+			logger.Error("stop manager failed", "error", err)
 		}
 	}
 }

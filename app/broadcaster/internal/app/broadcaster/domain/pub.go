@@ -2,8 +2,8 @@ package domain
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/core"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/data"
@@ -19,14 +19,14 @@ const (
 type PubDomain struct {
 	pubsub     *data.PubSubManager
 	routeTable *core.RouteTableManager
-	logger     *log.Helper
+	logger     *slog.Logger
 }
 
-func NewPubDomain(pubsub *data.PubSubManager, routeTable *core.RouteTableManager, logger log.Logger) *PubDomain {
+func NewPubDomain(pubsub *data.PubSubManager, routeTable *core.RouteTableManager, logger *slog.Logger) *PubDomain {
 	return &PubDomain{
 		pubsub:     pubsub,
 		routeTable: routeTable,
-		logger:     log.NewHelper(logger),
+		logger:     logger,
 	}
 }
 

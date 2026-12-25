@@ -1,7 +1,8 @@
 package biz
 
 import (
-	"github.com/go-kratos/kratos/v2/log"
+	"log/slog"
+
 	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/roma/app/player/internal/app/hero/gate/domain"
 	"github.com/go-pantheon/roma/app/player/internal/app/hero/gate/domain/object"
@@ -14,12 +15,12 @@ import (
 	"github.com/go-pantheon/roma/pkg/universe/life"
 )
 
-func NewHeroUseCase(mgr *core.Manager, logger log.Logger,
+func NewHeroUseCase(mgr *core.Manager, logger *slog.Logger,
 	heroDo *domain.HeroDomain,
 	storageDo *storagedo.StorageDomain,
 ) *HeroUseCase {
 	uc := &HeroUseCase{
-		log:       log.NewHelper(log.With(logger, "module", "player/hero/gate/biz")),
+		log:       logger.With("module", "player/hero/gate/biz"),
 		mgr:       mgr,
 		heroDo:    heroDo,
 		storageDo: storageDo,
@@ -32,7 +33,7 @@ func NewHeroUseCase(mgr *core.Manager, logger log.Logger,
 }
 
 type HeroUseCase struct {
-	log       *log.Helper
+	log       *slog.Logger
 	mgr       *core.Manager
 	heroDo    *domain.HeroDomain
 	storageDo *storagedo.StorageDomain
@@ -41,7 +42,7 @@ type HeroUseCase struct {
 func (uc *HeroUseCase) onCreated(ctx core.Context) error {
 	for _, d := range gamedata.GetHeroConstantData().HeroDataList {
 		if _, err := uc.heroDo.UnlockHero(ctx, d); err != nil {
-			uc.log.WithContext(ctx).Errorf("unlock hero on created failed. %+v", err)
+			uc.log.ErrorContext(ctx, "unlock hero on created failed", "error", err)
 			continue
 		}
 
@@ -79,7 +80,7 @@ func (uc *HeroUseCase) OnStorageUpdated(ctx core.Context, arg *life.EventArg) er
 
 		if uc.storageDo.CanCost(ctx, heroData.CostCosts) == nil {
 			if newHero, err := uc.unlockHero(ctx, heroData, heroData.CostCosts); err != nil {
-				uc.log.WithContext(ctx).Errorf("unlock hero failed. %+v", err)
+				uc.log.ErrorContext(ctx, "unlock hero failed", "error", err)
 			} else {
 				newHeroes = append(newHeroes, newHero)
 			}

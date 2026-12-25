@@ -1,16 +1,16 @@
 package domain
 
 import (
-	"github.com/go-kratos/kratos/v2/log"
+	"log/slog"
 )
 
 type PlunderDomain struct {
-	log *log.Helper
+	log *slog.Logger
 }
 
-func NewPlunderDomain(logger log.Logger) *PlunderDomain {
+func NewPlunderDomain(logger *slog.Logger) *PlunderDomain {
 	do := &PlunderDomain{
-		log: log.NewHelper(log.With(logger, "module", "player/gate/domain/plunder")),
+		log: logger.With("module", "player/gate/domain/plunder"),
 	}
 
 	return do

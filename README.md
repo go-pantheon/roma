@@ -6,7 +6,7 @@
 <p align="center">
 <a href="https://github.com/go-pantheon/roma/actions"><img src="https://github.com/go-pantheon/roma/workflows/Go/badge.svg" alt="Build Status"></a>
 <a href="https://github.com/go-pantheon/roma/releases"><img src="https://img.shields.io/github/v/release/go-pantheon/roma" alt="Latest Release"></a>
-<a href="https://github.com/go-kratos/kratos"><img src="https://img.shields.io/badge/Kratos-v2.8.4-blue" alt="Kratos"></a>
+<a href="https://github.com/go-kratos/kratos"><img src="https://img.shields.io/badge/Kratos-v3.0.0-blue" alt="Kratos"></a>
 <a href="https://pkg.go.dev/github.com/go-pantheon/roma"><img src="https://pkg.go.dev/badge/github.com/go-pantheon/roma" alt="GoDoc"></a>
 <a href="https://goreportcard.com/report/github.com/go-pantheon/roma"><img src="https://goreportcard.com/badge/github.com/go-pantheon/roma" alt="Go Report Card"></a>
 <a href="https://github.com/go-pantheon/roma/blob/main/LICENSE"><img src="https://img.shields.io/github/license/go-pantheon/roma" alt="License"></a>
@@ -198,8 +198,8 @@ Roma uses the following core technologies:
 
 | Technology/Component | Purpose                      | Version |
 | -------------------- | ---------------------------- | ------- |
-| Go                   | Primary development language | 1.24+   |
-| go-kratos            | Microservice framework       | v2.8.4  |
+| Go                   | Primary development language | 1.27.5+   |
+| go-kratos            | Microservice framework       | v3.0.0  |
 | gRPC                 | Inter-service communication  | v1.73.0 |
 | Protobuf             | Data serialization           | v1.36.6 |
 | etcd                 | Service discovery & registry | v3.6.1  |
@@ -474,7 +474,7 @@ package service
 import (
     "context"
 
-    "github.com/go-kratos/kratos/v2/log"
+    "log/slog"
     "github.com/go-pantheon/roma/app/player/internal/app/newmodule/gate/biz"
     "github.com/go-pantheon/roma/app/player/internal/core"
     climsg "github.com/go-pantheon/roma/gen/api/client/message"
@@ -484,12 +484,12 @@ type NewModuleService struct {
     climsg.UnimplementedNewModuleServiceServer
 
     uc  *biz.NewModuleUseCase
-    log *log.Helper
+    log *slog.Logger
 }
 
-func NewNewModuleService(logger log.Logger, uc *biz.NewModuleUseCase) climsg.NewModuleServiceServer {
+func NewNewModuleService(logger *slog.Logger, uc *biz.NewModuleUseCase) climsg.NewModuleServiceServer {
     return &NewModuleService{
-        log: log.NewHelper(log.With(logger, "module", "player/newmodule/gate/service")),
+        log: logger.With("module", "player/newmodule/gate/service"),
         uc:  uc,
     }
 }
@@ -507,17 +507,17 @@ func (s *NewModuleService) Echo(ctx context.Context, cs *climsg.CSEcho) (*climsg
 package biz
 
 import (
-    "github.com/go-kratos/kratos/v2/log"
+    "log/slog"
     "github.com/go-pantheon/roma/app/player/internal/app/newmodule/gate/domain"
     "github.com/go-pantheon/roma/app/player/internal/core"
     climsg "github.com/go-pantheon/roma/gen/api/client/message"
 )
 
-func NewNewModuleUseCase(mgr *core.Manager, logger log.Logger,
+func NewNewModuleUseCase(mgr *core.Manager, logger *slog.Logger,
     newmoduleDo *domain.NewModuleDomain,
 ) *NewModuleUseCase {
     uc := &NewModuleUseCase{
-        log:         log.NewHelper(log.With(logger, "module", "player/newmodule/gate/biz")),
+        log:         logger.With("module", "player/newmodule/gate/biz"),
         mgr:         mgr,
         newmoduleDo: newmoduleDo,
     }
@@ -529,7 +529,7 @@ func NewNewModuleUseCase(mgr *core.Manager, logger log.Logger,
 }
 
 type NewModuleUseCase struct {
-    log         *log.Helper
+    log         *slog.Logger
     mgr         *core.Manager
     newmoduleDo *domain.NewModuleDomain
 }
@@ -546,7 +546,7 @@ func (uc *NewModuleUseCase) Echo(ctx core.Context, cs *climsg.CSEcho) (*climsg.S
     // Call domain service to handle business logic
     result, err := uc.newmoduleDo.ProcessEcho(ctx, cs.Msg)
     if err != nil {
-        uc.log.WithContext(ctx).Errorf("process echo failed: %+v", err)
+        uc.log.ErrorContext(ctx, "process echo failed", "error", err)
         sc.Code = climsg.SCEcho_ErrUnspecified
         return sc, nil
     }
@@ -568,18 +568,18 @@ func (uc *NewModuleUseCase) Echo(ctx core.Context, cs *climsg.CSEcho) (*climsg.S
 package domain
 
 import (
-    "github.com/go-kratos/kratos/v2/log"
+    "log/slog"
     "github.com/go-pantheon/roma/app/player/internal/core"
     // "github.com/go-pantheon/roma/app/player/internal/app/newmodule/gate/domain/object"
 )
 
 type NewModuleDomain struct {
-    log *log.Helper
+    log *slog.Logger
 }
 
-func NewNewModuleDomain(logger log.Logger) *NewModuleDomain {
+func NewNewModuleDomain(logger *slog.Logger) *NewModuleDomain {
     return &NewModuleDomain{
-        log: log.NewHelper(log.With(logger, "module", "player/newmodule/gate/domain")),
+        log: logger.With("module", "player/newmodule/gate/domain"),
     }
 }
 
@@ -591,7 +591,7 @@ func (do *NewModuleDomain) ProcessEcho(ctx core.Context, msg string) (string, er
     // e.g.: verify permissions, check conditions, update state, etc.
     processedMsg := "Echo: " + msg
 
-    do.log.WithContext(ctx).Infof("processed echo message: %s -> %s", msg, processedMsg)
+    do.log.InfoContext(ctx, "processed echo message", "input", msg, "output", processedMsg)
 
     return processedMsg, nil
 }
@@ -656,9 +656,9 @@ func (o *NewModuleData) EncodeClient() *climsg.NewModuleProto {
 package registry
 
 import (
-    "github.com/go-kratos/kratos/v2/log"
-    "github.com/go-kratos/kratos/v2/transport/grpc"
-    "github.com/go-kratos/kratos/v2/transport/http"
+    "log/slog"
+    "github.com/go-kratos/kratos/v3/transport/grpc"
+    "github.com/go-kratos/kratos/v3/transport/http"
     climsg "github.com/go-pantheon/roma/gen/api/client/message"
 )
 
@@ -674,12 +674,12 @@ type NewModuleRegistrar struct {
 
 func (r *NewModuleRegistrar) GrpcRegister(s *grpc.Server) {
     climsg.RegisterNewModuleServiceServer(s, r.svc)
-    log.Infof("Register newmodule gRPC service")
+    slog.Info("Register newmodule gRPC service")
 }
 
 func (r *NewModuleRegistrar) HttpRegister(s *http.Server) {
     climsg.RegisterNewModuleServiceHTTPServer(s, r.svc)
-    log.Infof("Register newmodule HTTP service")
+    slog.Info("Register newmodule HTTP service")
 }
 ```
 
@@ -865,3 +865,7 @@ This project is licensed under the [MIT License](https://github.com/go-pantheon/
   <p>✨ <strong>Roma Game Core Business Service</strong> - High-performance game server framework<p>
   <p>🏛️ <em>Part of the go-pantheon ecosystem</em> 🏛️</p>
 </div>
+
+## Development checks
+
+Run `python3 -B tools/check.py quick` from the repository root. See [check prerequisites and commands](docs/conventions.md) and [repository layout](docs/architecture.md).

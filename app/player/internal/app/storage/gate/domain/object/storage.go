@@ -1,9 +1,9 @@
 package object
 
 import (
+	"log/slog"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain/userregister"
 	"github.com/go-pantheon/roma/gamedata"
@@ -77,7 +77,7 @@ func (o *Storage) DecodeServer(p proto.Message) error {
 
 	for id, count := range op.Items {
 		if prize, err := gamedata.TryNewItemPrize(id, count); err != nil {
-			log.Errorf("decode item info error: %+v", err)
+			slog.Error("decode item info error", "error", err)
 		} else {
 			o.Items[prize.Data().Id()] = NewItemInfo(prize.Data(), count)
 		}
@@ -85,7 +85,7 @@ func (o *Storage) DecodeServer(p proto.Message) error {
 
 	for id, count := range op.Packs {
 		if info, err := gamedata.TryNewPackPrize(id, count); err != nil {
-			log.Errorf("decode pack info error: %+v", err)
+			slog.Error("decode pack info error", "error", err)
 		} else {
 			o.Packs[info.Data().Id()] = NewPackInfo(info.Data(), count)
 		}
@@ -93,7 +93,7 @@ func (o *Storage) DecodeServer(p proto.Message) error {
 
 	for _, pr := range op.RecoveryInfos {
 		if info, err := decodeRecoveryInfo(pr, o.Items); err != nil {
-			log.Errorf("decode recoverable item error: %+v", err)
+			slog.Error("decode recoverable item error", "error", err)
 		} else {
 			o.RecoveryInfos[info.Id] = info
 		}

@@ -1,7 +1,8 @@
 package biz
 
 import (
-	"github.com/go-kratos/kratos/v2/log"
+	"log/slog"
+
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
 )
@@ -9,12 +10,12 @@ import (
 const MaxOffsetSec = 30
 
 type SystemUseCase struct {
-	log *log.Helper
+	log *slog.Logger
 }
 
-func NewSystemUseCase(mgr *core.Manager, logger log.Logger) *SystemUseCase {
+func NewSystemUseCase(mgr *core.Manager, logger *slog.Logger) *SystemUseCase {
 	uc := &SystemUseCase{
-		log: log.NewHelper(log.With(logger, "module", "player/system/gate/biz")),
+		log: logger.With("module", "player/system/gate/biz"),
 	}
 
 	return uc

@@ -1,7 +1,8 @@
 package domain
 
 import (
-	"github.com/go-kratos/kratos/v2/log"
+	"log/slog"
+
 	"github.com/go-pantheon/roma/app/player/internal/app/storage/gate/domain/object"
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	"github.com/go-pantheon/roma/gamedata"
@@ -13,14 +14,14 @@ import (
 	"github.com/go-pantheon/roma/pkg/zerrors"
 )
 
-func NewStorageDomain(logger log.Logger) *StorageDomain {
+func NewStorageDomain(logger *slog.Logger) *StorageDomain {
 	return &StorageDomain{
-		log: log.NewHelper(log.With(logger, "module", "player/storage/gate/domain")),
+		log: logger.With("module", "player/storage/gate/domain"),
 	}
 }
 
 type StorageDomain struct {
-	log *log.Helper
+	log *slog.Logger
 }
 
 func (do *StorageDomain) AfterUpdate(ctx core.Context, updateInfo *object.UpdateInfo, src adv1.ItemSource, silent bool) {
@@ -97,7 +98,7 @@ func (do *StorageDomain) UsePack(ctx core.Context, packData *gamedata.ResourcePa
 	}
 
 	if len(prizes.Items()) == 0 {
-		do.log.WithContext(ctx).Errorf("%s. uid=%d pack=%d", zerrors.ErrEmptyPrize, ctx.UID(), packData.Id())
+		do.log.ErrorContext(ctx, "empty prize", "error", zerrors.ErrEmptyPrize, "uid", ctx.UID(), "pack", packData.Id())
 		return prizes, nil
 	}
 

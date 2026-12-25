@@ -1,6 +1,7 @@
 package server
 
 import (
+	"github.com/go-pantheon/roma/app/room/internal/placement"
 	"github.com/go-pantheon/roma/app/room/internal/server/registry"
 	"github.com/google/wire"
 )
@@ -10,4 +11,5 @@ var ProviderSet = wire.NewSet(
 	NewGRPCServer,
 	NewHTTPServer,
 	NewRegistrar,
+	NewEtcd, placement.Acquire,
 )

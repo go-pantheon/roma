@@ -3,8 +3,8 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/fabrica-util/xid"
@@ -18,13 +18,13 @@ import (
 type UserAdmin struct {
 	adminv1.UnimplementedUserAdminServer
 
-	log *log.Helper
+	log *slog.Logger
 	uc  *biz.UserUseCase
 }
 
-func NewUserAdmin(logger log.Logger, uc *biz.UserUseCase) adminv1.UserAdminServer {
+func NewUserAdmin(logger *slog.Logger, uc *biz.UserUseCase) adminv1.UserAdminServer {
 	return &UserAdmin{
-		log: log.NewHelper(log.With(logger, "module", "player/user/admin/service")),
+		log: logger.With("module", "player/user/admin/service"),
 		uc:  uc,
 	}
 }
@@ -64,7 +64,7 @@ func (s *UserAdmin) UserList(ctx context.Context, req *adminv1.UserListRequest) 
 	for _, p := range protos {
 		u, err := toUserProto(p)
 		if err != nil {
-			s.log.WithContext(ctx).Errorf("user proto convert failed. %+v", err)
+			s.log.ErrorContext(ctx, "user proto convert failed", "error", err)
 			continue
 		}
 

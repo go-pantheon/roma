@@ -21,11 +21,11 @@ func NewRouteTableManager(rdb redisgo.UniversalClient) (*RouteTableManager, func
 	cache := NewRouteTableCache(rt, serviceName, 10*time.Second)
 
 	return &RouteTableManager{
-			routeTable: rt,
-			cache:      cache,
-		}, func() {
-			_ = cache.Stop(context.Background())
-		}
+		routeTable: rt,
+		cache:      cache,
+	}, func() {
+		_ = cache.Stop(context.Background())
+	}
 }
 
 func (m *RouteTableManager) GetEndpoint(ctx context.Context, uid int64, color string) (string, error) {

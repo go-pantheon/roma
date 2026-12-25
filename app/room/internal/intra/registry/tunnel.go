@@ -1,9 +1,10 @@
 package registry
 
 import (
-	"github.com/go-kratos/kratos/v2/log"
-	"github.com/go-kratos/kratos/v2/transport/grpc"
-	"github.com/go-kratos/kratos/v2/transport/http"
+	"log/slog"
+
+	"github.com/go-kratos/kratos/v3/transport/grpc"
+	"github.com/go-kratos/kratos/v3/transport/http"
 	intrav1 "github.com/go-pantheon/roma/gen/api/server/room/intra/v1"
 )
 
@@ -19,9 +20,9 @@ func NewIntraRegistrar(tunnel intrav1.TunnelServiceServer) *IntraRegistrar {
 
 func (r *IntraRegistrar) GrpcRegister(s *grpc.Server) {
 	intrav1.RegisterTunnelServiceServer(s, r.tunnel)
-	log.Infof("Register infra gRPC service")
+	slog.Info("Register infra gRPC service")
 }
 
 func (r *IntraRegistrar) HttpRegister(s *http.Server) {
-	log.Infof("Register infra HTTP service")
+	slog.Info("Register infra HTTP service")
 }

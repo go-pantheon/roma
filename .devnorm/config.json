@@ -1,0 +1,24 @@
+{
+  "commitCmd": [
+    "python3",
+    "-B",
+    "tools/check.py",
+    "format"
+  ],
+  "quickCmd": [
+    "python3",
+    "-B",
+    "tools/check.py",
+    "quick"
+  ],
+  "fullCmd": [
+    "python3",
+    "-B",
+    "tools/check.py",
+    "full"
+  ],
+  "targetBranches": [
+    "main",
+    "develop"
+  ]
+}

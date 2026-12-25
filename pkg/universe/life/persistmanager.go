@@ -2,9 +2,9 @@ package life
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/fabrica-util/xsync"
@@ -14,7 +14,7 @@ import (
 type PersistManager struct {
 	xsync.Stoppable
 
-	log       *log.Helper
+	log       *slog.Logger
 	persister Persistent
 
 	changedModules *ChangedModules
@@ -23,7 +23,7 @@ type PersistManager struct {
 	saveChan        chan VersionProto
 }
 
-func newPersistManager(log *log.Helper, persister Persistent) (s *PersistManager) {
+func newPersistManager(log *slog.Logger, persister Persistent) (s *PersistManager) {
 	s = &PersistManager{
 		Stoppable:       xsync.NewStopper(constants.PersistManagerStopTimeout),
 		log:             log,
@@ -44,7 +44,7 @@ func (s *PersistManager) Change(ctx context.Context, modules []ModuleKey, immedi
 	s.changedModules.Add(modules)
 
 	if err := s.persister.Refresh(ctx); err != nil {
-		s.log.WithContext(ctx).Errorf("persister refresh failed. oid=%d %+v", s.ID(), err)
+		s.log.ErrorContext(ctx, "persister refresh failed", "oid", s.ID(), "error", err)
 	}
 
 	if immediately {

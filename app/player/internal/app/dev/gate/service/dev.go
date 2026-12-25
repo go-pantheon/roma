@@ -2,8 +2,8 @@ package service
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/roma/app/player/internal/app/dev/gate/biz"
 	"github.com/go-pantheon/roma/app/player/internal/app/dev/gate/cmds/cmdregistrar"
@@ -16,13 +16,13 @@ import (
 type DevService struct {
 	climsg.UnimplementedDevServiceServer
 
-	log *log.Helper
+	log *slog.Logger
 	uc  *biz.DevUseCase
 }
 
-func NewDevService(logger log.Logger, uc *biz.DevUseCase, rg *cmdregistrar.Registrar) climsg.DevServiceServer {
+func NewDevService(logger *slog.Logger, uc *biz.DevUseCase, rg *cmdregistrar.Registrar) climsg.DevServiceServer {
 	return &DevService{
-		log: log.NewHelper(log.With(logger, "module", "player/dev/gate/service")),
+		log: logger.With("module", "player/dev/gate/service"),
 		uc:  uc,
 	}
 }

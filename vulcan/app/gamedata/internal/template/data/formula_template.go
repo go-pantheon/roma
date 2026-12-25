@@ -2,12 +2,13 @@ package data
 
 import (
 	"bytes"
+	"log/slog"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"text/template"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-util/camelcase"
 	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/roma/vulcan/app/gamedata/internal/parser/field"
@@ -92,7 +93,8 @@ func NewFormulaService(project string, sh sheet.Sheet) *FormulaService {
 
 		return nil
 	}); err != nil {
-		log.Fatalf("walk field metadata error. %+v", err)
+		slog.Error("walk field metadata failed", "error", err)
+		os.Exit(1)
 	}
 
 	s.HasFields = len(s.Fields) > 0

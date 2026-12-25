@@ -1,24 +1,28 @@
 package main
 
 import (
+	"context"
 	"flag"
+	"log/slog"
 	"path/filepath"
+	"time"
 
-	"github.com/go-kratos/kratos/v2"
-	"github.com/go-kratos/kratos/v2/config"
-	"github.com/go-kratos/kratos/v2/config/env"
-	"github.com/go-kratos/kratos/v2/config/file"
-	"github.com/go-kratos/kratos/v2/log"
-	"github.com/go-kratos/kratos/v2/registry"
-	"github.com/go-kratos/kratos/v2/transport/grpc"
-	"github.com/go-kratos/kratos/v2/transport/http"
+	"github.com/go-kratos/kratos/v3"
+	"github.com/go-kratos/kratos/v3/config"
+	"github.com/go-kratos/kratos/v3/config/env"
+	"github.com/go-kratos/kratos/v3/config/file"
+	"github.com/go-kratos/kratos/v3/registry"
+	"github.com/go-kratos/kratos/v3/transport/grpc"
+	"github.com/go-kratos/kratos/v3/transport/http"
 	"github.com/go-pantheon/fabrica-kit/metrics"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/trace"
 	"github.com/go-pantheon/fabrica-kit/xlog"
 	"github.com/go-pantheon/fabrica-net/http/health"
 	"github.com/go-pantheon/fabrica-util/xtime"
+	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/biz"
 	"github.com/go-pantheon/roma/app/room/internal/conf"
+	"github.com/go-pantheon/roma/app/room/internal/placement"
 	"github.com/go-pantheon/roma/gamedata"
 )
 
@@ -32,7 +36,7 @@ func init() {
 	flag.StringVar(&gameDataDir, "gamedata", "gen/gamedata/json", "config path, eg: -gamedata json")
 }
 
-func newApp(logger log.Logger, hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar) *kratos.App {
+func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, shard placement.Shard, rooms *biz.RoomUseCase) *kratos.App {
 	md := map[string]string{
 		profile.ServiceKey: label.Service,
 		profile.ProfileKey: label.Profile,
@@ -41,6 +45,7 @@ func newApp(logger log.Logger, hs *http.Server, gs *grpc.Server, health *health.
 		profile.NodeKey:    label.Node,
 	}
 
+	shard.Advertise(md)
 	url, err := gs.Endpoint()
 	if err != nil {
 		panic(err)
@@ -52,7 +57,8 @@ func newApp(logger log.Logger, hs *http.Server, gs *grpc.Server, health *health.
 		kratos.Name(label.Service),
 		kratos.Version(label.Version),
 		kratos.Metadata(md),
-		kratos.Logger(logger),
+		kratos.BeforeStop(func(context.Context) error { rooms.Drain(); return nil }),
+		kratos.StopTimeout(3*time.Second),
 		kratos.Server(health, hs, gs),
 		kratos.Registrar(rr),
 	)
@@ -77,6 +83,12 @@ func main() {
 			file.NewSource(flagConf),
 		),
 	)
+	defer func() {
+		if err := c.Close(); err != nil {
+			slog.Error("close config", "error", err)
+		}
+	}()
+
 	if err := c.Load(); err != nil {
 		panic(err)
 	}
@@ -114,7 +126,7 @@ func main() {
 	}
 	defer cleanup()
 
-	log.Infof("[%s] is running", bc.Label.Service)
+	logger.Info("service is running", "service", bc.Label.Service)
 
 	if err = app.Run(); err != nil {
 		panic(err)

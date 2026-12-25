@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/fabrica-util/data/db/pg"
 	"github.com/go-pantheon/fabrica-util/errors"
@@ -24,21 +24,24 @@ const (
 var _ domain.OrderRepo = (*orderPgRepo)(nil)
 
 type orderPgRepo struct {
-	log  *log.Helper
+	log  *slog.Logger
 	data *pg.DB
 }
 
-func NewOrderPgRepo(data *pg.DB, logger log.Logger) (domain.OrderRepo, error) {
+func NewOrderPgRepo(data *pg.DB, logger *slog.Logger) (domain.OrderRepo, error) {
+	if err := pkg.EnsureOrders(data); err != nil {
+		return nil, err
+	}
 	r := &orderPgRepo{
 		data: data,
-		log:  log.NewHelper(log.With(logger, "module", "player/recharge/admin/data/order")),
+		log:  logger.With("module", "player/recharge/admin/data/order"),
 	}
 
 	return r, nil
 }
 
 func (r *orderPgRepo) GetByID(ctx context.Context, store pkg.Store, transId string) (*dbv1.OrderProto, error) {
-	query := fmt.Sprintf(`SELECT info, uid, store, trans_id, ack, ack_at
+	query := fmt.Sprintf(`SELECT (info::jsonb - 'token') || jsonb_build_object('purchased_at', COALESCE((info->>'purchased_ms')::bigint / 1000,(info->>'purchased_at')::bigint)), uid, store, trans_id, ack, ack_at
 		FROM "%s" WHERE trans_id = $1 AND store = $2 LIMIT 1`, _tableName)
 
 	row := r.data.QueryRowContext(ctx, query, transId, store)
@@ -58,7 +61,7 @@ func (r *orderPgRepo) GetByID(ctx context.Context, store pkg.Store, transId stri
 	}
 
 	if err = json.Unmarshal(infoJson, &o.Info); err != nil {
-		return nil, errors.Wrapf(err, "failed to unmarshal order info: %s", string(infoJson))
+		return nil, errors.Wrapf(err, "failed to unmarshal order info")
 	}
 
 	return &o, nil
@@ -76,7 +79,7 @@ func (r *orderPgRepo) GetList(ctx context.Context, index, limit int64, cond *dbv
 		return nil, 0, nil
 	}
 
-	query := fmt.Sprintf(`SELECT info, uid, store, trans_id, ack, ack_at FROM "%s" %s ORDER BY ack_at DESC LIMIT %d OFFSET %d`, _tableName, where, limit, index)
+	query := fmt.Sprintf(`SELECT (info::jsonb - 'token') || jsonb_build_object('purchased_at', COALESCE((info->>'purchased_ms')::bigint / 1000,(info->>'purchased_at')::bigint)), uid, store, trans_id, ack, ack_at FROM "%s" %s ORDER BY ack_at DESC LIMIT %d OFFSET %d`, _tableName, where, limit, index)
 
 	rows, err := r.data.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -97,7 +100,7 @@ func (r *orderPgRepo) GetList(ctx context.Context, index, limit int64, cond *dbv
 
 		err = json.Unmarshal(infoJson, &o.Info)
 		if err != nil {
-			return nil, 0, errors.Wrapf(err, "failed to unmarshal order info: %s", string(infoJson))
+			return nil, 0, errors.Wrapf(err, "failed to unmarshal order info")
 		}
 
 		orders = append(orders, &o)
@@ -111,9 +114,9 @@ func (r *orderPgRepo) GetList(ctx context.Context, index, limit int64, cond *dbv
 }
 
 func (r *orderPgRepo) UpdateAckStateByID(ctx context.Context, store pkg.Store, transId string, state dbv1.OrderAckState) error {
-	query := fmt.Sprintf(`UPDATE "%s" SET ack = $1, ack_at = $2 WHERE trans_id = $3 AND store = $4`, _tableName)
+	query := fmt.Sprintf(`UPDATE "%s" SET ack = $1, ack_at = $2 WHERE trans_id = $3 AND store = $4 AND ack IN ($5,$6) AND NOT (info::jsonb ? 'entitlement')`, _tableName)
 
-	tag, err := r.data.ExecContext(ctx, query, int32(state), time.Now().Unix(), transId, store)
+	tag, err := r.data.ExecContext(ctx, query, int32(state), time.Now().Unix(), transId, store, int32(dbv1.OrderAckState_ORDER_ACK_STATE_PENDING), int32(dbv1.OrderAckState_ORDER_ACK_STATE_WAITING))
 	if err != nil {
 		return errors.Wrapf(err, "failed to update ack state, store: %s, transId: %s, state: %s", store, transId, state.String())
 	}
@@ -183,7 +186,7 @@ func (r *orderPgRepo) buildWhere(cond *dbv1.OrderProto) (string, []any) {
 		}
 
 		if cond.Info.PurchasedAt > 0 {
-			where = append(where, fmt.Sprintf("(info->>'purchased_at')::bigint = $%d", argId))
+			where = append(where, fmt.Sprintf("COALESCE((info->>'purchased_ms')::bigint / 1000,(info->>'purchased_at')::bigint) = $%d", argId))
 			args = append(args, cond.Info.PurchasedAt)
 		}
 	}

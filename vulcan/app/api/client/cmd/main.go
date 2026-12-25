@@ -105,7 +105,7 @@ func gen(base string, mcs []*compilers.ModsCompiler, scs []*compilers.SeqCompile
 		return err
 	}
 
-	_, err := cmd.CmdExecute(dir, "gofmt", "-w", dir)
+	err := cmd.Format(dir)
 	if err != nil {
 		panic(err)
 	}

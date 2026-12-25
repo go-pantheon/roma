@@ -1,0 +1,98 @@
+name: Room ownership and settlement integration
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "**/*.go"
+      - "go.mod"
+      - "go.sum"
+      - "deps/**"
+      - ".github/workflows/room-integration.yml"
+  push:
+    branches: [main, develop]
+    paths:
+      - "**/*.go"
+      - "go.mod"
+      - "go.sum"
+      - "deps/**"
+      - ".github/workflows/room-integration.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  room:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: roma_settlement_test
+          POSTGRES_PASSWORD: ephemeral
+        ports:
+          - 5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d roma_settlement_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+      etcd:
+        image: quay.io/coreos/etcd:v3.7.5
+        env:
+          ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+          ETCD_ADVERTISE_CLIENT_URLS: http://127.0.0.1:2379
+        ports:
+          - 2379
+        options: >-
+          --health-cmd "etcdctl endpoint health"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+      mongo:
+        image: mongo:7.0
+        ports:
+          - 27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1})'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - run: go work init . ./deps/fabrica-kit ./deps/fabrica-net ./deps/fabrica-util
+      - name: Verify owner handoff, room lifecycle and durable commands
+        env:
+          ROMA_ROOM_ETCD_ADDR: 127.0.0.1:${{ job.services.etcd.ports[2379] }}
+          ROMA_SETTLEMENT_TEST_DSN: postgres://postgres:ephemeral@127.0.0.1:${{ job.services.postgres.ports[5432] }}/roma_settlement_test?sslmode=disable
+          ROMA_ROOM_REDIS_ADDR: 127.0.0.1:${{ job.services.redis.ports[6379] }}
+          ROMA_ROOM_MONGO_ADDR: 127.0.0.1:${{ job.services.mongo.ports[27017] }}
+        run: >-
+          go test -race -tags=integration -count=1 -timeout=90s -v
+          ./app/room/internal/app/room/admin/data
+          ./app/room/internal/app/room/gate/data
+          ./app/room/internal/placement
+          ./app/player/internal/app/recharge/gate/data
+          ./pkg/settlement
+          ./app/player/cmd/settle

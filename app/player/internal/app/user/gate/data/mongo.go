@@ -2,9 +2,9 @@ package data
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
@@ -27,15 +27,15 @@ const (
 var _ domain.UserRepo = (*userMongoRepo)(nil)
 
 type userMongoRepo struct {
-	log  *log.Helper
+	log  *slog.Logger
 	repo *xmongo.BaseRepo
 }
 
-func NewUserMongoRepo(data *mongo.Database, logger log.Logger) (r domain.UserRepo, err error) {
+func NewUserMongoRepo(data *mongo.Database, logger *slog.Logger) (r domain.UserRepo, err error) {
 	coll := data.Collection(_mongoUserTableName)
 	repo := &userMongoRepo{
 		repo: xmongo.NewBaseRepo(coll),
-		log:  log.NewHelper(log.With(logger, "module", "player/user/gate/data/mongo")),
+		log:  logger.With("module", "player/user/gate/data/mongo"),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

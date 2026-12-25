@@ -2,8 +2,8 @@ package data
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/admin/domain"
@@ -21,15 +21,15 @@ const (
 var _ domain.UserRepo = (*userMongoRepo)(nil)
 
 type userMongoRepo struct {
-	log  *log.Helper
+	log  *slog.Logger
 	data *mongo.Database
 	coll *mongo.Collection
 }
 
-func NewUserMongoRepo(data *mongo.Database, logger log.Logger) domain.UserRepo {
+func NewUserMongoRepo(data *mongo.Database, logger *slog.Logger) domain.UserRepo {
 	return &userMongoRepo{
 		data: data,
-		log:  log.NewHelper(log.With(logger, "module", "player/user/admin/data")),
+		log:  logger.With("module", "player/user/admin/data"),
 		coll: data.Collection(_mongoUserTableName),
 	}
 }

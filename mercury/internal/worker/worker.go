@@ -1,13 +1,16 @@
 package worker
 
 import (
+	"bytes"
+	"compress/zlib"
 	"context"
 	"fmt"
+	"io"
+	"log/slog"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-net/client"
 	tcp "github.com/go-pantheon/fabrica-net/tcp/client"
 	"github.com/go-pantheon/fabrica-net/xnet"
@@ -31,14 +34,14 @@ var _ core.Worker = (*Worker)(nil)
 type Worker struct {
 	xsync.Stoppable
 
-	logger log.Logger
-	log    *log.Helper
+	log *slog.Logger
 
 	tcpCli   *tcp.Client
 	adminCli *core.AdminClients
 	dialog   xnet.ClientDialog
 
 	taskChan chan task.Taskable
+	partial  *clipkt.Packet // owned by the work loop
 
 	userId     int64
 	sid        int64
@@ -56,10 +59,10 @@ type Worker struct {
 	PushMsgCount  atomic.Uint32
 }
 
-func NewWorker(userId int64, logger log.Logger) *Worker {
+func NewWorker(userId int64, logger *slog.Logger) *Worker {
 	w := &Worker{
 		Stoppable:     xsync.NewStopper(time.Second * 10),
-		logger:        logger,
+		log:           logger.With("module", fmt.Sprintf("worker-%d", userId)),
 		userId:        userId,
 		sid:           core.ServerId(),
 		hsInfo:        &HandshakeInfo{},
@@ -67,8 +70,6 @@ func NewWorker(userId int64, logger log.Logger) *Worker {
 		taskChan:      make(chan task.Taskable),
 		CompletedChan: make(chan struct{}),
 	}
-
-	w.log = log.NewHelper(log.With(logger, "module", fmt.Sprintf("worker-%d", userId)))
 
 	return w
 }
@@ -109,7 +110,7 @@ func (w *Worker) Start(ctx context.Context, jobs []*job.Job) (err error) {
 func (w *Worker) Run(ctx context.Context, jobs []*job.Job) error {
 	w.startTime = time.Now()
 
-	w.log.Infof("[worker-%d] connect to gate: %s", w.userId, w.tcpCli.Bind())
+	w.log.InfoContext(ctx, "connect to gate", "uid", w.UID(), "bind", w.tcpCli.Bind())
 
 	eg, ctx := errgroup.WithContext(ctx)
 	eg.Go(func() error {
@@ -124,7 +125,9 @@ func (w *Worker) Run(ctx context.Context, jobs []*job.Job) error {
 		return w.assign(ctx, jobs)
 	})
 	eg.Go(func() error {
-		return w.work(ctx)
+		heartbeat := time.NewTicker(core.AppConf().HeartbeatInterval.AsDuration())
+		defer heartbeat.Stop()
+		return w.work(ctx, heartbeat.C)
 	})
 
 	return eg.Wait()
@@ -134,64 +137,98 @@ func (w *Worker) assign(ctx context.Context, jobs []*job.Job) error {
 	dealTicker := time.NewTicker(core.AppConf().WorkMinInterval.AsDuration())
 	defer dealTicker.Stop()
 
-	heartbeatTicker := time.NewTicker(core.AppConf().HeartbeatInterval.AsDuration())
-	defer heartbeatTicker.Stop()
+	defer close(w.taskChan)
 
 	for _, j := range jobs {
 		for _, t := range j.Tasks {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-heartbeatTicker.C:
-				w.taskChan <- system.NewHeartbeatTask()
 			case <-dealTicker.C:
-				w.taskChan <- t
 			}
-		}
-	}
-
-	close(w.taskChan)
-
-	return nil
-}
-
-func (w *Worker) work(ctx context.Context) error {
-	return xsync.Run(func() error {
-		for {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case t, ok := <-w.taskChan:
+			case w.taskChan <- t:
+			}
+		}
+	}
+	return nil
+}
+
+// A heartbeat is an independent request. Schedule it only between complete
+// messages, never instead of a queued task or between two fragments.
+func (w *Worker) work(ctx context.Context, heartbeat <-chan time.Time) error {
+	return xsync.Run(func() error {
+		for {
+			tick := heartbeat
+			if w.partial != nil {
+				tick = nil
+			}
+			var t task.Taskable
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-tick:
+				t = system.NewHeartbeatTask()
+			case next, ok := <-w.taskChan:
 				if !ok {
+					if w.partial != nil {
+						return errors.New("incomplete fragment sequence")
+					}
 					w.complete()
 					return w.Stop(ctx)
 				}
-
-				if err := w.send(t.CSPacket()); err != nil {
-					return err
-				}
-
-				for {
-					done, err := w.receive(ctx, t)
-					if err != nil {
-						return err
-					}
-
-					if done {
-						break
-					}
-				}
+				t = next
+			}
+			if err := w.exchange(ctx, t); err != nil {
+				return err
 			}
 		}
 	})
 }
 
-func (w *Worker) send(pkt *clipkt.Packet) (err error) {
-	pkt.Index = w.session.IncreaseCSIndex()
-
-	if pkt.Obj == 0 {
-		pkt.Obj = w.UID()
+func (w *Worker) exchange(ctx context.Context, t task.Taskable) error {
+	if err := w.send(t); err != nil {
+		return err
 	}
+	if w.partial != nil {
+		return nil
+	}
+	for {
+		done, err := w.receive(ctx, t)
+		if err != nil || done {
+			return err
+		}
+	}
+}
+
+func validNext(prev, p *clipkt.Packet) bool {
+	if p.FragId == 0 {
+		return prev == nil && p.FragIndex == 0 && p.FragCount == 0
+	}
+	if p.FragCount < 2 || p.FragCount > 256 || p.FragIndex < 0 || p.FragIndex >= p.FragCount || len(p.Data) == 0 {
+		return false
+	}
+	if prev == nil {
+		return p.FragIndex == 0
+	}
+	return p.FragIndex == prev.FragIndex+1 && p.FragId == prev.FragId && p.FragCount == prev.FragCount &&
+		p.Mod == prev.Mod && p.Seq == prev.Seq && p.RouteId == prev.RouteId && p.ConnId == prev.ConnId && p.DataVersion == prev.DataVersion
+}
+
+func (w *Worker) send(t task.Taskable) (err error) {
+	routeID, err := t.RouteID(w)
+	if err != nil {
+		return err
+	}
+
+	pkt := t.CSPacket()
+	pkt.RouteId = routeID
+	if !validNext(w.partial, pkt) {
+		return errors.New("invalid fragment sequence")
+	}
+	pkt.Index = w.session.IncreaseCSIndex()
 
 	in, err := proto.Marshal(pkt)
 	if err != nil {
@@ -202,7 +239,14 @@ func (w *Worker) send(pkt *clipkt.Packet) (err error) {
 	w.SentMsgCount.Add(1)
 	task.LogCS(w.log, w.UID(), pkt)
 
-	return w.dialog.Send(in)
+	if err := w.dialog.Send(in); err != nil {
+		return err
+	}
+	w.partial = nil
+	if pkt.FragIndex+1 < pkt.FragCount {
+		w.partial = pkt
+	}
+	return nil
 }
 
 func (w *Worker) receive(ctx context.Context, t task.Taskable) (done bool, err error) {
@@ -250,7 +294,34 @@ func (w *Worker) decode(pack []byte) (p *clipkt.Packet, err error) {
 		return nil, errors.Wrapf(err, "Packet unmarshal failed. uid=%d mod=%d seq=%d", w.UID(), p.Mod, p.Seq)
 	}
 
+	if p.Compress {
+		p.Data, err = decompressPacket(p.Data)
+		if err != nil {
+			return nil, errors.Wrapf(err, "Packet decompress failed. uid=%d mod=%d seq=%d", w.UID(), p.Mod, p.Seq)
+		}
+		p.Compress = false
+	}
 	return p, nil
+}
+
+func decompressPacket(data []byte) ([]byte, error) {
+	const maxResponseBytes = 4 << 20
+	reader, err := zlib.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	body, readErr := io.ReadAll(io.LimitReader(reader, maxResponseBytes+1))
+	closeErr := reader.Close()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	if len(body) > maxResponseBytes {
+		return nil, errors.New("decompressed packet too large")
+	}
+	return body, nil
 }
 
 func (w *Worker) Stop(ctx context.Context) error {
@@ -261,8 +332,8 @@ func (w *Worker) Stop(ctx context.Context) error {
 
 		w.workDuration = time.Since(w.startTime)
 
-		w.log.Infof("[worker-%d] closed", w.UID())
-		w.log.Infof(w.Output())
+		w.log.InfoContext(ctx, "worker closed", "uid", w.UID())
+		w.log.InfoContext(ctx, w.Output())
 
 		return nil
 	})
@@ -270,7 +341,7 @@ func (w *Worker) Stop(ctx context.Context) error {
 
 func (w *Worker) SetClientUser(p *climsg.UserProto) {
 	w.clientUser = p
-	w.log.Infof("[worker-%d] set client user: %s", w.UID(), protojson.Format(p))
+	w.log.Info("set client user", "uid", w.UID(), "user", protojson.Format(p))
 }
 
 func (w *Worker) GetClientUser() (*climsg.UserProto, error) {
@@ -284,7 +355,7 @@ func (w *Worker) GetClientUser() (*climsg.UserProto, error) {
 func (w *Worker) Output() string {
 	var s strings.Builder
 
-	s.WriteString(fmt.Sprintf("[worker-%d] ", w.UID()))
+	fmt.Fprintf(&s, "[worker-%d] ", w.UID())
 
 	if w.completed.Load() {
 		s.WriteString("completed.")
@@ -292,10 +363,10 @@ func (w *Worker) Output() string {
 		s.WriteString("not completed.")
 	}
 
-	s.WriteString(fmt.Sprintf(" spent: %.4fs", w.workDuration.Seconds()))
-	s.WriteString(fmt.Sprintf(" sent: %d", w.SentMsgCount.Load()))
-	s.WriteString(fmt.Sprintf(" recv: %d", w.RecvMsgCount.Load()))
-	s.WriteString(fmt.Sprintf(" push: %d", w.PushMsgCount.Load()))
+	fmt.Fprintf(&s, " spent: %.4fs", w.workDuration.Seconds())
+	fmt.Fprintf(&s, " sent: %d", w.SentMsgCount.Load())
+	fmt.Fprintf(&s, " recv: %d", w.RecvMsgCount.Load())
+	fmt.Fprintf(&s, " push: %d", w.PushMsgCount.Load())
 
 	return s.String()
 }
@@ -304,7 +375,7 @@ func (w *Worker) complete() {
 	w.completed.Store(true)
 }
 
-func (w *Worker) Log() *log.Helper {
+func (w *Worker) Log() *slog.Logger {
 	return w.log
 }
 

@@ -3,10 +3,10 @@ package data
 import (
 	"context"
 	"database/sql"
+	"log/slog"
 	"strings"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/fabrica-util/data/db/pg"
 	"github.com/go-pantheon/fabrica-util/data/db/pg/migrate"
@@ -25,22 +25,22 @@ const (
 var _ domain.UserRepo = (*userPostgresRepo)(nil)
 
 type userPostgresRepo struct {
-	log  *log.Helper
+	log  *slog.Logger
 	data *pg.DB
 }
 
-func NewUserPostgresRepo(data *pg.DB, logger log.Logger) (domain.UserRepo, error) {
+func NewUserPostgresRepo(data *pg.DB, logger *slog.Logger) (domain.UserRepo, error) {
 	return newUserPostgresRepo(data, logger, userregister.AllModuleKeys())
 }
 
-func TestNewUserPostgresRepo(data *pg.DB, logger log.Logger, mods []life.ModuleKey) (domain.UserRepo, error) {
+func TestNewUserPostgresRepo(data *pg.DB, logger *slog.Logger, mods []life.ModuleKey) (domain.UserRepo, error) {
 	return newUserPostgresRepo(data, logger, mods)
 }
 
-func newUserPostgresRepo(data *pg.DB, logger log.Logger, _ []life.ModuleKey) (domain.UserRepo, error) {
+func newUserPostgresRepo(data *pg.DB, logger *slog.Logger, _ []life.ModuleKey) (domain.UserRepo, error) {
 	r := &userPostgresRepo{
 		data: data,
-		log:  log.NewHelper(log.With(logger, "module", "player/user/gate/data")),
+		log:  logger.With("module", "player/user/gate/data"),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -75,7 +75,8 @@ func (r *userPostgresRepo) Create(ctx context.Context, user *dbv1.UserProto, cti
 		return errors.Wrapf(err, "parsing module sql param")
 	}
 
-	vals := []any{user.Id, user.Sid, user.Version, user.ServerVersion}
+	vals := make([]any, 0, 4+len(modvals))
+	vals = append(vals, user.Id, user.Sid, user.Version, user.ServerVersion)
 	vals = append(vals, modvals...)
 
 	sqlbuilder := strings.Builder{}
@@ -190,7 +191,8 @@ func (r *userPostgresRepo) UpdateByID(ctx context.Context, uid int64, user *dbv1
 
 	sqlbuilder.WriteString(" WHERE id = $2 AND version = $3")
 
-	vals := []any{user.Version, uid, user.Version - 1}
+	vals := make([]any, 0, 3+len(modvals))
+	vals = append(vals, user.Version, uid, user.Version-1)
 	vals = append(vals, modvals...)
 
 	if _, err = r.data.ExecContext(ctx, sqlbuilder.String(), vals...); err != nil {

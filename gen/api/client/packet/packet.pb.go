@@ -4,6 +4,9 @@
 // 	protoc        (unknown)
 // source: packet/packet.proto
 
+// Regenerate from the workspace with python3 -B roma/tools/packet.py.
+// For the entire client API add --client janus or --client roma to avoid stale submodule bindings.
+
 package clipkt
 
 import (
@@ -28,19 +31,22 @@ const (
 // The message index number is incremented by 1 each time, and the message index number is unique within the same module
 // mod + seq + obj forms the unique ID of data
 type Packet struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Data          []byte                 `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`                                   // Serialized bytes of the cs/sc protocol in the message. If the corresponding protocol specifies that the data needs to be cached on the client, use data_version to compare the data version number
-	DataVersion   uint64                 `protobuf:"varint,2,opt,name=data_version,json=dataVersion,proto3" json:"data_version,omitempty"` // Data version number, default is 0. When greater than 0 and greater than the version of the same message (unique ID is the same), the data field is valid
-	Obj           int64                  `protobuf:"varint,3,opt,name=obj,proto3" json:"obj,omitempty"`                                    // Module object ID, according to the business agreement to pass the corresponding object ID
-	Mod           int32                  `protobuf:"varint,4,opt,name=mod,proto3" json:"mod,omitempty"`                                    // Module ID, globally unique
-	Seq           int32                  `protobuf:"varint,5,opt,name=seq,proto3" json:"seq,omitempty"`                                    // Message ID within the module, unique within the module
-	Ver           int32                  `protobuf:"varint,6,opt,name=ver,proto3" json:"ver,omitempty"`                                    // Packet Version, default 0 means no version
-	Index         int32                  `protobuf:"varint,7,opt,name=index,proto3" json:"index,omitempty"`                                // Message index number, increment
-	ConnId        int32                  `protobuf:"varint,8,opt,name=conn_id,json=connId,proto3" json:"conn_id,omitempty"`                // Connection ID, default 0 means only used in raw KCP Connection, otherwise it is the stream ID
-	FragId        int32                  `protobuf:"varint,9,opt,name=frag_id,json=fragId,proto3" json:"frag_id,omitempty"`                // Fragment ID, default 0 means no fragment. If frag_id is not 0, the data is a fragment of the message with the same frag_id.
-	FragCount     int32                  `protobuf:"varint,10,opt,name=frag_count,json=fragCount,proto3" json:"frag_count,omitempty"`      // Fragment Count, the number of fragments in the same frag_id
-	FragIndex     int32                  `protobuf:"varint,11,opt,name=frag_index,json=fragIndex,proto3" json:"frag_index,omitempty"`      // Fragment Index, belongs to the same frag_id
-	Compress      bool                   `protobuf:"varint,20,opt,name=compress,proto3" json:"compress,omitempty"`                         // Whether the data in the body is compressed. The default compression method is zlib
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Data        []byte                 `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`                                   // Serialized bytes of the cs/sc protocol in the message. If the corresponding protocol specifies that the data needs to be cached on the client, use data_version to compare the data version number
+	DataVersion uint64                 `protobuf:"varint,2,opt,name=data_version,json=dataVersion,proto3" json:"data_version,omitempty"` // Data version number, default is 0. When greater than 0 and greater than the version of the same message (unique ID is the same), the data field is valid
+	Obj         int64                  `protobuf:"varint,3,opt,name=obj,proto3" json:"obj,omitempty"`                                    // Business object ID. Does not select the route.
+	Mod         int32                  `protobuf:"varint,4,opt,name=mod,proto3" json:"mod,omitempty"`                                    // Module ID, globally unique
+	Seq         int32                  `protobuf:"varint,5,opt,name=seq,proto3" json:"seq,omitempty"`                                    // Message ID within the module, unique within the module
+	Ver         int32                  `protobuf:"varint,6,opt,name=ver,proto3" json:"ver,omitempty"`                                    // Packet Version, default 0 means no version
+	Index       int32                  `protobuf:"varint,7,opt,name=index,proto3" json:"index,omitempty"`                                // Message index number, increment
+	ConnId      int32                  `protobuf:"varint,8,opt,name=conn_id,json=connId,proto3" json:"conn_id,omitempty"`                // Connection ID, default 0 means only used in raw KCP Connection, otherwise it is the stream ID
+	FragId      int32                  `protobuf:"varint,9,opt,name=frag_id,json=fragId,proto3" json:"frag_id,omitempty"`                // Fragment ID, default 0 means no fragment. If frag_id is not 0, the data is a fragment of the message with the same frag_id.
+	FragCount   int32                  `protobuf:"varint,10,opt,name=frag_count,json=fragCount,proto3" json:"frag_count,omitempty"`      // Fragment Count, the number of fragments in the same frag_id
+	FragIndex   int32                  `protobuf:"varint,11,opt,name=frag_index,json=fragIndex,proto3" json:"frag_index,omitempty"`      // Fragment Index, belongs to the same frag_id
+	Compress    bool                   `protobuf:"varint,20,opt,name=compress,proto3" json:"compress,omitempty"`                         // Whether the data in the body is compressed. The default compression method is zlib
+	// Use the same positive room ID for creation, retries and all fragments.
+	// RoomList uses 0. The gateway always routes player requests to the session UID.
+	RouteId       int64 `protobuf:"varint,21,opt,name=route_id,json=routeId,proto3" json:"route_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -159,11 +165,18 @@ func (x *Packet) GetCompress() bool {
 	return false
 }
 
+func (x *Packet) GetRouteId() int64 {
+	if x != nil {
+		return x.RouteId
+	}
+	return 0
+}
+
 var File_packet_packet_proto protoreflect.FileDescriptor
 
 const file_packet_packet_proto_rawDesc = "" +
 	"\n" +
-	"\x13packet/packet.proto\x12\x06packet\"\xa9\x02\n" +
+	"\x13packet/packet.proto\x12\x06packet\"\xc4\x02\n" +
 	"\x06Packet\x12\x12\n" +
 	"\x04data\x18\x01 \x01(\fR\x04data\x12!\n" +
 	"\fdata_version\x18\x02 \x01(\x04R\vdataVersion\x12\x10\n" +
@@ -179,7 +192,8 @@ const file_packet_packet_proto_rawDesc = "" +
 	" \x01(\x05R\tfragCount\x12\x1d\n" +
 	"\n" +
 	"frag_index\x18\v \x01(\x05R\tfragIndex\x12\x1a\n" +
-	"\bcompress\x18\x14 \x01(\bR\bcompressB\x1aZ\x18api/client/packet;clipktb\x06proto3"
+	"\bcompress\x18\x14 \x01(\bR\bcompress\x12\x19\n" +
+	"\broute_id\x18\x15 \x01(\x03R\arouteIdB\x1aZ\x18api/client/packet;clipktb\x06proto3"
 
 var (
 	file_packet_packet_proto_rawDescOnce sync.Once

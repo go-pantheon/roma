@@ -2,8 +2,8 @@ package biz
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/domain"
 	"github.com/go-pantheon/roma/app/player/internal/app/recharge/pkg"
 	"github.com/go-pantheon/roma/app/player/internal/core"
@@ -11,14 +11,14 @@ import (
 )
 
 type RechargeUseCase struct {
-	log *log.Helper
+	log *slog.Logger
 	mgr *core.Manager
 	do  *domain.OrderDomain
 }
 
-func NewRechargeUseCase(mgr *core.Manager, do *domain.OrderDomain, logger log.Logger) *RechargeUseCase {
+func NewRechargeUseCase(mgr *core.Manager, do *domain.OrderDomain, logger *slog.Logger) *RechargeUseCase {
 	uc := &RechargeUseCase{
-		log: log.NewHelper(log.With(logger, "module", "player/recharge/admin/biz")),
+		log: logger.With("module", "player/recharge/admin/biz"),
 		mgr: mgr,
 		do:  do,
 	}

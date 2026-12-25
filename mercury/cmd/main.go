@@ -3,15 +3,15 @@ package main
 import (
 	"context"
 	"flag"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"syscall"
 
-	"github.com/go-kratos/kratos/v2/config"
-	"github.com/go-kratos/kratos/v2/config/env"
-	"github.com/go-kratos/kratos/v2/config/file"
-	"github.com/go-kratos/kratos/v2/log"
+	"github.com/go-kratos/kratos/v3/config"
+	"github.com/go-kratos/kratos/v3/config/env"
+	"github.com/go-kratos/kratos/v3/config/file"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xlog"
 	"github.com/go-pantheon/roma/gamedata"
@@ -75,11 +75,11 @@ func main() {
 	core.Init(&bc, logger)
 	gamedata.Load(gameDataDir)
 
-	log.Infof("[%s] is running. profile=%s, color=%s", Name, bc.Label.Profile, bc.Label.Color)
+	logger.Info("[" + Name + "] is running")
 
 	if err = run(logger); err != nil {
 		if errors.Is(err, workshopCompletedFlag) {
-			log.Infof("[%s] is completed. profile=%s, color=%s", Name, bc.Label.Profile, bc.Label.Color)
+			logger.Info("[" + Name + "] is completed")
 			return
 		}
 
@@ -89,7 +89,7 @@ func main() {
 
 var workshopCompletedFlag = errors.Errorf("mercury completed")
 
-func run(logger log.Logger) error {
+func run(logger *slog.Logger) error {
 	ws := newNormalWorkshop(logger)
 
 	eg, ctx := errgroup.WithContext(context.Background())

@@ -3,12 +3,12 @@ package life
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/router/routetable"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
@@ -25,7 +25,7 @@ type Manager struct {
 	xsync.Stoppable
 	*BuiltinEventFuncs
 
-	log *log.Helper
+	log *slog.Logger
 
 	group             singleflight.Group
 	statisticTicker   *time.Ticker
@@ -43,10 +43,10 @@ type Manager struct {
 type newContextFunc func(ctx context.Context, w *Worker) Context
 type newPersisterFunc func(ctx context.Context, id int64, allowBorn bool) (persister Persistent, born bool, err error)
 
-func NewManager(logger log.Logger, rt routetable.ReNewalRouteTable, pusher *data.PushRepo, newContext newContextFunc, newPersister newPersisterFunc) (m *Manager, stopFunc func() error) {
+func NewManager(logger *slog.Logger, rt routetable.ReNewalRouteTable, pusher *data.PushRepo, newContext newContextFunc, newPersister newPersisterFunc) (m *Manager, stopFunc func() error) {
 	m = &Manager{
 		Stoppable:         xsync.NewStopper(constants.ManagerStopTimeout),
-		log:               log.NewHelper(log.With(logger, "module", "universe/life/manager")),
+		log:               logger.With("module", "universe/life/manager"),
 		BuiltinEventFuncs: newBuiltinEventFuncs(),
 		appRouteTable:     rt,
 		pusher:            pusher,
@@ -81,7 +81,7 @@ func (m *Manager) Worker(ctx context.Context, oid int64, replier Responsive) (wo
 			old.setDisconnectErr(xerrors.ErrLogoutConflictingLogin)
 
 			if err := old.Stop(ctx); err != nil {
-				m.log.WithContext(ctx).Errorf("worker stop failed. oid=%d", oid)
+				m.log.ErrorContext(ctx, "worker stop failed", "oid", oid, "error", err)
 			}
 		}
 
@@ -261,7 +261,7 @@ func parseStoppedWorkerKey(key string) (id int64, unique uint64, err error) {
 func (m *Manager) removeStoppedWorker(ctx context.Context, key string) {
 	id, unique, err := parseStoppedWorkerKey(key)
 	if err != nil {
-		m.log.WithContext(ctx).Errorf("life.Manager.remove failed, invalid key. key=%s", key)
+		m.log.ErrorContext(ctx, "life.Manager.remove failed, invalid key", "key", key)
 		return
 	}
 

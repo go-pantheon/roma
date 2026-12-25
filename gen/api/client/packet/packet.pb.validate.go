@@ -80,6 +80,8 @@ func (m *Packet) validate(all bool) error {
 
 	// no validation rules for Compress
 
+	// no validation rules for RouteId
+
 	if len(errors) > 0 {
 		return PacketMultiError(errors)
 	}

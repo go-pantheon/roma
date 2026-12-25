@@ -1,7 +1,8 @@
 package user
 
 import (
-	"github.com/go-kratos/kratos/v2/log"
+	"log/slog"
+
 	"github.com/go-pantheon/roma/app/player/internal/app/dev/gate/biz"
 	"github.com/go-pantheon/roma/app/player/internal/app/dev/gate/cmds"
 	heroobj "github.com/go-pantheon/roma/app/player/internal/app/hero/gate/domain/object"
@@ -57,7 +58,7 @@ func (c *CreateAdminPlayerCommander) Func(ctx core.Context, args map[string]stri
 
 	prizes, err := gamedata.TryNewItemPrizes(amounts)
 	if err != nil {
-		log.Errorf("failed to create admin player. %+v", err)
+		slog.ErrorContext(ctx, "failed to create admin player", "error", err)
 
 		sc.Code = climsg.SCDevExecute_ErrArgFormat
 		sc.Message = life.ErrorMessage(err)

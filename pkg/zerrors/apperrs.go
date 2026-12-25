@@ -1,7 +1,7 @@
 package zerrors
 
 import (
-	kerrors "github.com/go-kratos/kratos/v2/errors"
+	kerrors "github.com/go-kratos/kratos/v3/errors"
 	"github.com/go-pantheon/fabrica-util/errors"
 )
 

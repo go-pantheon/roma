@@ -1,7 +1,8 @@
 package core
 
 import (
-	"github.com/go-kratos/kratos/v2/log"
+	"log/slog"
+
 	"github.com/go-pantheon/roma/mercury/internal/conf"
 )
 
@@ -9,16 +10,16 @@ var (
 	dep *Dependency
 )
 
-func Init(conf *conf.Bootstrap, log log.Logger) {
+func Init(conf *conf.Bootstrap, log *slog.Logger) {
 	dep = NewDependency(NewConfig(conf), log)
 }
 
 type Dependency struct {
 	conf Config
-	log  log.Logger
+	log  *slog.Logger
 }
 
-func NewDependency(conf Config, log log.Logger) *Dependency {
+func NewDependency(conf Config, log *slog.Logger) *Dependency {
 	return &Dependency{
 		conf: conf,
 		log:  log,

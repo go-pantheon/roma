@@ -1,9 +1,10 @@
 package registry
 
 import (
-	"github.com/go-kratos/kratos/v2/log"
-	"github.com/go-kratos/kratos/v2/transport/grpc"
-	"github.com/go-kratos/kratos/v2/transport/http"
+	"log/slog"
+
+	"github.com/go-kratos/kratos/v3/transport/grpc"
+	"github.com/go-kratos/kratos/v3/transport/http"
 	adminv1 "github.com/go-pantheon/roma/gen/api/server/player/admin/user/v1"
 )
 
@@ -21,10 +22,10 @@ func NewUserRegistrar(
 
 func (r *UserRegistrar) GrpcRegister(s *grpc.Server) {
 	adminv1.RegisterUserAdminServer(s, r.user)
-	log.Infof("Register user admin gRPC service")
+	slog.Info("Register user admin gRPC service")
 }
 
 func (r *UserRegistrar) HttpRegister(s *http.Server) {
 	adminv1.RegisterUserAdminHTTPServer(s, r.user)
-	log.Infof("Register user admin HTTP service")
+	slog.Info("Register user admin HTTP service")
 }

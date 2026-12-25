@@ -2,9 +2,11 @@ package service
 
 import (
 	"context"
+	"errors"
+	"io"
+	"log/slog"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/fabrica-net/xnet"
 	"github.com/go-pantheon/fabrica-util/xsync"
@@ -17,138 +19,131 @@ import (
 	"github.com/go-pantheon/roma/gen/app/room/service"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/go-pantheon/roma/pkg/universe/middleware/logging"
-	"github.com/pkg/errors"
-	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type TunnelService struct {
 	intrav1.UnimplementedTunnelServiceServer
 
-	log *log.Helper
-	mgr *core.Manager
+	log *slog.Logger
 	svc *service.RoomServices
 }
 
-func NewTunnelService(logger log.Logger, mgr *core.Manager, svc *service.RoomServices) intrav1.TunnelServiceServer {
+func NewTunnelService(logger *slog.Logger, svc *service.RoomServices) intrav1.TunnelServiceServer {
 	return &TunnelService{
-		log: log.NewHelper(log.With(logger, "module", "room/intra/tunnel")),
-		mgr: mgr,
+		log: logger.With("module", "room/intra/tunnel"),
 		svc: svc,
 	}
 }
 
-func (s *TunnelService) Tunnel(stream intrav1.TunnelService_TunnelServer) (err error) {
-	defer func() {
-		if err != nil {
-			s.log.Errorf("tunnel error: %+v", err)
-		}
-	}()
-
+func (s *TunnelService) Tunnel(stream intrav1.TunnelService_TunnelServer) error {
 	ctx := xcontext.TransferToServerContext(stream.Context())
-
 	if !life.IsGateContext(ctx) {
-		return errors.Errorf("must be called by Gateway. status=%d", xcontext.Status(ctx))
+		return status.Error(codes.PermissionDenied, "room tunnel requires Gate")
+	}
+	uid, oid := xcontext.UIDOrZero(ctx), xcontext.OIDOrZero(ctx)
+	if uid <= 0 || oid <= 0 {
+		return status.Error(codes.InvalidArgument, "room tunnel requires positive UID and OID")
 	}
 
-	oid, err := xcontext.OID(ctx)
-	if err != nil {
-		return err
-	}
-
-	sendFunc := func(p xnet.TunnelMessage) error {
-		return core.SendFunc(stream, p)
-	}
-
-	w, err := s.mgr.Worker(ctx, oid, core.NewResponser(sendFunc))
-	if err != nil {
-		return err
-	}
-
-	return s.run(ctx, w, stream)
-}
-
-func (s *TunnelService) run(ctx context.Context, w life.Workable, stream intrav1.TunnelService_TunnelServer) (err error) {
-	eg, ctx := errgroup.WithContext(ctx)
-	eg.Go(func() error {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-w.StopTriggered():
-			return xsync.ErrStopByTrigger
+	for {
+		in, err := receiveRequest(stream, oid)
+		if errors.Is(err, io.EOF) {
+			return nil
 		}
-	})
-	eg.Go(func() error {
-		return xsync.Run(func() error {
-			for {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				default:
-					if err = s.recv(w, stream); err != nil {
-						return err
-					}
-				}
-			}
-		})
-	})
-
-	if err = eg.Wait(); err != nil {
-		s.log.WithContext(ctx).Debugf("tunnel stopped. uid=%d signal=%v", w.ID(), err.Error())
-		return nil
-	}
-
-	return nil
-}
-
-func (s *TunnelService) recv(w life.Workable, stream intrav1.TunnelService_TunnelServer) (err error) {
-	var in *intrav1.TunnelRequest
-
-	if in, err = stream.Recv(); err != nil {
-		return errors.Wrapf(err, "intrav1.TunnelRequest recv failed")
-	}
-
-	if in == nil {
-		return nil
-	}
-
-	return w.EmitEventFunc(func(wctx life.Context) error {
-		return s.handle(wctx.(core.Context), in)
-	})
-}
-
-func (s *TunnelService) handle(wctx core.Context, in *intrav1.TunnelRequest) error {
-	logging.Req(wctx, s.log, in, logging.DefaultFilter)
-
-	st := time.Now()
-
-	out, err := handler.RoomHandle(wctx, s.svc, in)
-	if err != nil {
-		return err
-	}
-
-	if out == nil {
-		out, err = s.handleError(in)
 		if err != nil {
 			return err
 		}
+
+		start := time.Now()
+		logging.Req(ctx, s.log, in, logging.DefaultFilter)
+		out, err := s.handle(ctx, oid, in)
+		if err != nil {
+			return err
+		}
+		if resp, ok := out.(*intrav1.TunnelResponse); ok {
+			resp.ConnId = in.ConnId
+		}
+		// SendFunc returns the response to the pool, so finish reading it here.
+		logging.Resp(ctx, s.log, uid, out, time.Since(start), logging.DefaultFilter)
+		if err := core.SendFunc(stream, out); err != nil {
+			return err
+		}
 	}
-
-	wctx.Reply(out)
-
-	logging.Resp(wctx, s.log, wctx.UID(), out, time.Since(st), logging.DefaultFilter)
-
-	return nil
 }
 
-func (s *TunnelService) handleError(in *intrav1.TunnelRequest) (xnet.TunnelMessage, error) {
+const (
+	maxRoomFragments    = 256
+	maxRoomRequestBytes = 4 << 20
+)
+
+// Read one logical request at a time. Only the current stream owns the partial body.
+func receiveRequest(stream intrav1.TunnelService_TunnelServer, oid int64) (*intrav1.TunnelRequest, error) {
+	first, err := stream.Recv()
+	if err != nil {
+		return nil, err
+	}
+	if first == nil || first.FragIndex != 0 || (first.FragId == 0 && first.FragCount != 0) {
+		return nil, status.Error(codes.InvalidArgument, "invalid initial room packet")
+	}
+	if len(first.Data) > maxRoomRequestBytes || first.FragCount > maxRoomFragments {
+		return nil, status.Error(codes.ResourceExhausted, "room request exceeds limits")
+	}
+	if first.FragId == 0 {
+		return first, nil
+	}
+	if first.FragCount < 2 || first.Obj != oid || len(first.Data) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "invalid first room fragment")
+	}
+	for i := int32(1); i < first.FragCount; i++ {
+		next, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return nil, status.Error(codes.InvalidArgument, "incomplete room request")
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !matchesFragment(first, next, i) {
+			return nil, status.Error(codes.InvalidArgument, "unexpected room fragment")
+		}
+		if len(next.Data) > maxRoomRequestBytes-len(first.Data) {
+			return nil, status.Error(codes.ResourceExhausted, "room request too large")
+		}
+		first.Data = append(first.Data, next.Data...)
+	}
+	first.FragId, first.FragCount = 0, 0
+	return first, nil
+}
+
+func matchesFragment(first, next *intrav1.TunnelRequest, i int32) bool {
+	// Mercury advances the session index per packet. Janus forwards it unchanged.
+	return next != nil && next.FragIndex == i && next.Index == first.Index+i &&
+		next.FragId == first.FragId && next.FragCount == first.FragCount &&
+		next.ConnId == first.ConnId && next.Obj == first.Obj && next.Mod == first.Mod &&
+		next.Seq == first.Seq && next.DataVersion == first.DataVersion && len(next.Data) > 0
+}
+
+func (s *TunnelService) handle(ctx context.Context, oid int64, in *intrav1.TunnelRequest) (xnet.TunnelMessage, error) {
+	var out xnet.TunnelMessage
+	err := xsync.Run(func() error {
+		if in.Obj != oid {
+			return status.Errorf(codes.InvalidArgument, "room obj=%d does not match oid=%d", in.Obj, oid)
+		}
+		var err error
+		out, err = handler.RoomHandle(ctx, s.svc, in)
+		return err
+	})
+	if err == nil && out != nil {
+		return out, nil
+	}
+
+	s.log.ErrorContext(ctx, "room request failed", "index", in.Index, "mod", in.Mod, "seq", in.Seq, "oid", oid, "error", err)
 	return handler.TakeProtoRoomTunnelResponse(
 		in.Index,
 		int32(climod.ModuleID_System),
 		int32(cliseq.SystemSeq_ServerUnexpectedErr),
 		in.Obj,
-		&climsg.SCServerUnexpectedErr{
-			Mod: in.Mod,
-			Seq: in.Seq,
-		},
+		&climsg.SCServerUnexpectedErr{Mod: in.Mod, Seq: in.Seq},
 	)
 }

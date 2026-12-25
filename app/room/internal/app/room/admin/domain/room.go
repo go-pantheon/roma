@@ -2,8 +2,8 @@ package domain
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	adminv1 "github.com/go-pantheon/roma/gen/api/server/room/admin/room/v1"
 )
 
@@ -12,14 +12,14 @@ type RoomRepo interface {
 }
 
 type RoomDomain struct {
-	log  *log.Helper
+	log  *slog.Logger
 	repo RoomRepo
 }
 
-func NewRoomDomain(pr RoomRepo, logger log.Logger) *RoomDomain {
+func NewRoomDomain(pr RoomRepo, logger *slog.Logger) *RoomDomain {
 	return &RoomDomain{
 		repo: pr,
-		log:  log.NewHelper(log.With(logger, "module", "room/admin/domain/room"))}
+		log:  logger.With("module", "room/admin/domain/room")}
 }
 
 func (do *RoomDomain) Load(ctx context.Context, id int64) (u *adminv1.RoomProto, err error) {

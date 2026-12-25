@@ -88,7 +88,7 @@ func gen(destTmpDir, destDir string, scs []*compilers.SeqCompiler) error {
 		return err
 	}
 
-	_, err := cmd.CmdExecute(destDir, "gofmt", "-w", destDir)
+	err := cmd.Format(destDir)
 	if err != nil {
 		panic(err)
 	}

@@ -2,18 +2,18 @@ package domain
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/roma/app/player/internal/app/status/gate/domain/object"
 )
 
 type StatusDomain struct {
-	log *log.Helper
+	log *slog.Logger
 }
 
-func NewStatusDomain(logger log.Logger) *StatusDomain {
+func NewStatusDomain(logger *slog.Logger) *StatusDomain {
 	return &StatusDomain{
-		log: log.NewHelper(log.With(logger, "module", "player/status/gate/domain")),
+		log: logger.With("module", "player/status/gate/domain"),
 	}
 }
 

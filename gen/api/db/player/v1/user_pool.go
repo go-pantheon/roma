@@ -3,9 +3,9 @@
 package dbv1
 
 import (
+	"fmt"
+	"log/slog"
 	"sync"
-
-	"github.com/go-kratos/kratos/v2/log"
 )
 
 var (
@@ -89,7 +89,7 @@ func (pool *userModuleProtoPool) Put(p *UserModuleProto) {
 			UserRoomProtoPool.Put(p.GetRoom())
 			userModuleProtoRoomPool.put(p.Module.(*UserModuleProto_Room))
 		default:
-			log.Errorf("UserModuleProto put invalid type: %T", p.Module)
+			slog.Error("UserModuleProto put invalid type", "type", fmt.Sprintf("%T", p.Module))
 		}
 	}
 

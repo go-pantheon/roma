@@ -6,71 +6,64 @@ import (
 	"context"
 	"os"
 	"testing"
+	"time"
 
-	"github.com/go-kratos/kratos/v2/log"
-	"github.com/go-pantheon/fabrica-util/data/db/mongo"
+	dbmongo "github.com/go-pantheon/fabrica-util/data/db/mongo"
 	"github.com/go-pantheon/roma/app/room/internal/app/room/admin/data"
-	"github.com/go-pantheon/roma/app/room/internal/app/room/admin/domain"
-	pdata "github.com/go-pantheon/roma/app/room/internal/data"
-	dbv1 "github.com/go-pantheon/roma/gen/api/db/room/v1"
-	"github.com/stretchr/testify/assert"
+	"github.com/go-pantheon/roma/pkg/space"
 	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 )
 
-func setupAdminRoomTestRepo(t *testing.T) (domain.RoomRepo, func()) {
+func newRoomDB(t *testing.T) *mongo.Database {
 	t.Helper()
-
-	dbName := "room_admin_test"
-	dbsn := "127.0.0.1:27017"
-
-	mdb, mdbCleanup, err := mongo.New(context.Background(), dbsn, dbName)
-	require.NoError(t, err)
-
-	err = mdb.Drop(context.Background())
-	require.NoError(t, err)
-
-	// Seed data using the DB-level proto
-	roomToSeed := &dbv1.RoomProto{
-		Id:       3001,
-		Sid:      1,
-		RoomType: 1,
-		Version:  1,
+	addr := os.Getenv("ROMA_ROOM_MONGO_ADDR")
+	if addr == "" {
+		addr = "127.0.0.1:27017"
 	}
-	_, err = mdb.Collection("room").InsertOne(context.Background(), roomToSeed)
+	name := "roma_room_admin_" + bson.NewObjectID().Hex()
+	db, disconnect, err := dbmongo.New(t.Context(), addr, name)
 	require.NoError(t, err)
+	t.Cleanup(disconnect)
 
-	d := &pdata.Data{Mdb: mdb}
-	logger := log.NewStdLogger(os.Stdout)
-
-	repo, err := data.NewRoomMongoRepo(d, logger)
+	existing, err := db.Client().ListDatabaseNames(t.Context(), bson.M{"name": name})
 	require.NoError(t, err)
-
-	return repo, mdbCleanup
+	require.Empty(t, existing, "refusing to reuse an existing database")
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		require.NoError(t, db.Drop(ctx))
+	})
+	return db
 }
 
 func TestAdminRoomMongoRepo(t *testing.T) {
-	repo, cleanup := setupAdminRoomTestRepo(t)
-	defer cleanup()
-
-	ctx := context.Background()
-	roomID := int64(3001)
-
-	t.Run("GetByID", func(t *testing.T) {
-		// Test get existing room
-		room, err := repo.GetByID(ctx, roomID)
+	t.Parallel()
+	ctx := t.Context()
+	db := newRoomDB(t)
+	admin := data.NewRoomMongoRepo(db)
+	const id int64 = 3001
+	created := time.Unix(1700000000, 0)
+	_, err := db.Collection("room").InsertOne(ctx, bson.M{"id": id, "created_at": created.Unix()})
+	require.NoError(t, err)
+	{
+		_, err := admin.GetByID(ctx, id)
+		require.ErrorIs(t, err, mongo.ErrNoDocuments)
+	}
+	{
+		_, err := db.Collection("spaces").InsertOne(ctx, space.New(id, 42, 2, created.Unix()+100))
+		require.NoError(t, err)
+		room, err := admin.GetByID(ctx, id)
 		require.NoError(t, err)
 		require.NotNil(t, room)
-		assert.Equal(t, roomID, room.Id)
-		assert.Equal(t, uint64(1), room.Sid)
-		assert.Equal(t, uint64(1), room.RoomType)
-		assert.Equal(t, int64(1), room.Version)
-
-		// Test get non-existent room
-		_, err = repo.GetByID(ctx, roomID+1)
-		require.Error(t, err)
-
-		// Test get with zero ID
-		_, err = repo.GetByID(ctx, 0)
-		require.Error(t, err)
-	})
+		require.Equal(t, id, room.Id)
+		require.Equal(t, created.Unix()+100, room.CreatedAt)
+	}
+	{
+		_, err := admin.GetByID(ctx, id+1)
+		require.ErrorIs(t, err, mongo.ErrNoDocuments)
+		_, err = admin.GetByID(ctx, 0)
+		require.ErrorContains(t, err, "room id is required")
+	}
 }

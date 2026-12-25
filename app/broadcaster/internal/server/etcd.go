@@ -1,8 +1,8 @@
 package server
 
 import (
-	"github.com/go-kratos/kratos/contrib/registry/etcd/v2"
-	"github.com/go-kratos/kratos/v2/registry"
+	"github.com/go-kratos/kratos/contrib/registry/etcd/v3"
+	"github.com/go-kratos/kratos/v3/registry"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/conf"
 	"github.com/pkg/errors"
 	etcdclient "go.etcd.io/etcd/client/v3"

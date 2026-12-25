@@ -2,8 +2,8 @@ package biz
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/app/broadcaster/domain"
 	v1 "github.com/go-pantheon/roma/gen/api/server/broadcaster/service/push/v1"
@@ -11,13 +11,13 @@ import (
 
 type BroadcasterUsecase struct {
 	pubDo  *domain.PubDomain
-	logger *log.Helper
+	logger *slog.Logger
 }
 
-func NewBroadcasterUsecase(pubDomain *domain.PubDomain, logger log.Logger) *BroadcasterUsecase {
+func NewBroadcasterUsecase(pubDomain *domain.PubDomain, logger *slog.Logger) *BroadcasterUsecase {
 	return &BroadcasterUsecase{
 		pubDo:  pubDomain,
-		logger: log.NewHelper(logger),
+		logger: logger,
 	}
 }
 

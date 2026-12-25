@@ -2,9 +2,9 @@ package domain
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/fabrica-util/errors"
 	userobj "github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain/object"
@@ -29,14 +29,14 @@ type UserCache interface {
 }
 
 type UserDomain struct {
-	log   *log.Helper
+	log   *slog.Logger
 	repo  UserRepo
 	cache UserCache
 }
 
-func NewUserDomain(pr UserRepo, logger log.Logger, cache UserCache) *UserDomain {
+func NewUserDomain(pr UserRepo, logger *slog.Logger, cache UserCache) *UserDomain {
 	return &UserDomain{
-		log:   log.NewHelper(log.With(logger, "module", "player/user/gate/domain")),
+		log:   logger.With("module", "player/user/gate/domain"),
 		repo:  pr,
 		cache: cache,
 	}
