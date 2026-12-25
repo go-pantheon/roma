@@ -98,7 +98,14 @@ def staged():
 
 def ci(base):
     sha = output("git", "rev-parse", "--verify", "--end-of-options", base + "^{commit}")
-    commits = sha + "..HEAD" if sha != output("git", "rev-parse", "HEAD") else "HEAD"
+    # A rewind has no new commits. Only a root commit lacks a parent to compare.
+    if sha == output("git", "rev-parse", "HEAD"):
+        if " " in output("git", "rev-list", "--parents", "-1", "HEAD"):
+            licenses(Path.cwd())
+            return
+        commits = "HEAD"
+    else:
+        commits = sha + "..HEAD"
     run("git", "diff", "--check", sha, "HEAD")
     check_endings(sha, "HEAD")
     run("gitleaks", "git", "--redact=100", "--no-banner", "--log-opts=" + commits, ".")
