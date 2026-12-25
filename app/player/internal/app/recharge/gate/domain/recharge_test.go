@@ -161,6 +161,7 @@ func TestAppleSelectedTransaction(t *testing.T) {
 		{"different SKU latest", b, otherSKU, rechargeerrs.ErrProductId},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			api := &appleAPI{response: appstore.IAPResponse{
 				Environment:       appstore.Production,
 				Receipt:           appstore.Receipt{BundleID: "game", InApp: []appstore.InApp{tc.inApp}},
