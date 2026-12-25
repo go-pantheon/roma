@@ -121,12 +121,67 @@ func TestAppleMultipleTransactions(t *testing.T) {
 	_, err = d.VerifyRecharge(session{uid: 43}, arg, 1, "b")
 	require.ErrorIs(t, err, rechargeerrs.ErrConflict)
 	api.response.LatestReceiptInfo[0].CancellationDateMS = "1700000000999"
-	_, err = d.VerifyRecharge(ctx, arg, 1, "b")
-	require.Error(t, err)
+	_, err = d.VerifyRecharge(ctx, arg, 1, "a")
+	require.ErrorIs(t, err, rechargeerrs.ErrNotPurchased)
+	again, err = d.VerifyRecharge(ctx, arg, 1, "b")
+	require.NoError(t, err)
+	require.Equal(t, result, again)
 	api.response.Environment = appstore.Sandbox
-	api.response.LatestReceiptInfo = nil
+	api.response.LatestReceiptInfo = []appstore.InApp{b}
 	_, err = d.VerifyRecharge(ctx, arg, 1, "b")
-	require.Error(t, err)
+	require.ErrorIs(t, err, rechargeerrs.ErrApiVerify)
+}
+
+func TestAppleSelectedTransaction(t *testing.T) {
+	t.Parallel()
+	loadCatalog()
+	b := appstore.InApp{ProductID: "game.1", TransactionID: "b", InAppOwnershipType: "PURCHASED", Quantity: "1"}
+	b.PurchaseDateMS = "1700000000123"
+	cancelled := b
+	cancelled.CancellationDateMS = "1700000000999"
+	a := cancelled
+	a.TransactionID = "a"
+	otherSKU := b
+	otherSKU.ProductID = "game.2"
+	otherTime := b
+	otherTime.PurchaseDateMS = "1700000000124"
+
+	for _, tc := range []struct {
+		name          string
+		inApp, latest appstore.InApp
+		wantErr       error
+	}{
+		{"cancelled unrelated in app", a, b, nil},
+		{"cancelled unrelated latest", b, a, nil},
+		{"matching duplicates", b, b, nil},
+		{"cancelled in app", cancelled, b, rechargeerrs.ErrNotPurchased},
+		{"cancelled latest", b, cancelled, rechargeerrs.ErrNotPurchased},
+		{"different purchase time", b, otherTime, rechargeerrs.ErrConflict},
+		{"different SKU in app", otherSKU, b, rechargeerrs.ErrProductId},
+		{"different SKU latest", b, otherSKU, rechargeerrs.ErrProductId},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := &appleAPI{response: appstore.IAPResponse{
+				Environment:       appstore.Production,
+				Receipt:           appstore.Receipt{BundleID: "game", InApp: []appstore.InApp{tc.inApp}},
+				LatestReceiptInfo: []appstore.InApp{tc.latest},
+			}}
+			repo := &orders{rows: map[string]Order{}}
+			d := &RechargeDomain{repo: repo, apple: &appleCli{cli: api, conf: &conf.Recharge_Apple{BundleId: "game"}}}
+			arg := &climsg.RechargeParamProto{ProductId: 1, Store: string(pkg.StoreApple), Payload: []byte("receipt")}
+			grant, err := d.VerifyRecharge(session{uid: 42}, arg, 1, "b")
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Nil(t, grant)
+				require.Empty(t, repo.rows)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, repo.rows, 1)
+			require.Equal(t, "b", repo.rows["b"].TransID)
+			require.Equal(t, repo.rows["b"].Info.Entitlement, *grant)
+		})
+	}
 }
 
 type googleAPI struct {

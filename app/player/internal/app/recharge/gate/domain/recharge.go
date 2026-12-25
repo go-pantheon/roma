@@ -122,7 +122,7 @@ func (do *RechargeDomain) VerifyRecharge(ctx Principal, arg *climsg.RechargePara
 		}
 		txs, err = do.google.verifyReceipt(ctx, arg.Payload, int64(d.ProductID))
 	case pkg.StoreApple:
-		txs, err = do.apple.verifyReceipt(ctx, arg.Payload, int64(d.ProductID))
+		txs, err = do.apple.verifyReceipt(ctx, arg.Payload, int64(d.ProductID), txID)
 	default:
 		return nil, rechargeerrs.ErrRechargeType
 	}

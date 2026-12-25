@@ -3,8 +3,6 @@ package domain
 import (
 	"context"
 	"fmt"
-	"maps"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -23,7 +21,10 @@ func newAppleCli(c *conf.Recharge_Apple) *appleCli {
 	return &appleCli{cli: appstore.New(), conf: proto.Clone(c).(*conf.Recharge_Apple)}
 }
 
-func (do *appleCli) verifyReceipt(ctx context.Context, receipt []byte, productID int64) ([]transaction, error) {
+func (do *appleCli) verifyReceipt(ctx context.Context, receipt []byte, productID int64, txID string) ([]transaction, error) {
+	if strings.TrimSpace(txID) == "" {
+		return nil, rechargeerrs.ErrApiVerify
+	}
 	ctx, cancel := context.WithTimeout(ctx, ttl)
 	defer cancel()
 	req := appstore.IAPRequest{ReceiptData: string(receipt)}
@@ -36,14 +37,17 @@ func (do *appleCli) verifyReceipt(ctx context.Context, receipt []byte, productID
 		return nil, rechargeerrs.ErrPackageName
 	}
 	sku := fmt.Sprintf("%s.%d", app, productID)
-	unique := make(map[string]Purchase)
+	var selected transaction
 	for _, items := range [][]appstore.InApp{resp.Receipt.InApp, resp.LatestReceiptInfo} {
 		for _, item := range items {
-			if item.ProductID != sku {
+			if item.TransactionID != txID {
 				continue
 			}
+			if item.ProductID != sku {
+				return nil, rechargeerrs.ErrProductId
+			}
 			ms, err := strconv.ParseInt(item.PurchaseDateMS, 10, 64)
-			if err != nil || ms <= 0 || strings.TrimSpace(item.TransactionID) == "" {
+			if err != nil || ms <= 0 {
 				return nil, rechargeerrs.ErrApiVerify
 			}
 			if item.InAppOwnershipType != "PURCHASED" || item.CancellationDate != (appstore.CancellationDate{}) || item.CancellationReason != "" ||
@@ -51,18 +55,14 @@ func (do *appleCli) verifyReceipt(ctx context.Context, receipt []byte, productID
 				return nil, rechargeerrs.ErrNotPurchased
 			}
 			p := Purchase{App: app, ProductID: sku, Token: req.ReceiptData, PurchasedMS: ms}
-			if prev, ok := unique[item.TransactionID]; ok && prev != p {
+			if selected.id != "" && selected.Purchase != p {
 				return nil, rechargeerrs.ErrConflict
 			}
-			unique[item.TransactionID] = p
+			selected = transaction{id: txID, Purchase: p}
 		}
 	}
-	if len(unique) == 0 {
-		return nil, rechargeerrs.ErrProductId
+	if selected.id == "" {
+		return nil, rechargeerrs.ErrNotPurchased
 	}
-	txs := make([]transaction, 0, len(unique))
-	for _, id := range slices.Sorted(maps.Keys(unique)) {
-		txs = append(txs, transaction{id: id, Purchase: unique[id]})
-	}
-	return txs, nil
+	return []transaction{selected}, nil
 }
