@@ -342,15 +342,13 @@ Roma 采用 monorepo 架构，统一管理多个独立部署的微服务：
 #### 1. 初始化开发环境
 
 ```bash
-# 安装开发工具链
-make init
+# 安装本仓提交钩子
+python3 -B tools/quality.py install
+
+# 如需下载和安装代码生成工具，单独运行 make install-generators
 ```
 
-这将安装以下开发工具：
-- Protocol Buffers 编译器
-- go-kratos 代码生成工具
-- Wire 依赖注入工具
-- golangci-lint 代码检查工具
+先按[检查说明](docs/conventions.md)准备工具。安装钩子不会下载依赖。使用 `go-licenses` v2.0.1 运行 `python3 -B tools/quality.py licenses` 检查依赖许可证。如需[手动报告](.hack/LICENSE-CHECK.md)，运行 `make license-report`。
 
 #### 2. 添加新的API协议（以在Player服务下添加新模块为例）
 

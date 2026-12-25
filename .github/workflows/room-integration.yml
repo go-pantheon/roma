@@ -84,10 +84,10 @@ jobs:
       - run: go work init . ./deps/fabrica-kit ./deps/fabrica-net ./deps/fabrica-util
       - name: Verify owner handoff, room lifecycle and durable commands
         env:
-          ROMA_ROOM_ETCD_ADDR: 127.0.0.1:${{ job.services.etcd.ports[2379] }}
-          ROMA_SETTLEMENT_TEST_DSN: postgres://postgres:ephemeral@127.0.0.1:${{ job.services.postgres.ports[5432] }}/roma_settlement_test?sslmode=disable
-          ROMA_ROOM_REDIS_ADDR: 127.0.0.1:${{ job.services.redis.ports[6379] }}
-          ROMA_ROOM_MONGO_ADDR: 127.0.0.1:${{ job.services.mongo.ports[27017] }}
+          ROMA_ROOM_ETCD_ADDR: 127.0.0.1:${{ job.services.etcd.ports['2379'] }}
+          ROMA_SETTLEMENT_TEST_DSN: postgres://postgres:ephemeral@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/roma_settlement_test?sslmode=disable
+          ROMA_ROOM_REDIS_ADDR: 127.0.0.1:${{ job.services.redis.ports['6379'] }}
+          ROMA_ROOM_MONGO_ADDR: 127.0.0.1:${{ job.services.mongo.ports['27017'] }}
         run: >-
           go test -race -tags=integration -count=1 -timeout=90s -v
           ./app/room/internal/app/room/admin/data

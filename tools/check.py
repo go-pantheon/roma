@@ -48,7 +48,7 @@ def use_workspace(tree):
     work = tree / "go.work"
     # A clean dn verify runs in a Git archive without ignored files or gitlinks.
     if not work.exists() and not (ROOT / ".git").exists():
-        source = Path(os.environ.get("GOWORK", ""))
+        source = Path(os.environ.get("GOWORK", Path(os.environ.get("PWD", ROOT)) / "go.work"))
         if source.is_absolute() and source.name == "go.work" and source.is_file():
             shutil.copy2(source, work)
             for name in MODULES:

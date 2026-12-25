@@ -334,15 +334,11 @@ If you want to participate in Roma development, please follow these steps to set
 #### 1. Initialize Development Environment
 
 ```bash
-# Install development toolchain
-make init
-```
+# Install repository hooks
+python3 -B tools/quality.py install
 
-This will install the following development tools:
-- Protocol Buffers compiler
-- go-kratos code generation tools
-- Wire dependency injection tool
-- golangci-lint code linting tool
+# To download and install code generators separately, run make install-generators
+```
 
 #### 2. Add New API Protocols (Example: Adding new module under Player service)
 
@@ -869,3 +865,5 @@ This project is licensed under the [MIT License](https://github.com/go-pantheon/
 ## Development checks
 
 Run `python3 -B tools/check.py quick` from the repository root. See [check prerequisites and commands](docs/conventions.md) and [repository layout](docs/architecture.md).
+
+Run `python3 -B tools/quality.py licenses` with `go-licenses` v2.0.1 to check dependencies. Use `make license-report` for [local reports](.hack/LICENSE-CHECK.md).

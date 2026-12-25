@@ -1,125 +1,33 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
-# This is a tools shell script
-# used by Makefile commands
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+root=$PWD
+source "$root/.hack/util.sh"
+linter=${GOLANGCI_LINT_BIN:-golangci-lint}
 
-set -o errexit
-set -o nounset
-set -o pipefail
-
-GO111MODULE=on
-PROJECT_HOME=$(
-	cd "$(dirname "${BASH_SOURCE[0]}")" &&
-		cd .. &&
-		pwd
-)
-
-source "${PROJECT_HOME}/.hack/util.sh"
-
-LINTER=golangci-lint
-LINTER_CONFIG=${PROJECT_HOME}/.golangci.yml
-FAILURE_FILE=${PROJECT_HOME}/.hack/.lintcheck_failures
-IGNORED_FILE=${PROJECT_HOME}/.hack/.test_ignored_files
-
-all_modules=$(util::find_modules)
-failing_modules=()
-while IFS='' read -r line; do failing_modules+=("$line"); done < <(cat "$FAILURE_FILE")
-ignored_modules=()
-while IFS='' read -r line; do ignored_modules+=("$line"); done < <(cat "$IGNORED_FILE")
-
-# functions
-# lint all mod
-function lint() {
-	for mod in $all_modules; do
-		local in_failing
-		util::array_contains "$mod" "${failing_modules[*]:-}" && in_failing=$? || in_failing=$?
-		if [[ "$in_failing" -ne "0" ]]; then
-			pushd "$mod" >/dev/null &&
-				echo "golangci lint $(sed -n 1p go.mod | cut -d ' ' -f2)" &&
-				eval "${LINTER} run --timeout=5m --config=${LINTER_CONFIG}"
-			popd >/dev/null || exit
-		fi
-	done
-}
-
-# test all mod
-function test() {
-	for mod in $all_modules; do
-		local in_failing
-		util::array_contains "$mod" "${ignored_modules[*]:-}" && in_failing=$? || in_failing=$?
-		if [[ "$in_failing" -ne "0" ]]; then
-			pushd "$mod" >/dev/null &&
-				echo "go test $(sed -n 1p go.mod | cut -d ' ' -f2)" &&
-				go test -race ./...
-			popd >/dev/null || exit
-		fi
-	done
-}
-
-function test_coverage() {
-	echo "" >coverage.txt
-	local base
-	base=$(pwd)
-	for mod in $all_modules; do
-		local in_failing
-		util::array_contains "$mod" "${ignored_modules[*]:-}" && in_failing=$? || in_failing=$?
-		if [[ "$in_failing" -ne "0" ]]; then
-			pushd "$mod" >/dev/null &&
-				echo "go test $(sed -n 1p go.mod | cut -d ' ' -f2)" &&
-				go test -race -coverprofile=profile.out -covermode=atomic ./...
-			if [ -f profile.out ]; then
-				cat profile.out >"${base}/coverage.txt"
-				rm profile.out
-			fi
-			popd >/dev/null || exit
-		fi
-	done
-}
-
-# try to fix all mod with golangci-lint
-function fix() {
-	for mod in $all_modules; do
-		local in_failing
-		util::array_contains "$mod" "${failing_modules[*]:-}" && in_failing=$? || in_failing=$?
-		if [[ "$in_failing" -ne "0" ]]; then
-			pushd "$mod" >/dev/null &&
-				echo "golangci fix $(sed -n 1p go.mod | cut -d ' ' -f2)" &&
-				eval "${LINTER} run -v --fix --timeout=5m --config=${LINTER_CONFIG}"
-			popd >/dev/null || exit
-		fi
-	done
-}
-
-function tidy() {
-	for mod in $all_modules; do
-		pushd "$mod" >/dev/null &&
-			echo "go mod tidy $(sed -n 1p go.mod | cut -d ' ' -f2)" &&
-			go mod tidy
-		popd >/dev/null || exit
-	done
-}
-
-function help() {
-	echo "use: lint, test, test_coverage, fix, tidy"
-}
-
-case $1 in
-lint)
-	lint
-	;;
-test)
-	test
-	;;
-test_coverage)
-	test_coverage
-	;;
-tidy)
-	tidy
-	;;
-fix)
-	fix
-	;;
-*)
-	help
-	;;
+case ${1:-} in
+    lint|test|fix|tidy) ;;
+    test_coverage) echo "mode: atomic" >coverage.txt ;;
+    *) echo "use: lint, test, test_coverage, fix, tidy"; exit 0 ;;
 esac
+
+modules=$(util::find_modules)
+while IFS= read -r module; do
+    (
+        cd "$module"
+        echo "$1 $module"
+        case $1 in
+            lint) "$linter" run --timeout=5m --config="$root/.golangci.yml" ;;
+            fix) "$linter" run -v --fix --timeout=5m --config="$root/.golangci.yml" ;;
+            test) go test -race ./... ;;
+            tidy) go mod tidy ;;
+            test_coverage)
+                profile=$(mktemp)
+                trap 'rm -f "$profile"' EXIT
+                go test -race -coverprofile="$profile" -covermode=atomic ./...
+                tail -n +2 "$profile" >>"$root/coverage.txt"
+                ;;
+        esac
+    ) </dev/null
+done <<<"$modules"
