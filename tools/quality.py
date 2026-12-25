@@ -21,9 +21,11 @@ def install():
     # Configured hooks coexist with the two hooks installed by dn init.
     if subprocess.run(["git", "hook", "list", "pre-commit"], capture_output=True).returncode not in (0, 1):
         sys.exit("Use Git 2.56 or newer with configured hook support.")
-    tools = ["dn", "bun", "gitleaks", "cz"]
+    tools = ["python3", "dn", "bun", "gitleaks", "cz"]
     if Path("go.mod").exists():
-        tools.append("go-licenses")
+        tools.extend(["go", "gofmt", "go-licenses"])
+    elif any(Path(".").rglob("*.proto")):
+        tools.append("protoc")
     missing = [tool for tool in tools if not shutil.which(tool)]
     if missing:
         sys.exit("Missing tools: " + ", ".join(missing))
@@ -50,8 +52,25 @@ def licenses(root):
             "./...", cwd=root, env=dict(os.environ, GOWORK="off", GOFLAGS="-mod=readonly -buildvcs=false"))
 
 
+def check_endings(*revisions):
+    # Inspect the index or the committed blobs even if the working tree differs.
+    raw = subprocess.check_output(["git", "diff", "--raw", "--no-abbrev", "-z",
+                                   "--no-renames", "--diff-filter=AMT", *revisions, "--"])
+    fields = raw.split(b"\0")
+    for metadata, path in zip(fields[::2], fields[1::2]):
+        _, mode, _, oid, _ = metadata.split()
+        if not mode.startswith(b"100"):
+            continue
+        blob = subprocess.check_output(["git", "cat-file", "blob", oid])
+        if not blob or b"\0" in blob[:8192]:
+            continue
+        if not blob.endswith(b"\n") or blob[:-1].removesuffix(b"\r").endswith(b"\n"):
+            sys.exit(f"Expected one final newline in {os.fsdecode(path)!r}")
+
+
 def staged():
     run("git", "diff", "--cached", "--check")
+    check_endings("--cached")
     run("gitleaks", "git", "--staged", "--redact=100", "--no-banner", ".")
     changed = output("git", "diff", "--cached", "--name-only", "--", "go.mod", "go.sum", "deps")
     if not changed:
@@ -81,6 +100,7 @@ def ci(base):
     sha = output("git", "rev-parse", "--verify", "--end-of-options", base + "^{commit}")
     commits = sha + "..HEAD" if sha != output("git", "rev-parse", "HEAD") else "HEAD"
     run("git", "diff", "--check", sha, "HEAD")
+    check_endings(sha, "HEAD")
     run("gitleaks", "git", "--redact=100", "--no-banner", "--log-opts=" + commits, ".")
     run("cz", "check", "--rev-range", commits)
     licenses(Path.cwd())

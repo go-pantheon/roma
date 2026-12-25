@@ -3,7 +3,6 @@ name: Project checks
   workflow_dispatch:
   pull_request:
   push:
-    branches: [main, develop]
 permissions:
   contents: read
 concurrency:
@@ -36,8 +35,18 @@ jobs:
           head=$(git rev-parse HEAD)
           test "$head" = "$EXPECTED_HEAD"
           case "$GITHUB_EVENT_NAME" in
-            pull_request) base="$PR_BASE" ;;
-            push) base="$BEFORE" ;;
+            pull_request) base=$(git merge-base "$PR_BASE" HEAD) ;;
+            push)
+              base="$BEFORE"
+              if [[ "$base" != 0000000000000000000000000000000000000000 ]]; then
+                [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+                # A force-push can leave the prior tip outside the checkout.
+                if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+                  git fetch --no-tags origin "$base"
+                fi
+                base=$(git merge-base "$base" HEAD)
+              fi
+              ;;
             workflow_dispatch) base="" ;;
             *) exit 1 ;;
           esac
