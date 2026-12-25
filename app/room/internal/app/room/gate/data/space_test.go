@@ -297,3 +297,33 @@ func TestDirectPageAfterOfflineClose(t *testing.T) {
 	require.EqualValues(t, 4, page[0].ID)
 	require.EqualValues(t, 5, page[1].ID)
 }
+
+func TestCreateRetryRepairsDirectoryDuringCheckpointDelay(t *testing.T) {
+	t.Parallel()
+	db, index := fixture(t)
+	repo := data.NewRoomMongoRepo(db, index)
+	rt := space.NewRuntime(repo, func(id int64, err error) { t.Errorf("checkpoint %d: %v", id, err) })
+	ctx := t.Context()
+	create := space.Command{ID: 42, Actor: 1, Kind: 2, Action: space.Create}
+	_, err := rt.Execute(ctx, create, 1)
+	require.NoError(t, err)
+	pending, err := rt.Execute(ctx, space.Command{ID: 42, Actor: 2, Action: space.Request}, 2)
+	require.NoError(t, err)
+	deleted, err := index.Del(ctx, "pantheon:rooms:"+db.Name()).Result()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, deleted)
+
+	retry, err := rt.Execute(ctx, create, 3)
+	require.NoError(t, err)
+	require.Equal(t, pending, retry)
+	require.NoError(t, rt.Stop(ctx))
+	// Read the listing first. A direct load would repair the missing index.
+	list, err := repo.List(ctx, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	require.Equal(t, pending.ID, list[0].ID)
+	stored, err := repo.Load(ctx, pending.ID)
+	require.NoError(t, err)
+	require.Equal(t, pending.Version, stored.Version)
+	require.Equal(t, pending.Requests, stored.Requests)
+}

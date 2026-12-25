@@ -103,16 +103,7 @@ func (r *Runtime) stage(base int64, s State) error {
 	return nil
 }
 
-func (r *Runtime) read(ctx context.Context, id int64) (State, int64, error) {
-	if p := r.lookup(id); p != nil {
-		if time.Now().Before(p.deadline) {
-			return p.state, p.base, nil
-		}
-		if err := r.commit(context.Background(), p.base, p.state); err != nil {
-			return State{}, 0, err
-		}
-		return p.state, p.state.Version, nil
-	}
+func (r *Runtime) load(ctx context.Context, id int64) (State, int64, error) {
 	s, err := r.store.Load(ctx, id)
 	if err == nil && (s.ID != id || s.Version <= 0) {
 		return State{}, 0, ErrInvalid
@@ -120,10 +111,46 @@ func (r *Runtime) read(ctx context.Context, id int64) (State, int64, error) {
 	return s, s.Version, err
 }
 
+func (r *Runtime) read(ctx context.Context, id int64, refresh bool) (State, int64, error) {
+	p := r.lookup(id)
+	if p == nil {
+		return r.load(ctx, id)
+	}
+	base := p.base
+	if !time.Now().Before(p.deadline) {
+		if err := r.commit(context.Background(), base, p.state); err != nil {
+			return State{}, 0, err
+		}
+		base = p.state.Version
+	}
+	if !refresh {
+		return p.state, base, nil
+	}
+
+	// Detail and create retries repair the directory through Load. Keep
+	// provisional membership only while its durable base still matches.
+	s, version, err := r.load(ctx, id)
+	if errors.Is(err, ErrMissing) {
+		r.forget(id)
+		return State{}, 0, ErrConflict
+	}
+	if err != nil {
+		return State{}, 0, err
+	}
+	if version == base && !s.Closed {
+		return p.state, base, nil
+	}
+	r.forget(id)
+	if version < base {
+		return State{}, 0, ErrConflict
+	}
+	return s, version, nil
+}
+
 func (r *Runtime) Load(ctx context.Context, id int64) (State, error) {
 	var out State
 	err := r.group.Do(ctx, id, func() error {
-		s, _, err := r.read(ctx, id)
+		s, _, err := r.read(ctx, id, true)
 		if err == nil {
 			out = s.clone()
 		}
@@ -138,7 +165,7 @@ func (r *Runtime) Execute(ctx context.Context, c Command, now int64) (State, err
 	}
 	var out State
 	err := r.group.Do(ctx, c.ID, func() error {
-		s, base, err := r.read(ctx, c.ID)
+		s, base, err := r.read(ctx, c.ID, c.Action == Create)
 		if errors.Is(err, ErrMissing) && c.Action == Create {
 			s = State{ID: c.ID}
 			base = 0

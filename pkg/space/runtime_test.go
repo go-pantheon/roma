@@ -3,6 +3,7 @@ package space
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -160,4 +161,99 @@ func TestStopHonorsParentCancellation(t *testing.T) {
 			t.Fatalf("stop error = %v, want canceled", err)
 		}
 	})
+}
+
+// Match the room repository: loads repair the directory, membership
+// checkpoints alone do not.
+type indexedStore struct {
+	memory
+	listedVersion int64
+}
+
+func (s *indexedStore) Load(ctx context.Context, id int64) (State, error) {
+	v, err := s.memory.Load(ctx, id)
+	if err == nil {
+		s.listedVersion = v.Version
+		if v.Closed {
+			s.listedVersion = 0
+		}
+	}
+	return v, err
+}
+
+type recoveryCase struct {
+	name            string
+	detail, expired bool
+	winner          Command
+	index           int64
+	requests        []int64
+}
+
+func TestPendingDirectoryRecovery(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []recoveryCase{
+		{name: "retry", index: 1, requests: []int64{2}},
+		{name: "detail", detail: true, index: 1, requests: []int64{2}},
+		{name: "due", expired: true, index: 2, requests: []int64{2}},
+		{name: "newer", winner: Command{ID: 42, Actor: 3, Action: Request}, index: 2, requests: []int64{3}},
+		{name: "tombstone", winner: Command{ID: 42, Actor: 1, Action: Close}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, tc.run)
+		})
+	}
+}
+
+func (tc recoveryCase) run(t *testing.T) {
+	ctx := t.Context()
+	store := new(indexedStore)
+	r := NewRuntime(store, func(_ int64, err error) { t.Error(err) })
+	create := Command{ID: 42, Actor: 1, Kind: 2, Action: Create}
+	if _, err := r.Execute(ctx, create, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Execute(ctx, Command{ID: 42, Actor: 2, Action: Request}, 2); err != nil {
+		t.Fatal(err)
+	}
+	if tc.expired {
+		r.lookup(42).deadline = time.Now()
+	}
+	if tc.winner.Action != 0 {
+		if _, err := Execute(ctx, store, tc.winner, 3); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.listedVersion = 0
+	var got State
+	var err error
+	if tc.detail {
+		got, err = r.Load(ctx, 42)
+	} else {
+		got, err = r.Execute(ctx, create, 4)
+	}
+	closed := tc.winner.Action == Close
+	checkRecoveredRoom(t, got, err, closed, tc.requests)
+	if store.listedVersion != tc.index {
+		t.Errorf("before drain: index = %d, want %d", store.listedVersion, tc.index)
+	}
+	if err := r.Stop(ctx); err != nil {
+		t.Error(err)
+	}
+	if store.listedVersion != tc.index || store.value.Version != 2 || store.value.Closed != closed || !slices.Equal(store.value.Requests, tc.requests) {
+		t.Errorf("after drain: index = %d, durable = %+v", store.listedVersion, store.value)
+	}
+}
+
+func checkRecoveredRoom(t *testing.T, got State, err error, closed bool, requests []int64) {
+	t.Helper()
+	if closed {
+		if !errors.Is(err, ErrClosed) {
+			t.Errorf("retry against tombstone: %v", err)
+		}
+		return
+	}
+	if err != nil || got.Version != 2 || !slices.Equal(got.Requests, requests) {
+		t.Errorf("room = %+v, err = %v, want requests %v", got, err, requests)
+	}
 }
