@@ -87,7 +87,7 @@ func connect(ctx context.Context, gate Gate, a *Account, keys *Credentials, serv
 			_ = resp.Body.Close()
 		}
 		if err != nil {
-			return nil, ErrTransport
+			return nil, upgradeError(ctx, resp, err)
 		}
 		sock.SetReadLimit(4 << 20)
 		frames := wsframe.New(wsconn.NewWebSocketConn(sock))
@@ -101,6 +101,26 @@ func connect(ctx context.Context, gate Gate, a *Account, keys *Credentials, serv
 		return nil, errors.Join(err, s.Close())
 	}
 	return s, nil
+}
+
+func upgradeError(ctx context.Context, resp *http.Response, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return context.DeadlineExceeded
+	}
+	if resp != nil {
+		switch resp.StatusCode {
+		case http.StatusForbidden:
+			return ErrRejected
+		case http.StatusSwitchingProtocols:
+			// Gorilla received 101 but rejected the upgrade headers.
+			return ErrMismatch
+		}
+	}
+	return ErrTransport
 }
 
 func (s *Session) handshake(ctx context.Context, keys *Credentials, ticket string, serverID int64) error {
