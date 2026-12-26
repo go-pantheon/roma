@@ -1,0 +1,137 @@
+package client
+
+import (
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"net"
+	"net/http"
+	"os"
+	"time"
+
+	tcpframe "github.com/go-pantheon/fabrica-net/tcp/frame"
+	wsframe "github.com/go-pantheon/fabrica-net/websocket/frame"
+	"github.com/go-pantheon/fabrica-net/websocket/wsconn"
+	"github.com/go-pantheon/fabrica-net/xnet"
+	"github.com/go-pantheon/fabrica-util/security/certificate"
+	"github.com/go-pantheon/fabrica-util/security/ecdh"
+	msg "github.com/go-pantheon/roma/gen/api/client/message"
+	mod "github.com/go-pantheon/roma/gen/api/client/module"
+	seq "github.com/go-pantheon/roma/gen/api/client/sequence"
+	"github.com/gorilla/websocket"
+)
+
+type Gate int
+
+const (
+	GateA Gate = iota
+	GateB
+)
+
+type Credentials struct {
+	client ed25519.PrivateKey
+	server ed25519.PublicKey
+}
+
+func LoadCredentials() (*Credentials, error) {
+	key, err := os.ReadFile("/client/client.key")
+	if err != nil {
+		return nil, errors.New("client key unavailable")
+	}
+	defer clear(key)
+	crt, err := os.ReadFile("/client/server.crt")
+	if err != nil {
+		return nil, errors.New("server certificate unavailable")
+	}
+	return credentials(key, crt)
+}
+
+func credentials(key, crt []byte) (*Credentials, error) {
+	priv, err := certificate.ImportPriFromPEM(key)
+	if err != nil || len(priv) != ed25519.PrivateKeySize {
+		return nil, errors.New("invalid client key")
+	}
+	cert, err := certificate.ImportCertFromPEM(crt)
+	if err != nil || certificate.VerifyCert(cert) != nil {
+		return nil, errors.New("invalid server certificate")
+	}
+	pub, err := certificate.ExportPubFromCert(cert)
+	if err != nil || len(pub) != ed25519.PublicKeySize {
+		return nil, errors.New("invalid server key")
+	}
+	return &Credentials{client: priv, server: pub}, nil
+}
+
+func Connect(ctx context.Context, gate Gate, a *Account, keys *Credentials, serverID int64) (*Session, error) {
+	return connect(ctx, gate, a, keys, serverID, (&net.Dialer{}).DialContext)
+}
+
+func connect(ctx context.Context, gate Gate, a *Account, keys *Credentials, serverID int64, dial func(context.Context, string, string) (net.Conn, error)) (*Session, error) {
+	if a == nil || a.uid <= 0 || a.ticket == "" || a.expires <= time.Now().Unix() || keys == nil || serverID <= 0 {
+		return nil, ErrMismatch
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	var s *Session
+	switch gate {
+	case GateA:
+		conn, err := dial(ctx, "tcp", "gate-a:7001")
+		if err != nil {
+			return nil, ErrTransport
+		}
+		s = newSession(a.uid, tcpframe.New(conn), conn.SetDeadline, conn.Close)
+	case GateB:
+		ws := websocket.Dialer{NetDialContext: dial}
+		sock, resp, err := ws.DialContext(ctx, "ws://gate-b:7002/ws", http.Header{"Origin": {"http://localhost:7002"}})
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if err != nil {
+			return nil, ErrTransport
+		}
+		sock.SetReadLimit(4 << 20)
+		frames := wsframe.New(wsconn.NewWebSocketConn(sock))
+		deadline := func(t time.Time) error { return errors.Join(sock.SetReadDeadline(t), sock.SetWriteDeadline(t)) }
+		// Cancellation must unblock I/O even when the peer has stopped reading.
+		s = newSession(a.uid, frames, deadline, sock.Close)
+	default:
+		return nil, ErrMismatch
+	}
+	if err := s.handshake(ctx, keys, a.ticket, serverID); err != nil {
+		return nil, errors.Join(err, s.Close())
+	}
+	return s, nil
+}
+
+func (s *Session) handshake(ctx context.Context, keys *Credentials, ticket string, serverID int64) error {
+	private, pub, err := ecdh.GenKeyPair()
+	if err != nil {
+		return ErrTransport
+	}
+	signature, err := certificate.Sign(keys.client, pub[:])
+	if err != nil {
+		return ErrTransport
+	}
+	in := &msg.CSHandshake{Token: ticket, ServerId: serverID, Pub: pub[:], Sign: signature.Sign, Timestamp: time.Now().Unix()}
+	out := new(msg.SCHandshake)
+	if err = s.exchange(ctx, mod.ModuleID_System, int32(seq.SystemSeq_Handshake), 0, in, out); err != nil {
+		return err
+	}
+	if !nearNow(out.Timestamp) || out.StartIndex <= 0 || !certificate.Verify(keys.server, out.Pub, out.Sign) {
+		return ErrMismatch
+	}
+	server, err := ecdh.ParseKey(out.Pub)
+	if err != nil {
+		return ErrMismatch
+	}
+	info, err := xnet.NewECDHInfo(private, server)
+	if err != nil {
+		return ErrMismatch
+	}
+	s.key, err = xnet.NewCryptor(info.SharedKey())
+	if err != nil {
+		return ErrTransport
+	}
+	s.next = out.StartIndex
+	return nil
+}

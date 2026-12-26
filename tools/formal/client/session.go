@@ -1,0 +1,209 @@
+package client
+
+import (
+	"bytes"
+	"compress/zlib"
+	"context"
+	"errors"
+	"io"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/go-pantheon/fabrica-net/xnet"
+	msg "github.com/go-pantheon/roma/gen/api/client/message"
+	mod "github.com/go-pantheon/roma/gen/api/client/module"
+	pkt "github.com/go-pantheon/roma/gen/api/client/packet"
+	seq "github.com/go-pantheon/roma/gen/api/client/sequence"
+	"github.com/go-pantheon/roma/gen/app/codec"
+	"google.golang.org/protobuf/proto"
+)
+
+// A Session owns exactly one connection generation and one outstanding exchange.
+type Session struct {
+	uid         int64
+	frames      xnet.Codec
+	key         xnet.Cryptor
+	setDeadline func(time.Time) error
+	closeConn   func() error
+	mu          sync.Mutex
+	next        int32
+	pushes      atomic.Uint64
+}
+
+func newSession(uid int64, frames xnet.Codec, deadline func(time.Time) error, closeConn func() error) *Session {
+	return &Session{uid: uid, frames: frames, setDeadline: deadline, closeConn: sync.OnceValue(closeConn)}
+}
+
+func (s *Session) UID() int64     { return s.uid }
+func (s *Session) Pushes() uint64 { return s.pushes.Load() }
+func (s *Session) Close() error {
+	if s.closeConn() != nil {
+		return ErrTransport
+	}
+	return nil
+}
+
+func (s *Session) Login(ctx context.Context, reconnect bool) error {
+	out := new(msg.SCLogin)
+	if err := s.exchange(ctx, mod.ModuleID_User, int32(seq.UserSeq_Login), s.uid, &msg.CSLogin{Reconnect: reconnect}, out); err != nil {
+		return err
+	}
+	if out.Code != msg.SCLogin_Succeeded {
+		return ErrRejected
+	}
+	uid, err := decodeID(out.User.GetBasic().GetId())
+	if err != nil || uid != s.uid {
+		return ErrMismatch
+	}
+	return nil
+}
+
+func nearNow(stamp int64) bool {
+	now := time.Now().Unix()
+	return stamp >= now-5 && stamp <= now+5
+}
+
+func (s *Session) Heartbeat(ctx context.Context) error {
+	out := new(msg.SCHeartbeat)
+	if err := s.exchange(ctx, mod.ModuleID_System, int32(seq.SystemSeq_Heartbeat), s.uid, &msg.CSHeartbeat{ClientTime: time.Now().Unix()}, out); err != nil {
+		return err
+	}
+	if out.Code != msg.SCHeartbeat_Succeeded {
+		return ErrRejected
+	}
+	if !nearNow(out.ServerTime) {
+		return ErrMismatch
+	}
+	return nil
+}
+
+// Room checks framing and routing. The caller checks the operation-specific result.
+func (s *Session) Room(ctx context.Context, id int64, op seq.RoomSeq, in, out proto.Message) error {
+	if id < 0 || (id == 0) != (op == seq.RoomSeq_RoomList) {
+		return ErrMismatch
+	}
+	if req, ok := in.(interface{ GetRoomId() int64 }); ok && req.GetRoomId() != id {
+		return ErrMismatch
+	}
+	return s.exchange(ctx, mod.ModuleID_Room, int32(op), id, in, out)
+}
+
+func (s *Session) exchange(ctx context.Context, module mod.ModuleID, op int32, route int64, in, out proto.Message) (err error) {
+	if !s.mu.TryLock() {
+		return errors.New("request in flight")
+	}
+	defer s.mu.Unlock()
+	handshake := module == mod.ModuleID_System && op == int32(seq.SystemSeq_Handshake)
+	if handshake != (s.key == nil) || !handshake && s.next <= 0 {
+		return ErrMismatch
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	stop := context.AfterFunc(ctx, func() { _ = s.Close() })
+	defer func() {
+		stop()
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		} else if !time.Now().Before(deadline) {
+			err = context.DeadlineExceeded
+		}
+		if err != nil {
+			err = errors.Join(err, s.Close())
+		}
+	}()
+	if ctx.Err() != nil || s.setDeadline(deadline) != nil {
+		return ErrTransport
+	}
+	data, err := proto.Marshal(in)
+	if err != nil {
+		return ErrMismatch
+	}
+	q := &pkt.Packet{Mod: int32(module), Seq: op, Index: s.next, RouteId: route, Data: data}
+	if err = s.write(q); err != nil {
+		return err
+	}
+	if !handshake {
+		s.next++
+	}
+	return s.receive(ctx, q, out)
+}
+
+func (s *Session) receive(ctx context.Context, q *pkt.Packet, out proto.Message) error {
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		r, err := s.read()
+		if err != nil {
+			return err
+		}
+		if s.key != nil && r.Index == 0 && codec.IsPushSC(mod.ModuleID(r.Mod), r.Seq) {
+			if r.Obj != s.uid || r.RouteId != s.uid {
+				return ErrMismatch
+			}
+			if _, err := codec.UnmarshalSCPacket(r); err != nil {
+				return ErrMismatch
+			}
+			s.pushes.Add(1)
+			continue
+		}
+		if r.Mod != q.Mod || r.Seq != q.Seq || r.Index != q.Index || r.ConnId != q.ConnId || r.RouteId != q.RouteId || r.Obj != q.RouteId {
+			return ErrMismatch
+		}
+		if proto.Unmarshal(r.Data, out) != nil {
+			return ErrMismatch
+		}
+		return nil
+	}
+}
+
+func (s *Session) write(q *pkt.Packet) error {
+	data, err := proto.Marshal(q)
+	if err != nil {
+		return ErrMismatch
+	}
+	if s.key != nil {
+		data, err = s.key.Encrypt(data)
+		if err != nil {
+			return ErrTransport
+		}
+	}
+	if s.frames.Encode(data) != nil {
+		return ErrTransport
+	}
+	return nil
+}
+
+func (s *Session) read() (*pkt.Packet, error) {
+	frame, free, err := s.frames.Decode()
+	if err != nil {
+		return nil, ErrTransport
+	}
+	defer free()
+	var data []byte = frame
+	if s.key != nil {
+		data, err = s.key.Decrypt(data)
+		if err != nil {
+			return nil, ErrMismatch
+		}
+	}
+	r := new(pkt.Packet)
+	if proto.Unmarshal(data, r) != nil || r.FragId != 0 || r.FragIndex != 0 || r.FragCount != 0 {
+		return nil, ErrMismatch
+	}
+	if r.Compress {
+		reader, err := zlib.NewReader(bytes.NewReader(r.Data))
+		if err != nil {
+			return nil, ErrMismatch
+		}
+		const limit = 4 << 20
+		r.Data, err = io.ReadAll(io.LimitReader(reader, limit+1))
+		if reader.Close() != nil || err != nil || len(r.Data) > limit {
+			return nil, ErrMismatch
+		}
+		r.Compress = false
+	}
+	return r, nil
+}
