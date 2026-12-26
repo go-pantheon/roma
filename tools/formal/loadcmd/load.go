@@ -34,12 +34,17 @@ type driver struct {
 	identity       windows.Identity
 	planned        int64
 	joined         bool
+	bindings       []generator.Binding
+	readySum       string
 	next, failed   int
 	warm, measured generator.Counts
 }
 
 func (j *job) configure(s settings) (*driver, error) {
-	plan, err := newPlan(s.Plan)
+	if j.V == 3 && (s.Parts != 1 || s.Windows != 10 || j.Driver != 0) {
+		return nil, errProtocol
+	}
+	plan, err := j.newPlan(s.Plan)
 	if err != nil {
 		return nil, err
 	}
@@ -99,7 +104,7 @@ func (d *driver) partition(index int, readers []workload.Reader) {
 
 func (j *job) generate(ctx context.Context) error {
 	j.Stage = "load"
-	s, err := exchange[settings](ctx, j.pipe, "load", struct{}{})
+	s, err := initial[settings](ctx, j, "load")
 	if err != nil {
 		return err
 	}
@@ -114,6 +119,9 @@ func (j *job) generate(ctx context.Context) error {
 	}
 	j.Stage = "run"
 	h := generator.Hooks{Publish: d.publish}
+	if j.V == 3 {
+		h = generator.Hooks{Ready: d.ready, Observed: d.publishObserved}
+	}
 	if s.Parts == 2 {
 		h.Join = d.join
 	}

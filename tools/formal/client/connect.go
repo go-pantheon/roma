@@ -3,6 +3,8 @@ package client
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"net"
 	"net/http"
@@ -84,7 +86,16 @@ func ConnectTo(ctx context.Context, slot, protocol string, a *Account, keys *Cre
 	return connectTo(ctx, slot, protocol, a, keys, serverID, (&net.Dialer{}).DialContext)
 }
 
+// ConnectObserved captures the actual transport endpoint for the private G1 driver.
+func ConnectObserved(ctx context.Context, slot, protocol string, a *Account, keys *Credentials, serverID int64) (*Session, error) {
+	return openSession(ctx, slot, protocol, a, keys, serverID, (&net.Dialer{}).DialContext, true)
+}
+
 func connectTo(ctx context.Context, slot, protocol string, a *Account, keys *Credentials, serverID int64, dial dialFunc) (*Session, error) {
+	return openSession(ctx, slot, protocol, a, keys, serverID, dial, false)
+}
+
+func openSession(ctx context.Context, slot, protocol string, a *Account, keys *Credentials, serverID int64, dial dialFunc, observe bool) (*Session, error) {
 	switch slot {
 	case "gate-a", "gate-b", "gate-c", "gate-d":
 	default:
@@ -103,6 +114,9 @@ func connectTo(ctx context.Context, slot, protocol string, a *Account, keys *Cre
 			return nil, ErrTransport
 		}
 		s = newSession(a.uid, tcpframe.New(conn), conn.SetDeadline, conn.Close)
+		if observe {
+			s.peer, s.protocol = conn.RemoteAddr().String(), "tcp"
+		}
 	case "ws":
 		ws := websocket.Dialer{NetDialContext: dial}
 		sock, resp, err := ws.DialContext(ctx, "ws://"+slot+":7002/ws", http.Header{"Origin": {"http://localhost:7002"}})
@@ -117,11 +131,21 @@ func connectTo(ctx context.Context, slot, protocol string, a *Account, keys *Cre
 		deadline := func(t time.Time) error { return errors.Join(sock.SetReadDeadline(t), sock.SetWriteDeadline(t)) }
 		// Cancellation must unblock I/O even when the peer has stopped reading.
 		s = newSession(a.uid, frames, deadline, sock.Close)
+		if observe {
+			s.peer, s.protocol = sock.RemoteAddr().String(), "ws"
+		}
 	default:
 		return nil, ErrMismatch
 	}
 	if err := s.handshake(ctx, keys, a.ticket, serverID); err != nil {
 		return nil, errors.Join(err, s.Close())
+	}
+	if observe {
+		var token [16]byte
+		if _, err := rand.Read(token[:]); err != nil || token == [16]byte{} {
+			return nil, errors.Join(ErrTransport, s.Close())
+		}
+		s.connection = hex.EncodeToString(token[:])
 	}
 	return s, nil
 }

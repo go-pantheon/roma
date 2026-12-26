@@ -40,21 +40,25 @@ func (r confirmedRejection) Unwrap() error { return ErrRejected }
 
 // A Session owns exactly one connection generation and one outstanding exchange.
 type Session struct {
-	uid         int64
-	frames      xnet.Codec
-	key         xnet.Cryptor
-	setDeadline func(time.Time) error
-	closeConn   func() error
-	closed      atomic.Bool
-	mu          sync.Mutex
-	next        int32
-	pushes      atomic.Uint64
+	uid                        int64
+	peer, protocol, connection string
+	frames                     xnet.Codec
+	key                        xnet.Cryptor
+	setDeadline                func(time.Time) error
+	closeConn                  func() error
+	closed                     atomic.Bool
+	mu                         sync.Mutex
+	next                       int32
+	pushes                     atomic.Uint64
 }
 
 func newSession(uid int64, frames xnet.Codec, deadline func(time.Time) error, closeConn func() error) *Session {
 	return &Session{uid: uid, frames: frames, setDeadline: deadline, closeConn: sync.OnceValue(closeConn)}
 }
 
+func (s *Session) Endpoint() (protocol, peer, connection string) {
+	return s.protocol, s.peer, s.connection
+}
 func (s *Session) UID() int64     { return s.uid }
 func (s *Session) Pushes() uint64 { return s.pushes.Load() }
 func (s *Session) Close() error {

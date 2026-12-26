@@ -72,11 +72,11 @@ func (j *job) finish(ctx context.Context, batch string, rooms []fixture) error {
 
 func (j *job) setup(ctx context.Context) error {
 	j.Stage = "prepare"
-	c, err := exchange[workload.Config](ctx, j.pipe, "prepare", struct{}{})
+	c, err := initial[workload.Config](ctx, j, "prepare")
 	if err != nil {
 		return err
 	}
-	plan, err := newPlan(c)
+	plan, err := j.newPlan(c)
 	if err != nil {
 		return err
 	}

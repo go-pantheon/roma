@@ -258,3 +258,68 @@ func TestWarmupMustReachEveryTarget(t *testing.T) {
 		}
 	})
 }
+
+func (s *fakeSession) Endpoint() (string, string, string) {
+	return string(s.reader.Protocol), "pipe", strconv.FormatInt(s.uid, 10)
+}
+
+func TestObservationBarrier(t *testing.T) {
+	t.Parallel()
+	for _, abort := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			checkObservationBarrier(t, abort)
+		})
+	}
+}
+
+func checkObservationBarrier(t *testing.T, abort bool) {
+	t.Helper()
+	f := setup(t, workload.G1)
+	ready, sealed := 0, 0
+	h := Hooks{
+		Ready: func(_ context.Context, _ windows.Identity, rows []Binding) error {
+			ready++
+			if err := f.verifyBindings(rows); err != nil {
+				return err
+			}
+			if abort {
+				return ErrOutput
+			}
+			return nil
+		},
+		Observed: func(_ context.Context, w windows.Window, rooms map[int64]int64) error {
+			if ready != 1 || sealed != w.Index {
+				return ErrSetup
+			}
+			for _, s := range f.sessions {
+				if rooms[s.reader.Slot] != s.reader.RoomID {
+					return ErrIdentity
+				}
+			}
+			sealed++
+			return nil
+		},
+	}
+	got, err := run(t.Context(), f.config, h, f.deps)
+	if ready != 1 || got.Closed != len(f.sessions) {
+		t.Fatal("bad barrier or cleanup")
+	}
+	if abort {
+		if !errors.Is(err, ErrOutput) || sealed != 0 || got.Warm.OK != 0 {
+			t.Fatal("continued without ready")
+		}
+	} else if err != nil || sealed != 10 || got.TailOK != len(f.sessions) {
+		t.Fatal("missing observed window or tail")
+	}
+}
+func (f *rig) verifyBindings(rows []Binding) error {
+	if len(rows) != len(f.sessions) || !time.Now().Before(f.config.Origin) {
+		return ErrSetup
+	}
+	for i, row := range rows {
+		if row.Slot != int64(i+1) || row.UID != f.sessions[i].uid || row.Connection != strconv.FormatInt(row.UID, 10) {
+			return ErrIdentity
+		}
+	}
+	return nil
+}

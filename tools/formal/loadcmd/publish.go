@@ -27,7 +27,8 @@ type paired struct {
 	Peer publication `json:"peer"`
 }
 
-func windowSum(w windows.Window) string {
+func windowSum(w windows.Window) string { return digest(w) }
+func digest(w any) string {
 	raw, err := json.Marshal(w)
 	if err != nil {
 		return ""
@@ -37,6 +38,15 @@ func windowSum(w windows.Window) string {
 }
 
 func (d *driver) publish(ctx context.Context, w windows.Window) (*windows.Window, error) {
+	return d.sendWindow(ctx, w, nil)
+}
+
+func (d *driver) publishObserved(ctx context.Context, w windows.Window, rooms map[int64]int64) error {
+	_, err := d.sendWindow(ctx, w, rooms)
+	return err
+}
+
+func (d *driver) sendWindow(ctx context.Context, w windows.Window, rooms map[int64]int64) (*windows.Window, error) {
 	d.Stage = "publish"
 	dual := d.cfg.Parts == 2
 	if dual != d.joined || d.next >= d.cfg.Windows || !d.local(w.Identity) || !d.aligned(w, d.Driver) {
@@ -59,7 +69,15 @@ func (d *driver) publish(ctx context.Context, w windows.Window) (*windows.Window
 			return nil, d.invalid()
 		}
 	} else {
-		ack, err := exchange[stored](ctx, d.pipe, "publish", data)
+		var payload any = data
+		if d.V == 3 {
+			obs, ok := d.observation(data, rooms)
+			if !ok {
+				return nil, d.invalid()
+			}
+			payload = obs
+		}
+		ack, err := exchange[stored](ctx, d.pipe, "publish", payload)
 		if err != nil {
 			return nil, err
 		}

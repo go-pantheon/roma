@@ -46,6 +46,14 @@ func parse(args []string) (header, bool) {
 		return h, false
 	}
 	h = header{V: 2, Run: args[2], Driver: -1}
+	if args[0] == "-prepare-observed" && len(args) == 3 {
+		h.V = 3
+		return h, true
+	}
+	if args[0] == "-load-observed" && len(args) == 5 && args[3] == "-index" && args[4] == "0" {
+		h.V, h.Driver = 3, 0
+		return h, true
+	}
 	if len(args) == 3 && args[0] == "-prepare" {
 		return h, true
 	}
@@ -142,8 +150,8 @@ func (j *job) credentials(ctx context.Context) (*client.Credentials, error) {
 	return keys, nil
 }
 
-func newPlan(c workload.Config) (*workload.Plan, error) {
-	if c.Readers > maxReaders {
+func (j *job) newPlan(c workload.Config) (*workload.Plan, error) {
+	if c.Readers > maxReaders || j.V == 3 && c != (workload.Config{Profile: workload.G1, Readers: 256, Gates: 1, Protocol: workload.Mixed, Seed: 0x5031304731, FirstRoom: 1 << 40}) {
 		return nil, errProtocol
 	}
 	p, err := workload.New(c)

@@ -118,3 +118,19 @@ func failedUpgrade(t *testing.T, reply string, stall bool) error {
 	}
 	return <-done
 }
+
+func TestObservedTransport(t *testing.T) {
+	t.Parallel()
+	seen := map[string]bool{}
+	for _, protocol := range []string{"tcp", "ws"} {
+		s, p := handshakeWith(t, "gate-a", protocol, "", func(a *Account, k *Credentials, dial dialFunc) (*Session, error) {
+			return openSession(t.Context(), "gate-a", protocol, a, k, 7, dial, true)
+		})
+		checkLoginOn(t, s, p, "")
+		got, peer, id := s.Endpoint()
+		if got != protocol || peer != "pipe" || len(id) != 32 || seen[id] {
+			t.Fatal("missing transport identity")
+		}
+		seen[id] = true
+	}
+}

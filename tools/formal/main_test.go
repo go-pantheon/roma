@@ -188,3 +188,29 @@ func TestAccountReceiptIgnoresUnrecognizedStep(t *testing.T) {
 		t.Fatal("unexpected step exposed in receipt")
 	}
 }
+
+func TestObservedEntrypoints(t *testing.T) {
+	t.Parallel()
+	for _, cmd := range []string{"-prepare-observed", "-load-observed"} {
+		argv := []string{"/server", cmd, "-run", "1234567890abcdef1234567890abcdef"}
+		if cmd == "-load-observed" {
+			argv = append(argv, "-index", "0")
+		}
+		in, send := io.Pipe()
+		recv, out := io.Pipe()
+		t.Cleanup(func() { _ = recv.Close(); _ = send.Close() })
+		done := make(chan int, 1)
+		go func() { done <- execute(t.Context(), argv, in, out); _ = out.Close() }()
+		var q struct {
+			V, Seq int
+			Op     string
+		}
+		if json.NewDecoder(recv).Decode(&q) != nil || q.V != 3 || q.Seq != 1 || q.Op != "clock" {
+			t.Fatal("wrong initial frame")
+		}
+		_ = send.Close()
+		if _, err := io.Copy(io.Discard, recv); err != nil || <-done == 0 {
+			t.Fatal("early EOF accepted")
+		}
+	}
+}

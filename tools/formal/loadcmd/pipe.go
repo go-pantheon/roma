@@ -77,12 +77,14 @@ func decode(raw jsontext.Value, target any) bool {
 }
 
 type pipe struct {
+	receivedNS int64
 	header
 	out    io.Writer
 	expect chan bool
 	lines  chan []byte
 	stop   context.CancelCauseFunc
 	broken bool
+	tags   map[string]bool
 }
 
 // Keep watching stdin even between windows. Loss of the controller must
@@ -136,6 +138,15 @@ func (p *pipe) write(ctx context.Context, op string, data any) error {
 	p.Seq++
 	p.Op = op
 	p.Tag = rand.Text()
+	if p.V == 3 {
+		if p.tags == nil {
+			p.tags = make(map[string]bool)
+		}
+		if p.tags[p.Tag] {
+			return errProtocol
+		}
+		p.tags[p.Tag] = true
+	}
 	line, err := json.Marshal(frame[any]{header: p.header, Data: data})
 	if err != nil || len(line) >= maxLine {
 		p.Seq--
@@ -184,6 +195,9 @@ func exchange[T any](ctx context.Context, p *pipe, op string, data any) (T, erro
 		p.stop(errPipe)
 		return empty, errPipe
 	case raw := <-p.lines:
+		if p.V == 3 && op == "clock" && p.Seq <= 3 {
+			p.receivedNS = time.Now().UnixNano()
+		}
 		var m frame[T]
 		if !decode(raw, &m) || m.header != p.header {
 			p.stop(errProtocol)

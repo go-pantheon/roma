@@ -73,8 +73,10 @@ type Ready struct {
 // the aligned peer window (nil for solo). Neither callback may mutate its
 // inputs. Cancel both drivers together if either stops.
 type Hooks struct {
-	Join    func(context.Context, Ready) (Ready, error)
-	Publish func(context.Context, windows.Window) (*windows.Window, error)
+	Ready    func(context.Context, windows.Identity, []Binding) error
+	Observed func(context.Context, windows.Window, map[int64]int64) error
+	Join     func(context.Context, Ready) (Ready, error)
+	Publish  func(context.Context, windows.Window) (*windows.Window, error)
 }
 
 // Point identifies a planned call by logical slot, never by session UID.
@@ -161,7 +163,11 @@ func Run(ctx context.Context, c Config, keys *client.Credentials, h Hooks) (Repo
 			return nil, 0, ErrLogin
 		}
 		gate, protocol := r.Endpoint()
-		s, err := client.ConnectTo(ctx, gate, protocol, account, keys, c.ServerID)
+		connect := client.ConnectTo
+		if h.Ready != nil {
+			connect = client.ConnectObserved
+		}
+		s, err := connect(ctx, gate, protocol, account, keys, c.ServerID)
 		if err != nil {
 			return nil, 0, errGate
 		}
@@ -192,7 +198,7 @@ func prepare(c Config, h Hooks, d dependencies) (*batch, error) {
 	now := d.Now()
 	if c.ServerID <= 0 || c.RunID == [16]byte{} || c.Windows < MinWindows || c.Windows > int(24*time.Hour/windows.Width) ||
 		c.Plan.Readers > 1+int(c.Origin.Sub(c.LoginAt)/workload.LoginInterval) ||
-		c.LoginAt.Before(now) || !c.Origin.After(c.LoginAt) || h.Publish == nil || (c.Parts == 2) != (h.Join != nil) {
+		c.LoginAt.Before(now) || !c.Origin.After(c.LoginAt) || !h.valid(c.Parts) || (c.Parts == 2) != (h.Join != nil) {
 		return nil, ErrSetup
 	}
 	p, err := workload.New(c.Plan)
@@ -332,6 +338,11 @@ func (b *batch) bind(ctx context.Context) error {
 	if err != nil {
 		return ErrIdentity
 	}
+	if b.hooks.Ready != nil {
+		if err := b.observeReady(ctx); err != nil {
+			return err
+		}
+	}
 	if ctx.Err() != nil || !b.Now().Before(b.start) {
 		return ErrSetup
 	}
@@ -413,7 +424,10 @@ func (b *batch) publish(ctx context.Context, w windows.Window) error {
 	if !w.ValidVisitors() {
 		return windows.ErrEvidence
 	}
-	peer, err := b.hooks.Publish(ctx, w)
+	peer, err := b.deliver(ctx, w, parts)
+	if err != nil && b.hooks.Observed != nil {
+		return err
+	}
 	if err != nil || ctx.Err() != nil {
 		return ErrOutput
 	}
@@ -435,7 +449,7 @@ func (b *batch) publish(ctx context.Context, w windows.Window) error {
 	if !combined.Passed() {
 		b.report.Failed++
 	}
-	if b.roster.CheckWindow(w.Start, parts...) != nil {
+	if b.hooks.Observed == nil && b.roster.CheckWindow(w.Start, parts...) != nil {
 		return windows.ErrEvidence
 	}
 	return nil

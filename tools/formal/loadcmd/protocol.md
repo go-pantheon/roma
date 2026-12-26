@@ -62,3 +62,22 @@
 变量值必须精确匹配。显式空串、大小写变化、附加空白和其他值均立即静默退出 3。驻留到期或收到取消信号（包括 SIGTERM）时静默退出 0。驻留不发送业务帧，退出 0 不能证明预置或负载成功。
 
 普通冒烟模板不得设置该变量。控制器按 Pod 实际启动时间和期限计算剩余预算，起跑前须确认能覆盖准备、登录、预热、计量及收尾。预算不足即停止，不续租、不重投。业务结果仍须独立核对终态帧、确认、命令退出码和见证。
+
+## 固定 G1 私有观测 v3
+
+仅以下入口启用，普通命令和 v2 不协商升级。控制器独占登记 run，禁止跨批复用、重连、重投或降级。
+
+```text
+/server -prepare-observed -run <run>
+/server -load-observed -run <run> -index 0
+```
+
+固定 G1、256 读者、单 Gate、mixed、Seed 为十六进制 5031304731 对应的十进制整数、FirstRoom 为 1099511627776。单分片，预热 120 秒后计量十个 30 秒窗。目标偏移 0 至 255，空出 256，对照房为 257。
+
+帧头顺序沿用 v2，v 为 3，seq 从 1 连续递增，每帧新 tag。沿用 8 MiB、原截止、finish 后 EOF 和 result 规则。按下列顺序发送紧凑 JSON，整数为十进制。摘要均为对应对象的紧凑 UTF-8 字节（不含 LF）的 SHA-256 小写十六进制。
+
+1. 两入口均在原首帧前依次发四次 clock，数据为 `{sample,unix_ns}`，回复 `{sample}`。编号 0 至 3，首值为零，后续携带上次收帧时的 Unix 纳秒。四次与首个 prepare 或 load 共用 30 秒。控制器核对三次时钟区间、偏差与往返上限，未证即停。
+2. load 完成登录和 Bind 后，预热前发 ready，数据为 `{plan,origin,rows}`。plan 为窗口计划摘要。rows 按数字 slot 升序，每项 `{slot,uid,connection,protocol,peer}`。UID 来自登录核验，每条会话独立生成 16 随机字节并编码为 32 位小写十六进制。peer 来自 TCP 或 WS 的 RemoteAddr。控制器核对 gate-a Service ClusterIP 和对应端口 7001 或 7002，独立见证唯一就绪后端。回复 `{saved:true,ready}`，ready 为请求 data 摘要。未确认不得开始预热。
+3. publish 发送 `{window,sum,observed,observed_sha256}`。前两项内容沿用 v2，后者为 observed 摘要。observed 为 `{run,plan,origin,index,sum,ready,rows}`，逐槽升序发送 `{slot,connection,room,detail_ok,beat_ok,warm_detail_ok,warm_beat_ok}`。room 取实际详情调用目标，连接须与 ready 一致。封窗成功数依次取 BusinessOK、OK 减 BusinessOK、WarmOK、WarmBeat，末两项仅首窗有效。尾心跳单列。控制器须核对绑定和计数并持久化两份脱敏证据后，才回复原 `{saved:true,index,sum}`。
+
+UID、连接标识、peer、原始帧仅限私有内存。落盘使用逻辑别名、计数和摘要。缺证、时序错误或意外断流均不得签通过。CLIENT_OK 仅表示客户端完成，应用 boot、连续性及双冷启复现须独立见证，容量仍为 not_run。

@@ -175,7 +175,7 @@ func execute(ctx context.Context, argv []string, input io.ReadCloser, output io.
 		}
 		return 0
 	}
-	if len(argv) > 1 && (argv[1] == "-prepare" || argv[1] == "-load") {
+	if len(argv) > 1 && (argv[1] == "-prepare" || argv[1] == "-load" || argv[1] == "-prepare-observed" || argv[1] == "-load-observed") {
 		return loadcmd.Execute(ctx, argv[1:], input, output)
 	}
 	if len(argv) > 1 && argv[1] == "seed" {

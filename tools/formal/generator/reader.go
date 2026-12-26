@@ -21,6 +21,8 @@ type worker struct {
 	done                   chan int
 	s                      session
 	uid                    int64
+	targets                []int64
+	boundSession           Binding
 	loginOK, closed        bool
 	warmBeat               int
 	tail, tailOK           bool
@@ -53,6 +55,9 @@ func (w *worker) execute(ctx context.Context) error {
 	if err := w.connect(ctx); err != nil {
 		return err
 	}
+	if w.hooks.Ready != nil {
+		w.targets = make([]int64, w.cfg.Windows+1)
+	}
 	w.ready <- workload.Login{Slot: w.reader.Slot, UID: w.uid}
 	if err := w.keepAlive(ctx); err != nil {
 		return err
@@ -76,6 +81,11 @@ func (w *worker) execute(ctx context.Context) error {
 		w.point.Window = max(i, -1)
 		if err := w.window(ctx, start); err != nil {
 			return err
+		}
+		if w.targets != nil {
+			if row, ok := w.binding(); !ok || row != w.boundSession {
+				return ErrIdentity
+			}
 		}
 		if i >= 0 {
 			select {
@@ -276,6 +286,9 @@ func (w *worker) measure(ctx context.Context, e workload.Event) error {
 		}
 		out := new(msg.SCRoomDetail)
 		err = w.s.MeasuredRoomDetail(ctx, e.RoomID, out)
+		if w.targets != nil {
+			w.targets[w.point.Window+1] = e.RoomID
+		}
 		// Exact visitor projection also forbids members, invitations and requests.
 		if err == nil && !proto.Equal(want, out) {
 			return client.ErrMismatch

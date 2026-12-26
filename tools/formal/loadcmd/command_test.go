@@ -60,6 +60,11 @@ func reply(t *testing.T, m message, data any) []byte {
 // The controller closes its half of the pipe immediately after finish.
 func drive(t *testing.T, args []string, d dependencies, respond func(message) []byte) (int, result) {
 	t.Helper()
+	return driveVersion(t, 2, args, d, respond)
+}
+
+func driveVersion(t *testing.T, version int, args []string, d dependencies, respond func(message) []byte) (int, result) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	input, send := io.Pipe()
@@ -77,7 +82,7 @@ func drive(t *testing.T, args []string, d dependencies, respond func(message) []
 	for scan.Scan() {
 		seq++
 		var m message
-		if json.Unmarshal(scan.Bytes(), &m) != nil || m.V != 2 || m.Run != runID || m.Seq != seq || m.Tag == "" || got.Result != "" {
+		if json.Unmarshal(scan.Bytes(), &m) != nil || m.V != version || m.Run != runID || m.Seq != seq || m.Tag == "" || got.Result != "" {
 			t.Fatal("invalid output frame")
 		}
 		if m.Op == "result" {
