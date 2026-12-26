@@ -81,6 +81,7 @@ def inputs(formal):
 
 
 def build(tmp, role, args, env):
+    env = dict(env, GOTMPDIR=str(tmp))
     src = ROMA if role == "roma" else JANUS
     package = PACKAGES[role]
     files = {f"d2_{p}_test.go": PAIR / f"{p}_test.go" for p in SOURCES[role]}

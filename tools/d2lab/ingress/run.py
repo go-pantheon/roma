@@ -89,7 +89,7 @@ def build(tmp, role):
     overlay.write_text(json.dumps({"Replace": mapping}))
     binary = tmp / (role + ".test")
     sp.run(["go", "test", "-race", "-c", f"-overlay={overlay}", "-o", binary, "./" + package],
-           cwd=src, env=dict(CLEAN, GOWORK=str(work)), check=True, timeout=180)
+           cwd=src, env=dict(CLEAN, GOWORK=str(work), GOTMPDIR=str(tmp)), check=True, timeout=180)
     with binary.open("rb") as f:
         print(role, "race binary sha256", hashlib.file_digest(f, "sha256").hexdigest(), flush=True)
 

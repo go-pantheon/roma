@@ -142,7 +142,7 @@ def build(tmp, lint):
     overlay = tmp/"overlay.json"
     overlay.write_text(json.dumps({"Replace":mapping}))
     binary = tmp/"canary.test"
-    env = dict(os.environ, GOWORK="off", GOPROXY="off", GOTOOLCHAIN="local")
+    env = dict(os.environ, GOWORK="off", GOPROXY="off", GOTOOLCHAIN="local", GOTMPDIR=str(tmp))
     check(not output("gofmt", "-l", *mapping.values()), "gofmt required")
     run_child(["go", "test", "-mod=readonly", "-race", "-c", f"-overlay={overlay}",
             "-o", binary, "./"+GATE], env=env, cwd=src, check=True)

@@ -43,6 +43,32 @@ with tempfile.TemporaryDirectory(prefix='d2-canary-'):
 
 
 class Interrupt(unittest.TestCase):
+    def test_cancel_go_build(self):
+        # Exercise the real toolchain. An interrupted Go command can leave
+        # its work tree outside the runner's TemporaryDirectory.
+        for tool in ("canary", "ingress", "soak"):
+            option = "--check" if tool == "canary" else "--self-test"
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                with self.subTest(tool=tool, sig=sig), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    neighbor = root / "keep"
+                    neighbor.touch()
+                    env = dict(os.environ, TMPDIR=directory, GOTMPDIR=directory)
+                    cmd = [sys.executable, "-B", HERE.parent / tool / "run.py", option]
+                    with subprocess.Popen(cmd, cwd=root, env=env, stdout=subprocess.DEVNULL) as child:
+                        deadline = time.monotonic() + 30
+                        try:
+                            while not (any(root.glob("go-build*")) or any(root.glob("d2-*/go-build*"))):
+                                self.assertIsNone(child.poll())
+                                self.assertLess(time.monotonic(), deadline)
+                                time.sleep(.005)
+                            child.send_signal(sig)
+                            self.assertEqual(child.wait(timeout=15), 128 + sig)
+                        finally:
+                            if child.poll() is None:
+                                child.terminate()
+                    self.assertEqual(list(root.iterdir()), [neighbor])
+
     def cancel(self, probe, sig):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
