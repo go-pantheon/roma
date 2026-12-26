@@ -1,61 +1,79 @@
 package settlement
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-type lostReply struct {
-	row  Result
-	fail bool
-}
-
-func (r *lostReply) InsertIfAbsent(_ context.Context, v Result) error {
-	if !r.fail && r.row.MatchID == 0 {
-		r.row = v
-	}
-	return context.DeadlineExceeded
-}
-func (r *lostReply) Get(ctx context.Context, id int64) (Result, error) {
-	if err := ctx.Err(); err != nil {
-		return Result{}, err
-	}
-	if id != r.row.MatchID {
-		return Result{}, ErrNotFound
-	}
-	return r.row, nil
+func terms(id int64) Terms {
+	return Terms{MatchID: id, PlayerA: 3, PlayerB: 4, Points: 10, Rule: "zero-sum-v1", Generation: 2, Epoch: 3, BootID: "a", ActivationID: "b", Version: 5}
 }
 
 func TestSettle(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
-	repo := &lostReply{fail: true}
-	s := NewService(repo)
-	a := Agreement{MatchID: 17, PlayerA: 3, PlayerB: 4, Winner: 4, Points: 10}
-	got, err := s.Settle(ctx, a)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Zero(t, got)
-	repo.fail = false
-	got, err = s.Settle(ctx, a)
+	m := Match{Terms: terms(17), Key: "test/17", State: Pending}
+	a := Agreement{m.Terms, 4}
+	got, err := m.check(a)
 	require.NoError(t, err)
 	require.Equal(t, int64(-10), got.DeltaA)
 	require.Equal(t, int64(10), got.DeltaB)
-	again, err := NewService(repo).Settle(ctx, a)
+	m.State, m.Result, m.Digest = Settled, &got, m.digest(4)
+	again, err := m.check(a)
 	require.NoError(t, err)
 	require.Equal(t, got, again)
-	for _, other := range []Agreement{
-		{17, 3, 4, 3, 10}, {17, 3, 4, 4, 11}, {17, 5, 4, 4, 10}, {17, 4, 3, 4, 10},
+	for _, mutate := range []func(*Agreement){
+		func(a *Agreement) { a.Winner = 3 }, func(a *Agreement) { a.Points++ }, func(a *Agreement) { a.PlayerA = 5 },
+		func(a *Agreement) { a.PlayerA, a.PlayerB = a.PlayerB, a.PlayerA }, func(a *Agreement) { a.Version++ },
+		func(a *Agreement) { a.Epoch++ }, func(a *Agreement) { a.BootID = "c" }, func(a *Agreement) { a.ActivationID = "c" },
+		func(a *Agreement) { a.Generation++ }, func(a *Agreement) { a.Rule = "unsupported" },
 	} {
-		_, err = s.Settle(ctx, other)
+		other := a
+		mutate(&other)
+		_, err = m.check(other)
 		require.ErrorIs(t, err, ErrConflict)
 	}
-	for _, bad := range []Agreement{
-		{0, 3, 4, 4, 10}, {17, 3, 3, 3, 10}, {17, 3, 4, 5, 10}, {17, 3, 4, 4, -1}, {17, 0, 4, 4, 10},
+	for _, mutate := range []func(*Agreement){
+		func(a *Agreement) { a.MatchID = 0 }, func(a *Agreement) { a.PlayerB = 3 }, func(a *Agreement) { a.Winner = 5 },
+		func(a *Agreement) { a.Points = -1 }, func(a *Agreement) { a.PlayerA = 0 }, func(a *Agreement) { a.Generation = 0 },
 	} {
-		_, err = s.Settle(ctx, bad)
+		bad := a
+		mutate(&bad)
+		_, err = bad.result()
 		require.ErrorIs(t, err, ErrInvalid)
 	}
-	require.Equal(t, got, repo.row)
+	require.Equal(t, got, *m.Result)
+}
+
+func TestEvidence(t *testing.T) {
+	t.Parallel()
+	m := Match{Terms: terms(1), Key: "a", State: Pending}
+	closed := true
+	var draw int64
+	d := document{m.Key, m.Terms, m.Version + 1, &closed, &draw, false, m.digest(0)}
+	r, err := d.verify(m)
+	require.NoError(t, err)
+	require.Zero(t, r.DeltaA)
+	require.Zero(t, r.DeltaB)
+	for _, mutate := range []func(*document){
+		func(v *document) { v.Terms.Epoch++ }, func(v *document) { v.Closed = nil }, func(v *document) { v.Winner = nil },
+		func(v *document) { v.ID = "b" }, func(v *document) { v.Digest = m.digest(3) }, func(v *document) { v.Version-- },
+	} {
+		other := d
+		mutate(&other)
+		_, err = other.verify(m)
+		require.ErrorIs(t, err, ErrConflict)
+	}
+}
+
+func BenchmarkEvidenceVerify(b *testing.B) {
+	m := Match{Terms: terms(1), Key: "a", State: Pending}
+	closed, winner := true, int64(3)
+	d := document{m.Key, m.Terms, m.Version + 1, &closed, &winner, false, m.digest(3)}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := d.verify(m); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

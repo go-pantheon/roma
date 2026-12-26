@@ -2,6 +2,8 @@ package service_test
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"log/slog"
@@ -15,15 +17,17 @@ import (
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/biz"
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/service"
 	tunnels "github.com/go-pantheon/roma/app/room/internal/intra/service"
-	"github.com/go-pantheon/roma/app/room/internal/placement"
 	msg "github.com/go-pantheon/roma/gen/api/client/message"
 	mod "github.com/go-pantheon/roma/gen/api/client/module"
 	seq "github.com/go-pantheon/roma/gen/api/client/sequence"
+	bindingv1 "github.com/go-pantheon/roma/gen/api/server/binding/v1"
 	intra "github.com/go-pantheon/roma/gen/api/server/room/intra/v1"
 	"github.com/go-pantheon/roma/gen/app/codec"
 	services "github.com/go-pantheon/roma/gen/app/room/service"
 	"github.com/go-pantheon/roma/pkg/actor"
+	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/space"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
@@ -32,8 +36,10 @@ import (
 )
 
 type directory struct {
-	mu sync.Mutex
-	s  space.State
+	mu    sync.Mutex
+	s     space.State
+	token ownership.Token
+	epoch int64
 }
 
 func (d *directory) Load(_ context.Context, id int64) (space.State, error) {
@@ -44,22 +50,64 @@ func (d *directory) Load(_ context.Context, id int64) (space.State, error) {
 	}
 	return d.s, nil
 }
-func (d *directory) Commit(_ context.Context, prev int64, s space.State) error {
+
+type testNode struct{}
+
+func (*testNode) BootID() string                              { return "room-boot" }
+func (*testNode) Valid() bool                                 { return true }
+func (*testNode) Retire()                                     {}
+func (*testNode) Alive(context.Context, string) (bool, error) { return true, nil }
+
+func (d *directory) Acquire(_ context.Context, id int64, create bool) (ownership.Token, space.State, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.s.Version != prev {
-		return space.ErrConflict
+	if d.s.ID != id && !create {
+		return ownership.Token{}, space.State{}, ownership.ErrMissing
 	}
+	if d.s.Closed {
+		return ownership.Token{}, d.s, ownership.ErrClosed
+	}
+	if d.token.BootID != "" {
+		return ownership.Token{}, space.State{}, &ownership.OwnedError{BootID: d.token.BootID}
+	}
+	d.s.ID = id
+	d.epoch++
+	d.token = ownership.Token{Epoch: d.epoch, BootID: "room-boot", ActivationID: rand.Text()}
+	return d.token, d.s, nil
+}
+func (d *directory) Valid(t ownership.Token) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return t == d.token && t.BootID != ""
+}
+func (d *directory) Save(_ context.Context, t ownership.Token, s space.State) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.token != t || d.s.Version != s.Version || d.s.ID != s.ID || d.s.Closed {
+		return ownership.ErrFenced
+	}
+	s.Version++
 	d.s = s
 	return nil
 }
+func (d *directory) Release(_ context.Context, id int64, t ownership.Token, v int64) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.token != t || d.s.Version != v || d.s.ID != id {
+		return ownership.ErrFenced
+	}
+	d.token = ownership.Token{}
+	return nil
+}
+func (*directory) Project(context.Context, ownership.Token, space.State) {}
+
 func (d *directory) List(_ context.Context, off, limit int64) ([]space.State, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if off != 0 || limit != 20 {
 		return nil, errors.New("wrong default page")
 	}
-	if d.s.ID == 0 || d.s.Closed {
+	if d.s.Version == 0 || d.s.Closed {
 		return nil, nil
 	}
 	return []space.State{d.s}, nil
@@ -69,14 +117,14 @@ func TestLobbyOverRoomProtocol(t *testing.T) {
 	t.Parallel()
 	repo := new(directory)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	uc, drain := biz.NewRoomUseCase(repo, placement.Shard{Count: 1})
+	uc, drain := biz.NewRoomUseCase(repo, new(testNode))
 	defer drain()
 	svc := services.NewRoomServices(service.NewRoomService(uc))
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	listener := bufconn.Listen(1 << 20)
 	server := grpc.NewServer()
-	intra.RegisterTunnelServiceServer(server, tunnels.NewTunnelService(logger, svc))
+	intra.RegisterTunnelServiceServer(server, tunnels.NewTunnelService(logger, svc, uc))
 	go func() {
 		if err := server.Serve(listener); err != nil {
 			t.Errorf("serve: %v", err)
@@ -93,30 +141,54 @@ func TestLobbyOverRoomProtocol(t *testing.T) {
 		}
 	}()
 	client := intra.NewTunnelServiceClient(cc)
-	streams := map[int64]intra.TunnelService_TunnelClient{}
-	for _, uid := range []int64{1, 2, 3} {
-		stream, err := client.Tunnel(metadata.AppendToOutgoingContext(ctx, xcontext.CtxUID, strconv.FormatInt(uid, 10), xcontext.CtxOID, "72", xcontext.CtxStatus, "1"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		streams[uid] = stream
-	}
+	type route struct{ uid, oid int64 }
+	streams := map[route]intra.TunnelService_TunnelClient{}
+	bindings := map[route]*bindingv1.Envelope{}
 	call := func(uid int64, op seq.RoomSeq, in proto.Message) proto.Message {
 		t.Helper()
 		b, err := proto.Marshal(in)
 		if err != nil {
 			t.Fatal(err)
 		}
-		p := &intra.TunnelRequest{Mod: int32(mod.ModuleID_Room), Seq: int32(op), Obj: 72, Index: 9, Data: b}
-		if err := streams[uid].Send(p); err != nil {
-			t.Fatal(err)
+		oid := int64(72)
+		if op == seq.RoomSeq_RoomList {
+			oid = 1
 		}
-		resp, err := streams[uid].Recv()
-		if err != nil {
-			t.Fatal(err)
+		key := route{uid, oid}
+		p := &intra.TunnelRequest{Mod: int32(mod.ModuleID_Room), Seq: int32(op), Obj: oid, Index: 9, Data: b}
+		if streams[key] == nil {
+			stream, err := client.Tunnel(metadata.AppendToOutgoingContext(ctx, xcontext.CtxUID, strconv.FormatInt(uid, 10), xcontext.CtxOID, strconv.FormatInt(oid, 10), xcontext.CtxStatus, "1"))
+			require.NoError(t, err)
+			hello := ownership.Binding(uid, rand.Text(), ownership.Token{})
+			require.NoError(t, stream.Send(&intra.TunnelRequest{Mod: p.Mod, Seq: p.Seq, Obj: oid, Envelope: hello}))
+			ack, err := stream.Recv()
+			require.NoError(t, err)
+			require.True(t, ack.GetEnvelope().GetBind())
+			require.Equal(t, hello.Session, ack.Envelope.Session)
+			require.Equal(t, uid, ack.Envelope.Uid)
+			require.Equal(t, oid, ack.Obj)
+			if oid == 1 {
+				require.Zero(t, ownership.TokenOf(ack.Envelope))
+			} else {
+				require.Equal(t, "room-boot", ack.Envelope.BootId)
+				require.EqualValues(t, 1, ack.Envelope.Epoch)
+				require.NotEmpty(t, ack.Envelope.ActivationId)
+			}
+			streams[key] = stream
+			bindings[key] = ack.Envelope
 		}
-
-		if resp.GetIndex() != 9 || resp.GetObj() != 72 || resp.GetSeq() != int32(op) {
+		p.Envelope = ownership.Reply(bindings[key])
+		p.Envelope.CommandId = rand.Text()
+		p.Envelope.DeadlineMs = time.Now().Add(15 * time.Second).UnixMilli()
+		raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(p)
+		require.NoError(t, err)
+		digest := sha256.Sum256(raw)
+		p.Envelope.Digest = digest[:]
+		require.NoError(t, streams[key].Send(p))
+		resp, err := streams[key].Recv()
+		require.NoError(t, err)
+		require.True(t, proto.Equal(ownership.Reply(p.Envelope), resp.Envelope))
+		if resp.GetIndex() != 9 || resp.GetObj() != oid || resp.GetSeq() != int32(op) {
 			t.Fatal("incorrect response routing")
 		}
 		out, err := codec.UnmarshalSCRoom(int32(op), resp.GetData())
@@ -161,20 +233,27 @@ func TestLobbyOverRoomProtocol(t *testing.T) {
 func TestStopRejectsExistingSessionAndDrains(t *testing.T) {
 	t.Parallel()
 	repo := new(directory)
-	uc, cleanup := biz.NewRoomUseCase(repo, placement.Shard{Count: 2})
+	uc, cleanup := biz.NewRoomUseCase(repo, new(testNode))
 	defer cleanup()
 	session := func(uid, oid string) context.Context {
 		return xcontext.TransferToServerContext(metadata.NewIncomingContext(t.Context(), metadata.Pairs(xcontext.CtxUID, uid, xcontext.CtxOID, oid)))
 	}
 	create := space.Command{Action: space.Create, Kind: 1}
 	if _, err := uc.Execute(session("1", "73"), create); !errors.Is(err, space.ErrInvalid) {
-		t.Fatal("wrong shard", err)
+		t.Fatal("unbound command", err)
 	}
-	user := session("1", "72")
+	bound := func(uid string, create bool) context.Context {
+		ctx := session(uid, "72")
+		b, err := uc.Bind(ctx, false, create)
+		require.NoError(t, err)
+		t.Cleanup(b.Close)
+		return b.Context(ctx)
+	}
+	user := bound("1", true)
 	if _, err := uc.Execute(user, create); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := uc.Execute(session("2", "72"), space.Command{Action: space.Request}); err != nil {
+	if _, err := uc.Execute(bound("2", false), space.Command{Action: space.Request}); err != nil {
 		t.Fatal(err)
 	}
 	uc.Drain()

@@ -4,14 +4,6 @@ import (
 	"sync"
 )
 
-var (
-	customEventFuncMap *eventFuncMap
-)
-
-func init() {
-	customEventFuncMap = newCustomEventMap()
-}
-
 // WorkerEventType worker event type. Custom event types should be less than 10_000
 type WorkerEventType int32
 
@@ -24,7 +16,6 @@ const (
 type EventManageable interface {
 	EmitEvent(t WorkerEventType, args ...WithArg) error
 	EmitEventFunc(f EventFunc) error
-	ConsumeEvent() <-chan EventFunc
 }
 
 type EventFunc func(wctx Context) (err error)
@@ -95,23 +86,4 @@ func GetArg[T EventArgValue](arg *EventArg, key any) T {
 	}
 
 	return v
-}
-
-func (e *EventArg) Reset() {
-	clear(e.data)
-}
-
-var eventArgPool = sync.Pool{
-	New: func() any {
-		return &EventArg{}
-	},
-}
-
-func GetEventArg() *EventArg {
-	return eventArgPool.Get().(*EventArg)
-}
-
-func PutEventArg(e *EventArg) {
-	e.Reset()
-	eventArgPool.Put(e)
 }

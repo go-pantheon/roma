@@ -69,6 +69,35 @@ func (m *TunnelRequest) validate(all bool) error {
 
 	// no validation rules for Index
 
+	if all {
+		switch v := interface{}(m.GetEnvelope()).(type) {
+		case interface{ ValidateAll() error }:
+			if err := v.ValidateAll(); err != nil {
+				errors = append(errors, TunnelRequestValidationError{
+					field:  "Envelope",
+					reason: "embedded message failed validation",
+					cause:  err,
+				})
+			}
+		case interface{ Validate() error }:
+			if err := v.Validate(); err != nil {
+				errors = append(errors, TunnelRequestValidationError{
+					field:  "Envelope",
+					reason: "embedded message failed validation",
+					cause:  err,
+				})
+			}
+		}
+	} else if v, ok := interface{}(m.GetEnvelope()).(interface{ Validate() error }); ok {
+		if err := v.Validate(); err != nil {
+			return TunnelRequestValidationError{
+				field:  "Envelope",
+				reason: "embedded message failed validation",
+				cause:  err,
+			}
+		}
+	}
+
 	if len(errors) > 0 {
 		return TunnelRequestMultiError(errors)
 	}
@@ -180,6 +209,35 @@ func (m *TunnelResponse) validate(all bool) error {
 	// no validation rules for Seq
 
 	// no validation rules for Index
+
+	if all {
+		switch v := interface{}(m.GetEnvelope()).(type) {
+		case interface{ ValidateAll() error }:
+			if err := v.ValidateAll(); err != nil {
+				errors = append(errors, TunnelResponseValidationError{
+					field:  "Envelope",
+					reason: "embedded message failed validation",
+					cause:  err,
+				})
+			}
+		case interface{ Validate() error }:
+			if err := v.Validate(); err != nil {
+				errors = append(errors, TunnelResponseValidationError{
+					field:  "Envelope",
+					reason: "embedded message failed validation",
+					cause:  err,
+				})
+			}
+		}
+	} else if v, ok := interface{}(m.GetEnvelope()).(interface{ Validate() error }); ok {
+		if err := v.Validate(); err != nil {
+			return TunnelResponseValidationError{
+				field:  "Envelope",
+				reason: "embedded message failed validation",
+				cause:  err,
+			}
+		}
+	}
 
 	if len(errors) > 0 {
 		return TunnelResponseMultiError(errors)

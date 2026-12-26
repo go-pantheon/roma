@@ -14,15 +14,17 @@ import (
 	"github.com/go-pantheon/roma/app/room/internal/conf"
 	"github.com/go-pantheon/roma/app/room/internal/intra/filter"
 	"github.com/go-pantheon/roma/app/room/internal/server/registry"
+	"github.com/go-pantheon/roma/pkg/ownership"
 	"google.golang.org/grpc"
 )
 
 // NewGRPCServer new a gRPC server.
 func NewGRPCServer(
 	c *conf.Server, logger *slog.Logger, filter *filter.GrpcFilter,
-	svcRg *registry.ServiceRegistrars, adminRg *registry.AdminRegistrars,
+	svcRg *registry.ServiceRegistrars, adminRg *registry.AdminRegistrars, node ownership.Node,
 ) *kgrpc.Server {
 	var opts = []kgrpc.ServerOption{
+		kgrpc.UnaryInterceptor(ownership.ProbeInterceptor(node)),
 		kgrpc.Middleware(
 			middleware.Chain(
 				recovery.Recovery(recovery.WithLogger(logger)),

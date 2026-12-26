@@ -1,7 +1,6 @@
 package object
 
 import (
-	"log/slog"
 	"time"
 
 	"github.com/go-pantheon/fabrica-util/errors"
@@ -77,7 +76,7 @@ func (o *Storage) DecodeServer(p proto.Message) error {
 
 	for id, count := range op.Items {
 		if prize, err := gamedata.TryNewItemPrize(id, count); err != nil {
-			slog.Error("decode item info error", "error", err)
+			return errors.Wrap(err, "decode item info")
 		} else {
 			o.Items[prize.Data().Id()] = NewItemInfo(prize.Data(), count)
 		}
@@ -85,7 +84,7 @@ func (o *Storage) DecodeServer(p proto.Message) error {
 
 	for id, count := range op.Packs {
 		if info, err := gamedata.TryNewPackPrize(id, count); err != nil {
-			slog.Error("decode pack info error", "error", err)
+			return errors.Wrap(err, "decode pack info")
 		} else {
 			o.Packs[info.Data().Id()] = NewPackInfo(info.Data(), count)
 		}
@@ -93,7 +92,7 @@ func (o *Storage) DecodeServer(p proto.Message) error {
 
 	for _, pr := range op.RecoveryInfos {
 		if info, err := decodeRecoveryInfo(pr, o.Items); err != nil {
-			slog.Error("decode recoverable item error", "error", err)
+			return errors.Wrap(err, "decode recoverable item")
 		} else {
 			o.RecoveryInfos[info.Id] = info
 		}

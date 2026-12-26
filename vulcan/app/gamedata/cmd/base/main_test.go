@@ -18,10 +18,9 @@ func TestMain(t *testing.T) {
 	baseDir := filewriter.BasePath()
 
 	excelPath := "../../../../fixtures/excel"
-	destPath := "../../../../fixtures/outputs/base"
+	destPath := filepath.Join(t.TempDir(), "base")
 
 	excelPath = filepath.FromSlash(path.Join(baseDir, excelPath))
-	destPath = filepath.FromSlash(path.Join(baseDir, destPath))
 
 	slog.Info("excel directory", "dir", excelPath)
 	slog.Info("dest directory", "dir", destPath)
@@ -34,6 +33,8 @@ func TestMain(t *testing.T) {
 
 	err = genLoader(destPath, excel)
 	require.NoError(t, err)
+
+	require.FileExists(t, filepath.Join(destPath, "loader_gen.go"))
 
 	excel.Walk(func(sh sheet.Sheet) bool {
 		err = genBase(destPath, sh)

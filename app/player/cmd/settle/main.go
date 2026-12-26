@@ -4,14 +4,16 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/go-kratos/kratos/v3/config"
@@ -19,14 +21,13 @@ import (
 	"github.com/go-kratos/kratos/v3/config/file"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-util/data/db/pg"
-	orders "github.com/go-pantheon/roma/app/player/internal/app/recharge/gate/data"
 	"github.com/go-pantheon/roma/app/player/internal/app/recharge/gate/domain"
 	"github.com/go-pantheon/roma/app/player/internal/app/recharge/gate/rechargeerrs"
 	"github.com/go-pantheon/roma/app/player/internal/app/recharge/pkg"
 	"github.com/go-pantheon/roma/app/player/internal/conf"
-	"github.com/go-pantheon/roma/gamedata"
-	msg "github.com/go-pantheon/roma/gen/api/client/message"
 	"github.com/go-pantheon/roma/pkg/settlement"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 const maxBytes = 1 << 20
@@ -59,37 +60,65 @@ type purchase struct {
 type matchKey struct {
 	ID int64 `json:"match_id"`
 }
-type decision struct {
+type cancellation struct {
 	matchKey
-	A      int64  `json:"player_a"`
-	B      int64  `json:"player_b"`
+	Generation int64 `json:"generation"`
+}
+type decision struct {
+	settlement.Terms
 	Winner *int64 `json:"winner"`
-	Points int64  `json:"points"`
 }
 
 func decode(op string, in io.Reader) (any, error) {
 	raw, err := io.ReadAll(io.LimitReader(in, maxBytes+1))
-	if err != nil || len(raw) > maxBytes {
+	if err != nil || len(raw) > maxBytes || !strings.HasPrefix(strings.TrimSpace(string(raw)), "{") {
 		return nil, errInput
 	}
 	read := func(v any) bool { return json.Unmarshal(raw, v, json.RejectUnknownMembers(true)) == nil }
 	switch op {
-	case "settle":
-		var d decision
-		if read(&d) && d.ID > 0 && d.Winner != nil && d.A > 0 && d.B > 0 && d.A != d.B && d.Points > 0 && (*d.Winner == 0 || *d.Winner == d.A || *d.Winner == d.B) {
-			return settlement.Agreement{MatchID: d.ID, PlayerA: d.A, PlayerB: d.B, Winner: *d.Winner, Points: d.Points}, nil
+	case "init", "recover", "worker":
+		var empty struct{}
+		if read(&empty) {
+			return empty, nil
 		}
 	case "match":
 		var k matchKey
 		if read(&k) && k.ID > 0 {
 			return k, nil
 		}
+	case "register":
+		var t settlement.Terms
+		if read(&t) && t.Valid() {
+			return t, nil
+		}
+	case "cancel":
+		var c cancellation
+		if read(&c) && c.ID > 0 && c.Generation > 0 {
+			return c, nil
+		}
+	case "settle":
+		var d decision
+		if read(&d) && d.Valid() && d.Winner != nil && (*d.Winner == 0 || *d.Winner == d.PlayerA || *d.Winner == d.PlayerB) {
+			return settlement.Agreement{Terms: d.Terms, Winner: *d.Winner}, nil
+		}
+	default:
+		return decodePayment(op, read)
+	}
+	return nil, errInput
+}
+func decodePayment(op string, read func(any) bool) (any, error) {
+	switch op {
+	case "authorize", "cancel-order":
+		var i intent
+		if read(&i) && i.valid() && i.Product > 0 {
+			return i, nil
+		}
 	case "purchase":
 		var p purchase
 		if read(&p) && p.valid() && p.Product > 0 && p.Receipt != "" {
 			return p, nil
 		}
-	case "entitlement":
+	case "entitlement", "order":
 		var k orderKey
 		if read(&k) && k.valid() {
 			return k, nil
@@ -98,32 +127,86 @@ func decode(op string, in io.Reader) (any, error) {
 	return nil, errInput
 }
 
-func execute(ctx context.Context, db *pg.DB, bc *conf.Bootstrap, dir string, cmd any) (any, error) {
+func execute(ctx context.Context, db *pg.DB, bc *conf.Bootstrap, dir, op string, cmd any) (any, error) {
+	label := bc.GetLabel()
+	mc := bc.GetData().GetMongo()
+	if label.GetProfile() == "" || label.GetColor() == "" || mc.GetDatabase() == "" {
+		return nil, errors.New("missing settlement scope")
+	}
+	encode := base64.RawURLEncoding.EncodeToString
+	scope := encode([]byte(label.Profile)) + "/" + encode([]byte(label.Color)) + "/" + encode([]byte(mc.Database))
+	if op == "init" {
+		if err := pkg.EnsureOrders(db); err != nil {
+			return nil, err
+		}
+		return "ready", settlement.Init(ctx, db, scope)
+	}
+	var evidence *settlement.Evidence
+	if op == "cancel" || op == "register" || op == "settle" || op == "recover" || op == "worker" {
+		if mc.Source == "" {
+			return nil, errors.New("missing mongo source")
+		}
+		client, err := mongo.Connect(options.Client().ApplyURI(mc.Source).SetRetryWrites(false).SetServerSelectionTimeout(4 * time.Second))
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if client.Disconnect(closeCtx) != nil {
+				fmt.Fprintln(os.Stderr, "mongo disconnect failed")
+			}
+		}()
+		evidence = settlement.NewEvidence(client.Database(mc.Database))
+	}
+	svc, err := settlement.Open(ctx, db, scope, evidence)
+	if err != nil {
+		return nil, err
+	}
+	pay := payments{db}
 	switch v := cmd.(type) {
+	case settlement.Terms:
+		return svc.Register(ctx, v)
+	case cancellation:
+		return svc.Cancel(ctx, v.ID, v.Generation)
 	case matchKey:
-		return settlement.OpenPostgres(db).Get(ctx, v.ID)
+		return svc.Get(ctx, v.ID)
 	case settlement.Agreement:
-		svc, err := settlement.NewPostgres(ctx, db)
-		if err != nil {
-			return nil, err
-		}
 		return svc.Settle(ctx, v)
+	case intent:
+		return pay.change(ctx, v, op == "cancel-order")
 	case orderKey:
-		return domain.GetEntitlement(principal{ctx, v.UID}, orders.OpenOrders(db), pkg.Store(v.Store), v.Transaction)
+		if op == "order" {
+			return pay.status(ctx, v)
+		}
+		return domain.GetEntitlement(principal{ctx, v.UID}, pay, pkg.Store(v.Store), v.Transaction)
 	case purchase:
-		repo, err := orders.NewOrderPgRepo(db, slog.Default())
-		if err != nil {
-			return nil, err
+		return pay.verify(ctx, bc, dir, v)
+	case struct{}:
+		if op == "worker" {
+			return "stopped", work(ctx, svc)
 		}
-		svc, err := domain.NewRechargeDomain(slog.Default(), bc.Label, bc.Recharge, repo)
-		if err != nil {
-			return nil, err
-		}
-		gamedata.Load(dir)
-		arg := &msg.RechargeParamProto{ProductId: v.Product, Store: v.Store, Payload: []byte(v.Receipt)}
-		return svc.VerifyRecharge(principal{ctx, v.UID}, arg, v.Product, v.Transaction)
+		return svc.Recover(ctx)
 	}
 	return nil, errInput
+}
+
+func work(ctx context.Context, svc *settlement.Service) error {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		batch, cancel := context.WithTimeout(ctx, 45*time.Second)
+		_, err := svc.Recover(batch)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			fmt.Fprintln(os.Stderr, "settlement recovery incomplete")
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-tick.C:
+		}
+	}
 }
 
 func run(op, path, dir string, in io.Reader, out io.Writer) (err error) {
@@ -152,9 +235,15 @@ func run(op, path, dir string, in io.Reader, out io.Writer) (err error) {
 	if pool.Config().ConnConfig.Database != confDB.Database {
 		return errors.New("database mismatch")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if op == "worker" {
+		ctx, cancel = signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	} else {
+		ctx, cancel = context.WithTimeout(context.Background(), 45*time.Second)
+	}
 	defer cancel()
-	result, err := execute(ctx, pg.NewDB(pool), &bc, dir, cmd)
+	result, err := execute(ctx, pg.NewDB(pool), &bc, dir, op, cmd)
 	if err != nil {
 		return err
 	}
@@ -167,6 +256,10 @@ func report(err error) string {
 		return "invalid request"
 	case errors.Is(err, settlement.ErrConflict), errors.Is(err, rechargeerrs.ErrConflict):
 		return "conflict"
+	case errors.Is(err, settlement.ErrCancelled):
+		return "cancelled"
+	case errors.Is(err, settlement.ErrArbitration):
+		return "arbitration required"
 	case errors.Is(err, settlement.ErrNotFound), errors.Is(err, rechargeerrs.ErrNotFound):
 		return "not found or unconfirmed"
 	default:
@@ -178,7 +271,7 @@ func main() {
 	dir := flag.String("gamedata", "gen/gamedata/json", "catalog directory")
 	flag.Parse()
 	if flag.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "usage: settle [flags] purchase|entitlement|settle|match")
+		fmt.Fprintln(os.Stderr, "usage: settle [flags] init|authorize|purchase|order|cancel-order|entitlement|register|settle|cancel|match|recover|worker")
 		os.Exit(2)
 	}
 	if err := run(flag.Arg(0), *path, *dir, os.Stdin, os.Stdout); err != nil {

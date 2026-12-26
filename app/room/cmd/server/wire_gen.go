@@ -45,24 +45,24 @@ func initApp(confServer *conf.Server, label *conf.Label, confRegistry *conf.Regi
 		cleanup()
 		return nil, nil, err
 	}
-	directory := data2.NewRoomMongoRepo(database, universalClient)
 	client, cleanup3, err := server.NewEtcd(confRegistry)
 	if err != nil {
 		cleanup2()
 		cleanup()
 		return nil, nil, err
 	}
-	shard, cleanup4, err := placement.Acquire(client, label)
+	node, cleanup4, err := placement.Start(client, label)
 	if err != nil {
 		cleanup3()
 		cleanup2()
 		cleanup()
 		return nil, nil, err
 	}
-	roomUseCase, cleanup5 := biz.NewRoomUseCase(directory, shard)
+	directory := data2.NewRoomMongoRepo(database, universalClient, node)
+	roomUseCase, cleanup5 := biz.NewRoomUseCase(directory, node)
 	roomServiceServer := service.NewRoomService(roomUseCase)
 	roomServices := service2.NewRoomServices(roomServiceServer)
-	tunnelServiceServer := service3.NewTunnelService(logger, roomServices)
+	tunnelServiceServer := service3.NewTunnelService(logger, roomServices, roomUseCase)
 	intraRegistrar := registry2.NewIntraRegistrar(tunnelServiceServer)
 	serviceRegistrars := registry.NewServiceRegistrars(servicelessUseCase, intraRegistrar)
 	roomRegistrar := registry3.NewRoomRegistrar(roomServiceServer)
@@ -75,9 +75,18 @@ func initApp(confServer *conf.Server, label *conf.Label, confRegistry *conf.Regi
 	adminRegistrars := registry.NewAdminRegistrars(registryRoomRegistrar)
 	httpServer := server.NewHTTPServer(confServer, logger, httpFilter, serviceRegistrars, gateRegistrars, adminRegistrars)
 	grpcFilter := filter.NewGrpcFilter()
-	grpcServer := server.NewGRPCServer(confServer, logger, grpcFilter, serviceRegistrars, adminRegistrars)
+	grpcServer := server.NewGRPCServer(confServer, logger, grpcFilter, serviceRegistrars, adminRegistrars, node)
 	registrar := server.NewRegistrar(client)
-	app := newApp(httpServer, grpcServer, healthServer, label, registrar, shard, roomUseCase)
+	shard, err := placement.Preference()
+	if err != nil {
+		cleanup5()
+		cleanup4()
+		cleanup3()
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
+	app := newApp(httpServer, grpcServer, healthServer, label, registrar, shard, node, roomUseCase)
 	return app, func() {
 		cleanup5()
 		cleanup4()

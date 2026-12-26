@@ -12,6 +12,8 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/readconcern"
+	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 )
 
 const (
@@ -30,7 +32,7 @@ func NewUserMongoRepo(data *mongo.Database, logger *slog.Logger) domain.UserRepo
 	return &userMongoRepo{
 		data: data,
 		log:  logger.With("module", "player/user/admin/data"),
-		coll: data.Collection(_mongoUserTableName),
+		coll: data.Collection(_mongoUserTableName, options.Collection().SetReadPreference(readpref.Primary()).SetReadConcern(readconcern.Majority())),
 	}
 }
 
@@ -39,13 +41,13 @@ func (r *userMongoRepo) GetByID(ctx context.Context, user *dbv1.UserProto, mods 
 		return errors.New("user id is required")
 	}
 
-	filter := bson.M{"id": user.Id}
+	filter := bson.M{"id": user.Id, "initializing": bson.M{"$ne": true}}
 	projection := bson.D{}
 
 	if len(mods) == 0 {
 		projection = append(projection, bson.E{Key: "_id", Value: 0})
 	} else {
-		projection = append(projection, bson.E{Key: "id", Value: 1})
+		projection = playerFields()
 		for _, mod := range mods {
 			projection = append(projection, bson.E{Key: "modules." + string(mod), Value: 1})
 		}
@@ -66,12 +68,12 @@ func (r *userMongoRepo) GetByID(ctx context.Context, user *dbv1.UserProto, mods 
 }
 
 func (r *userMongoRepo) GetList(ctx context.Context, start, limit int64, conds map[life.ModuleKey]*dbv1.UserModuleProto, mods []life.ModuleKey) (ret []*dbv1.UserProto, total int64, err error) {
-	filter := bson.M{}
-	for modKey, modProto := range conds {
-		// This logic assumes we are filtering based on fields within a module.
-		// For simplicity, this example just filters by the whole module object.
-		// A real implementation might need more complex logic to build filters from inside the proto.
-		filter["modules."+string(modKey)] = modProto
+	filter := bson.M{"initializing": bson.M{"$ne": true}}
+	for key, cond := range conds {
+		if key != "basic" || cond.GetBasic() == nil {
+			return nil, 0, errors.New("unsupported user filter")
+		}
+		filter["modules.basic.basic.name"] = cond.GetBasic().Name
 	}
 
 	total, err = r.coll.CountDocuments(ctx, filter)
@@ -87,7 +89,7 @@ func (r *userMongoRepo) GetList(ctx context.Context, start, limit int64, conds m
 	findOptions := options.Find().SetSkip(start).SetLimit(limit)
 
 	if len(mods) > 0 {
-		projection := bson.D{bson.E{Key: "id", Value: 1}} // Always include ID
+		projection := playerFields()
 
 		for _, mod := range mods {
 			projection = append(projection, bson.E{Key: "modules." + string(mod), Value: 1})
@@ -117,4 +119,8 @@ func (r *userMongoRepo) GetList(ctx context.Context, start, limit int64, conds m
 	}
 
 	return users, total, nil
+}
+
+func playerFields() bson.D {
+	return bson.D{{Key: "id", Value: 1}, {Key: "sid", Value: 1}, {Key: "version", Value: 1}, {Key: "server_version", Value: 1}}
 }

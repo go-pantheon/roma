@@ -5,7 +5,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/go-kratos/kratos/v3/metadata"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 )
 
@@ -22,11 +21,10 @@ type Context interface {
 	SID() int64
 
 	UnsafeObject() any
-	Snapshot() VersionProto
 
 	Changed(modules ...ModuleKey)
 	ChangedImmediately(modules ...ModuleKey)
-	ChangedModules() (modules []ModuleKey, immediately bool)
+	Changes() (dirty, immediate bool)
 }
 
 var _ Context = (*workerContext)(nil)
@@ -45,23 +43,17 @@ type workerContext struct {
 	sid       int64
 
 	changedImmediately bool
-	changedModules     map[ModuleKey]struct{}
+	dirty              bool
 }
 
-func NewContext(ctx context.Context, w *Worker) Context {
-	ctx = metadata.NewServerContext(ctx, metadata.New(map[string][]string{
-		string(xcontext.CtxColor): {},
-	}))
-
+func NewContext(ctx context.Context, w *Worker, r Responsive) Context {
 	c := &workerContext{
 		Context:         ctx,
-		EventManageable: w,
-		Responsive:      w.Responsive,
-		persister:       w.persistManager.Persister(),
-		clientIP:        w.ClientIP(),
+		EventManageable: &emitter{w: w, ctx: ctx, reply: r},
+		Responsive:      r,
+		persister:       w.p,
+		clientIP:        xcontext.ClientIP(ctx),
 	}
-
-	c.changedModules = make(map[ModuleKey]struct{}, len(c.persister.AllModuleKeys()))
 
 	if uid, err := xcontext.UID(ctx); err == nil {
 		c.uid = uid
@@ -74,39 +66,14 @@ func NewContext(ctx context.Context, w *Worker) Context {
 	return c
 }
 
-func (c *workerContext) ChangedModules() (modules []ModuleKey, immediately bool) {
-	defer func() {
-		c.changedModules = make(map[ModuleKey]struct{}, len(c.persister.AllModuleKeys()))
-		c.changedImmediately = false
-	}()
+func (c *workerContext) Changes() (bool, bool) { return c.dirty, c.changedImmediately }
 
-	modules = make([]ModuleKey, 0, len(c.changedModules))
+// Player commits a full snapshot. Coalesce all module changes within this event.
+func (c *workerContext) Changed(...ModuleKey) { c.dirty = true }
 
-	for mod := range c.changedModules {
-		modules = append(modules, mod)
-	}
-
-	return modules, c.changedImmediately
-}
-
-func (c *workerContext) Changed(modules ...ModuleKey) {
-	if len(modules) == 0 {
-		for _, mod := range c.persister.AllModuleKeys() {
-			c.changedModules[mod] = struct{}{}
-		}
-
-		return
-	}
-
-	for _, mod := range modules {
-		c.changedModules[mod] = struct{}{}
-	}
-}
-
-func (c *workerContext) ChangedImmediately(modules ...ModuleKey) {
+func (c *workerContext) ChangedImmediately(...ModuleKey) {
+	c.dirty = true
 	c.changedImmediately = true
-
-	c.Changed(modules...)
 }
 
 func (c *workerContext) Now() time.Time {
@@ -131,10 +98,6 @@ func (c *workerContext) OID() int64 {
 
 func (c *workerContext) SID() int64 {
 	return c.sid
-}
-
-func (c *workerContext) Snapshot() VersionProto {
-	return c.persister.Snapshot()
 }
 
 func (c *workerContext) UnsafeObject() any {

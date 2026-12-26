@@ -19,9 +19,9 @@ type gameContext struct {
 	life.Context
 }
 
-func newContext(ctx context.Context, w *life.Worker) life.Context {
+func newContext(ctx context.Context, w *life.Worker, r life.Responsive) life.Context {
 	c := &gameContext{
-		Context: life.NewContext(ctx, w),
+		Context: life.NewContext(ctx, w, r),
 	}
 
 	return c

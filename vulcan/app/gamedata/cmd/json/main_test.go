@@ -18,10 +18,9 @@ func TestJsonExample(t *testing.T) {
 	baseDir := filewriter.BasePath()
 
 	xlsxBaseDir := "../../../../fixtures/excel"
-	jsonBaseDir := "../../../../fixtures/outputs/json"
+	jsonBaseDir := filepath.Join(t.TempDir(), "json")
 
 	xlsxBaseDir = filepath.FromSlash(path.Join(baseDir, xlsxBaseDir))
-	jsonBaseDir = filepath.FromSlash(path.Join(baseDir, jsonBaseDir))
 
 	t.Log("xlsx dir", "path", xlsxBaseDir)
 	t.Log("json dir", "path", jsonBaseDir)
@@ -40,6 +39,7 @@ func TestJsonExample(t *testing.T) {
 		jsonFilePath := filepath.FromSlash(path.Join(jsonBaseDir, sh.FullName()+".json"))
 		err = filewriter.WriteFile(jsonFilePath, []byte(content))
 		require.NoError(t, err)
+		require.FileExists(t, jsonFilePath)
 
 		return true
 	})

@@ -7,6 +7,7 @@
 package intrav1
 
 import (
+	v1 "github.com/go-pantheon/roma/gen/api/server/binding/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
@@ -29,6 +30,7 @@ type TunnelRequest struct {
 	Mod           int32                  `protobuf:"varint,4,opt,name=mod,proto3" json:"mod,omitempty"`                                    // Module ID, globally unique
 	Seq           int32                  `protobuf:"varint,5,opt,name=seq,proto3" json:"seq,omitempty"`                                    // Module message ID, unique within the module
 	Index         int32                  `protobuf:"varint,6,opt,name=index,proto3" json:"index,omitempty"`                                // Index of the message in the stream
+	Envelope      *v1.Envelope           `protobuf:"bytes,11,opt,name=envelope,proto3" json:"envelope,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -105,6 +107,13 @@ func (x *TunnelRequest) GetIndex() int32 {
 	return 0
 }
 
+func (x *TunnelRequest) GetEnvelope() *v1.Envelope {
+	if x != nil {
+		return x.Envelope
+	}
+	return nil
+}
+
 type TunnelResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Data          []byte                 `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`                                   // Serialized bytes of the cs/sc protocol in the message
@@ -113,6 +122,7 @@ type TunnelResponse struct {
 	Mod           int32                  `protobuf:"varint,4,opt,name=mod,proto3" json:"mod,omitempty"`                                    // Module ID, globally unique
 	Seq           int32                  `protobuf:"varint,5,opt,name=seq,proto3" json:"seq,omitempty"`                                    // Module message ID, unique within the module
 	Index         int32                  `protobuf:"varint,6,opt,name=index,proto3" json:"index,omitempty"`                                // Index of the message in the stream, same as the request
+	Envelope      *v1.Envelope           `protobuf:"bytes,11,opt,name=envelope,proto3" json:"envelope,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -189,25 +199,34 @@ func (x *TunnelResponse) GetIndex() int32 {
 	return 0
 }
 
+func (x *TunnelResponse) GetEnvelope() *v1.Envelope {
+	if x != nil {
+		return x.Envelope
+	}
+	return nil
+}
+
 var File_player_intra_v1_tunnel_proto protoreflect.FileDescriptor
 
 const file_player_intra_v1_tunnel_proto_rawDesc = "" +
 	"\n" +
-	"\x1cplayer/intra/v1/tunnel.proto\x12\x0fplayer.intra.v1\"\x92\x01\n" +
+	"\x1cplayer/intra/v1/tunnel.proto\x12\x0fplayer.intra.v1\x1a\x19binding/v1/envelope.proto\"\xc4\x01\n" +
 	"\rTunnelRequest\x12\x12\n" +
 	"\x04data\x18\x01 \x01(\fR\x04data\x12!\n" +
 	"\fdata_version\x18\x02 \x01(\x04R\vdataVersion\x12\x10\n" +
 	"\x03obj\x18\x03 \x01(\x03R\x03obj\x12\x10\n" +
 	"\x03mod\x18\x04 \x01(\x05R\x03mod\x12\x10\n" +
 	"\x03seq\x18\x05 \x01(\x05R\x03seq\x12\x14\n" +
-	"\x05index\x18\x06 \x01(\x05R\x05index\"\x93\x01\n" +
+	"\x05index\x18\x06 \x01(\x05R\x05index\x120\n" +
+	"\benvelope\x18\v \x01(\v2\x14.binding.v1.EnvelopeR\benvelope\"\xc5\x01\n" +
 	"\x0eTunnelResponse\x12\x12\n" +
 	"\x04data\x18\x01 \x01(\fR\x04data\x12!\n" +
 	"\fdata_version\x18\x02 \x01(\x04R\vdataVersion\x12\x10\n" +
 	"\x03obj\x18\x03 \x01(\x03R\x03obj\x12\x10\n" +
 	"\x03mod\x18\x04 \x01(\x05R\x03mod\x12\x10\n" +
 	"\x03seq\x18\x05 \x01(\x05R\x03seq\x12\x14\n" +
-	"\x05index\x18\x06 \x01(\x05R\x05index2`\n" +
+	"\x05index\x18\x06 \x01(\x05R\x05index\x120\n" +
+	"\benvelope\x18\v \x01(\v2\x14.binding.v1.EnvelopeR\benvelope2`\n" +
 	"\rTunnelService\x12O\n" +
 	"\x06Tunnel\x12\x1e.player.intra.v1.TunnelRequest\x1a\x1f.player.intra.v1.TunnelResponse\"\x00(\x010\x01B$Z\"api/server/player/intra/v1;intrav1b\x06proto3"
 
@@ -227,15 +246,18 @@ var file_player_intra_v1_tunnel_proto_msgTypes = make([]protoimpl.MessageInfo, 2
 var file_player_intra_v1_tunnel_proto_goTypes = []any{
 	(*TunnelRequest)(nil),  // 0: player.intra.v1.TunnelRequest
 	(*TunnelResponse)(nil), // 1: player.intra.v1.TunnelResponse
+	(*v1.Envelope)(nil),    // 2: binding.v1.Envelope
 }
 var file_player_intra_v1_tunnel_proto_depIdxs = []int32{
-	0, // 0: player.intra.v1.TunnelService.Tunnel:input_type -> player.intra.v1.TunnelRequest
-	1, // 1: player.intra.v1.TunnelService.Tunnel:output_type -> player.intra.v1.TunnelResponse
-	1, // [1:2] is the sub-list for method output_type
-	0, // [0:1] is the sub-list for method input_type
-	0, // [0:0] is the sub-list for extension type_name
-	0, // [0:0] is the sub-list for extension extendee
-	0, // [0:0] is the sub-list for field type_name
+	2, // 0: player.intra.v1.TunnelRequest.envelope:type_name -> binding.v1.Envelope
+	2, // 1: player.intra.v1.TunnelResponse.envelope:type_name -> binding.v1.Envelope
+	0, // 2: player.intra.v1.TunnelService.Tunnel:input_type -> player.intra.v1.TunnelRequest
+	1, // 3: player.intra.v1.TunnelService.Tunnel:output_type -> player.intra.v1.TunnelResponse
+	3, // [3:4] is the sub-list for method output_type
+	2, // [2:3] is the sub-list for method input_type
+	2, // [2:2] is the sub-list for extension type_name
+	2, // [2:2] is the sub-list for extension extendee
+	0, // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_player_intra_v1_tunnel_proto_init() }

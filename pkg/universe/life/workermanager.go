@@ -2,285 +2,228 @@ package life
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"log/slog"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
-	"github.com/go-pantheon/fabrica-kit/profile"
-	"github.com/go-pantheon/fabrica-kit/router/routetable"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
-	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/fabrica-util/xsync"
+	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/universe/constants"
 	"github.com/go-pantheon/roma/pkg/universe/data"
-	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
 )
 
 type Manager struct {
-	xsync.Stoppable
 	*BuiltinEventFuncs
-
-	log *slog.Logger
-
-	group             singleflight.Group
-	statisticTicker   *time.Ticker
-	workers           *WorkerMap
-	stoppedWorkerChan chan string
-	appRouteTable     routetable.ReNewalRouteTable
-	pusher            *data.PushRepo
-
+	log          *slog.Logger
+	node         ownership.Node
+	pusher       *data.PushRepo
 	newContext   newContextFunc
 	newPersister newPersisterFunc
-
-	similarOnlineCount int
+	group        singleflight.Group
+	workers      *WorkerMap
+	cold         chan struct{}
+	admission    sync.RWMutex
+	stopOnce     sync.Once
+	closed       chan struct{}
+	done         chan struct{}
+	stopErr      error
 }
 
-type newContextFunc func(ctx context.Context, w *Worker) Context
-type newPersisterFunc func(ctx context.Context, id int64, allowBorn bool) (persister Persistent, born bool, err error)
+type newContextFunc func(context.Context, *Worker, Responsive) Context
+type newPersisterFunc func(context.Context, int64, bool) (Persistent, bool, error)
 
-func NewManager(logger *slog.Logger, rt routetable.ReNewalRouteTable, pusher *data.PushRepo, newContext newContextFunc, newPersister newPersisterFunc) (m *Manager, stopFunc func() error) {
-	m = &Manager{
-		Stoppable:         xsync.NewStopper(constants.ManagerStopTimeout),
-		log:               logger.With("module", "universe/life/manager"),
-		BuiltinEventFuncs: newBuiltinEventFuncs(),
-		appRouteTable:     rt,
-		pusher:            pusher,
-		newContext:        newContext,
-		newPersister:      newPersister,
-	}
-
-	m.statisticTicker = time.NewTicker(constants.StatisticTickDuration)
-	m.stoppedWorkerChan = make(chan string, constants.WorkerSize)
-	m.workers = NewWorkerMap()
-
-	m.GoAndStop("life-manager", func() error {
-		return m.run()
-	}, func() error {
-		return m.Stop(context.Background())
-	}, xerrors.IsUnlogErr)
-
+func NewManager(logger *slog.Logger, node ownership.Node, pusher *data.PushRepo, newContext newContextFunc, newPersister newPersisterFunc) (*Manager, func() error) {
+	m := &Manager{BuiltinEventFuncs: newBuiltinEventFuncs(), log: logger, node: node, pusher: pusher, newContext: newContext, newPersister: newPersister,
+		workers: NewWorkerMap(), cold: make(chan struct{}, 64), closed: make(chan struct{}), done: make(chan struct{})}
+	go m.watch()
 	return m, func() error {
-		return m.Stop(context.Background())
+		ctx, cancel := context.WithTimeout(context.Background(), constants.ManagerStopTimeout)
+		defer cancel()
+		return m.Stop(ctx)
 	}
 }
 
-func (m *Manager) Worker(ctx context.Context, oid int64, replier Responsive) (worker *Worker, err error) {
-	v, err, _ := m.group.Do(workerSingleFlightKey(oid), func() (any, error) {
-		status := OnlineStatus(xcontext.Status(ctx))
-
-		if old := m.workers.Get(oid); old != nil {
-			if old.canReuse(ctx, replier) {
-				return old, nil
+func (m *Manager) watch() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.closed:
+			return
+		case <-ticker.C:
+			if !m.node.Valid() {
+				m.shutdown()
+				return
 			}
-
-			old.setDisconnectErr(xerrors.ErrLogoutConflictingLogin)
-
-			if err := old.Stop(ctx); err != nil {
-				m.log.ErrorContext(ctx, "worker stop failed", "oid", oid, "error", err)
+			// A resident player reports progress from its event loop, including idle ticks.
+			if m.workers.SimilarCount() == 0 && len(m.cold) == 0 {
+				ownership.Progress(m.node)
 			}
 		}
+	}
+}
 
-		allowBorn := !IsInnerStatus(status)
+func (m *Manager) Connect(ctx context.Context, oid int64, r Responsive) (*Session, error) {
+	if !IsGateContext(ctx) || xcontext.UIDOrZero(ctx) != oid || xcontext.OIDOrZero(ctx) != oid {
+		return nil, ownership.ErrEnvelope
+	}
+	w, err := m.worker(ctx, oid, r, true)
+	if err != nil {
+		return nil, err
+	}
+	return w.attach(ctx, r)
+}
 
-		return m.load(ctx, oid, replier, NewBroadcaster(m.pusher), allowBorn)
+func (m *Manager) Execute(ctx context.Context, oid int64, r Responsive, f EventFunc) error {
+	w, err := m.worker(ctx, oid, r, IsDevContext(ctx))
+	if err != nil {
+		return err
+	}
+	err = w.call(nil, job{ctx: ctx, reply: r, f: f})
+	w.mu.Lock()
+	unbound := w.session == nil && w.idleUntil.IsZero()
+	if unbound {
+		w.stopLocked()
+	}
+	w.mu.Unlock()
+	if unbound {
+		return errors.Join(err, w.Stop(ctx))
+	}
+	return err
+}
+
+func (m *Manager) worker(ctx context.Context, id int64, r Responsive, create bool) (*Worker, error) {
+	if id <= 0 {
+		return nil, ownership.ErrMissing
+	}
+	m.admission.RLock()
+	defer m.admission.RUnlock()
+	if !m.accepting() {
+		return nil, xerrors.ErrLifeStopped
+	}
+	if !m.node.Valid() {
+		return nil, ownership.ErrFenced
+	}
+	v, err, _ := m.group.Do(strconv.FormatInt(id, 10), func() (any, error) {
+		if w := m.workers.Get(id); w != nil {
+			return w, nil
+		}
+		select {
+		case m.cold <- struct{}{}:
+			defer func() { <-m.cold }()
+		case <-m.closed:
+			return nil, xerrors.ErrLifeStopped
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		activate, cancel := context.WithTimeout(ctx, constants.WorkerPersistTimeout)
+		defer cancel()
+		w, err := m.load(activate, id, r, create)
+		if errors.Is(err, ownership.ErrUnknown) {
+			m.node.Retire()
+		}
+		return w, err
 	})
 	if err != nil {
 		return nil, err
 	}
-
-	worker, ok := v.(*Worker)
-	if !ok {
-		return nil, errors.Errorf("not life.Worker type")
-	}
-
-	return worker, nil
+	return v.(*Worker), nil
 }
 
-func workerSingleFlightKey(id int64) string {
-	return fmt.Sprintf("worker-%d", id)
-}
-
-func (m *Manager) load(ctx context.Context, oid int64, replier Responsive, broadcaster Broadcastable, allowBorn bool) (*Worker, error) {
-	persister, born, err := m.newPersister(ctx, oid, allowBorn)
+func (m *Manager) load(ctx context.Context, id int64, r Responsive, create bool) (*Worker, error) {
+	p, born, err := m.newPersister(ctx, id, create)
 	if err != nil {
-		return nil, errors.WithMessagef(err, "allowBorn=%v status=%d", allowBorn, OnlineStatus(xcontext.Status(ctx)))
-	}
-
-	// Increment version number of optimistic lock immediately to prevent other services from loading the same data simultaneously
-	if err = persister.IncVersion(ctx, oid); err != nil {
 		return nil, err
 	}
-
-	w := newWorker(ctx, m.log, m.appRouteTable, replier, broadcaster, m.BuiltinEventFuncs,
-		newPersistManager(m.log, persister), m.notifyWorkerStopped, m.newContext)
-
-	wctx := m.newContext(ctx, w)
-
-	if born {
-		if err = m.onCreated(wctx); err != nil {
+	w := &Worker{mgr: m, p: p, referer: xcontext.GateReferer(ctx), events: make(chan job, constants.WorkerEventSize), stop: make(chan struct{}), done: make(chan struct{})}
+	err = xsync.Run(func() error {
+		if !p.Valid() {
+			return ownership.ErrFenced
+		}
+		c := m.newContext(ctx, w, r)
+		if born {
+			for _, f := range m.onCreatedEventFuncs {
+				if err := f(c); err != nil {
+					return err
+				}
+			}
+		}
+		for _, f := range m.onLoadEventFuncs {
+			if err := f(c); err != nil {
+				return err
+			}
+		}
+		changed, immediate := c.Changes()
+		w.dirty = born || changed
+		if born || immediate {
+			return w.checkpoint()
+		}
+		return nil
+	})
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		if errors.Is(err, ownership.ErrUnknown) || errors.Is(err, ownership.ErrFenced) {
 			return nil, err
 		}
+		return nil, errors.Join(err, w.release())
 	}
-
-	if err = m.onLoad(wctx); err != nil {
-		return nil, err
+	if !p.Valid() {
+		return nil, ownership.ErrFenced
 	}
-
-	modules, immediately := wctx.ChangedModules()
-	if len(modules) > 0 {
-		w.persistManager.Change(ctx, modules, immediately)
+	if IsGateContext(ctx) {
+		w.idleUntil = time.Now().Add(constants.WorkerReconnectGrace)
 	}
-
-	w.start(ctx)
-
-	if old := m.workers.Set(oid, w); old != nil {
-		if err := old.Stop(ctx); err != nil {
-			return nil, errors.WithMessagef(err, "old worker stop failed")
-		}
-	}
-
+	m.workers.Set(id, w)
+	go w.run()
 	return w, nil
 }
 
-func (m *Manager) onCreated(wctx Context) (err error) {
-	for _, f := range m.onCreatedEventFuncs {
-		if err = f(wctx); err != nil {
-			return err
-		}
+func (m *Manager) accepting() bool {
+	select {
+	case <-m.closed:
+		return false
+	default:
+		return true
 	}
-
-	return nil
 }
 
-func (m *Manager) onLoad(wctx Context) (err error) {
-	for _, f := range m.onLoadEventFuncs {
-		if err = f(wctx); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-func (m *Manager) run() error {
-	eg, ctx := errgroup.WithContext(context.Background())
-	eg.Go(func() error {
-		select {
-		case <-m.StopTriggered():
-			return xsync.ErrStopByTrigger
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	})
-	eg.Go(func() error {
-		return xsync.Run(func() error {
-			for {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-m.statisticTicker.C:
-					m.statisticTick(ctx)
-				case key, ok := <-m.stoppedWorkerChan:
-					if ok {
-						m.removeStoppedWorker(ctx, key)
-					}
-				}
+func (m *Manager) shutdown() {
+	m.stopOnce.Do(func() {
+		close(m.closed)
+		go func() {
+			m.admission.Lock()
+			workers := m.workers.snapshot()
+			m.admission.Unlock()
+			for _, w := range workers {
+				w.mu.Lock()
+				w.stopLocked()
+				w.mu.Unlock()
 			}
-		})
-	})
-
-	return eg.Wait()
-}
-
-func (m *Manager) Stop(ctx context.Context) (err error) {
-	return m.TurnOff(func() error {
-		defer close(m.stoppedWorkerChan)
-
-		m.statisticTicker.Stop()
-
-		wg := sync.WaitGroup{}
-
-		for w := range m.workers.Iter() {
-			wg.Add(1)
-
-			xsync.Go(fmt.Sprintf("life-manager-stop-worker-%d", w.Key), func() error {
-				defer wg.Done()
-
-				return w.Val.Stop(ctx)
-			})
-		}
-
-		wg.Wait()
-
-		return nil
+			for _, w := range workers {
+				<-w.done
+				m.stopErr = errors.Join(m.stopErr, w.err)
+			}
+			close(m.done)
+		}()
 	})
 }
 
-func (m *Manager) statisticTick(_ context.Context) {
-	if profile.IsProd() {
-		return
-	}
-
-	if c := m.workers.SimilarCount(); c != m.similarOnlineCount {
-		m.similarOnlineCount = c
+func (m *Manager) Stop(ctx context.Context) error {
+	m.shutdown()
+	select {
+	case <-m.done:
+		return m.stopErr
+	case <-ctx.Done():
+		m.node.Retire()
+		return ctx.Err()
 	}
 }
 
-func (m *Manager) notifyWorkerStopped(id int64, unique uint64) {
-	m.stoppedWorkerChan <- stoppedWorkerKey(id, unique)
-}
-
-func stoppedWorkerKey(id int64, unique uint64) string {
-	return fmt.Sprintf("%d#%d", id, unique)
-}
-
-func parseStoppedWorkerKey(key string) (id int64, unique uint64, err error) {
-	parts := strings.Split(key, "#")
-	if len(parts) != 2 {
-		return 0, 0, errors.New("invalid key")
-	}
-
-	id, err = strconv.ParseInt(parts[0], 10, 64)
-	if err != nil {
-		return 0, 0, err
-	}
-
-	unique, err = strconv.ParseUint(parts[1], 10, 64)
-	if err != nil {
-		return 0, 0, err
-	}
-
-	return id, unique, nil
-}
-
-func (m *Manager) removeStoppedWorker(ctx context.Context, key string) {
-	id, unique, err := parseStoppedWorkerKey(key)
-	if err != nil {
-		m.log.ErrorContext(ctx, "life.Manager.remove failed, invalid key", "key", key)
-		return
-	}
-
-	w := m.workers.Get(id)
-	if w == nil {
-		return
-	}
-
-	if w.Unique() != unique {
-		return
-	}
-
-	if !w.OnStopping() {
-		return
-	}
-
-	m.workers.Remove(id)
-}
-
-func (m *Manager) Pusher() *data.PushRepo {
-	return m.pusher
-}
+func (m *Manager) Pusher() *data.PushRepo { return m.pusher }

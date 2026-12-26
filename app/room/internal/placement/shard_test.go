@@ -10,7 +10,7 @@ func TestPartition(t *testing.T) {
 		for id := int64(0); id <= 256; id++ {
 			owners := 0
 			for i := range count {
-				if (Shard{Index: i, Count: count}).Owns(id) {
+				if (Shard{Index: i, Count: count}).Prefers(id) {
 					owners++
 					if i != id%count {
 						t.Fatal(id, i)

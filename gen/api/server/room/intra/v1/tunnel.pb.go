@@ -7,6 +7,7 @@
 package intrav1
 
 import (
+	v1 "github.com/go-pantheon/roma/gen/api/server/binding/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
@@ -33,6 +34,7 @@ type TunnelRequest struct {
 	FragId        int32                  `protobuf:"varint,8,opt,name=frag_id,json=fragId,proto3" json:"frag_id,omitempty"`                // Fragment ID, default 0 means no fragment. If frag_id is not 0, the data is a fragment of the message with the same frag_id.
 	FragCount     int32                  `protobuf:"varint,9,opt,name=frag_count,json=fragCount,proto3" json:"frag_count,omitempty"`       // Fragment Count, the number of fragments in the same frag_id
 	FragIndex     int32                  `protobuf:"varint,10,opt,name=frag_index,json=fragIndex,proto3" json:"frag_index,omitempty"`      // Fragment Index, belongs to the same frag_id
+	Envelope      *v1.Envelope           `protobuf:"bytes,11,opt,name=envelope,proto3" json:"envelope,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -137,6 +139,13 @@ func (x *TunnelRequest) GetFragIndex() int32 {
 	return 0
 }
 
+func (x *TunnelRequest) GetEnvelope() *v1.Envelope {
+	if x != nil {
+		return x.Envelope
+	}
+	return nil
+}
+
 type TunnelResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Data          []byte                 `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`                                   // Serialized bytes of the cs/sc protocol in the message
@@ -149,6 +158,7 @@ type TunnelResponse struct {
 	FragId        int32                  `protobuf:"varint,8,opt,name=frag_id,json=fragId,proto3" json:"frag_id,omitempty"`                // Fragment ID, default 0 means no fragment. If frag_id is not 0, the data is a fragment of the message with the same frag_id.
 	FragCount     int32                  `protobuf:"varint,9,opt,name=frag_count,json=fragCount,proto3" json:"frag_count,omitempty"`       // Fragment Count, the number of fragments in the same frag_id
 	FragIndex     int32                  `protobuf:"varint,10,opt,name=frag_index,json=fragIndex,proto3" json:"frag_index,omitempty"`      // Fragment Index, belongs to the same frag_id
+	Envelope      *v1.Envelope           `protobuf:"bytes,11,opt,name=envelope,proto3" json:"envelope,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -253,11 +263,18 @@ func (x *TunnelResponse) GetFragIndex() int32 {
 	return 0
 }
 
+func (x *TunnelResponse) GetEnvelope() *v1.Envelope {
+	if x != nil {
+		return x.Envelope
+	}
+	return nil
+}
+
 var File_room_intra_v1_tunnel_proto protoreflect.FileDescriptor
 
 const file_room_intra_v1_tunnel_proto_rawDesc = "" +
 	"\n" +
-	"\x1aroom/intra/v1/tunnel.proto\x12\rroom.intra.v1\"\x82\x02\n" +
+	"\x1aroom/intra/v1/tunnel.proto\x12\rroom.intra.v1\x1a\x19binding/v1/envelope.proto\"\xb4\x02\n" +
 	"\rTunnelRequest\x12\x12\n" +
 	"\x04data\x18\x01 \x01(\fR\x04data\x12!\n" +
 	"\fdata_version\x18\x02 \x01(\x04R\vdataVersion\x12\x10\n" +
@@ -271,7 +288,8 @@ const file_room_intra_v1_tunnel_proto_rawDesc = "" +
 	"frag_count\x18\t \x01(\x05R\tfragCount\x12\x1d\n" +
 	"\n" +
 	"frag_index\x18\n" +
-	" \x01(\x05R\tfragIndex\"\x83\x02\n" +
+	" \x01(\x05R\tfragIndex\x120\n" +
+	"\benvelope\x18\v \x01(\v2\x14.binding.v1.EnvelopeR\benvelope\"\xb5\x02\n" +
 	"\x0eTunnelResponse\x12\x12\n" +
 	"\x04data\x18\x01 \x01(\fR\x04data\x12!\n" +
 	"\fdata_version\x18\x02 \x01(\x04R\vdataVersion\x12\x10\n" +
@@ -285,7 +303,8 @@ const file_room_intra_v1_tunnel_proto_rawDesc = "" +
 	"frag_count\x18\t \x01(\x05R\tfragCount\x12\x1d\n" +
 	"\n" +
 	"frag_index\x18\n" +
-	" \x01(\x05R\tfragIndex2\\\n" +
+	" \x01(\x05R\tfragIndex\x120\n" +
+	"\benvelope\x18\v \x01(\v2\x14.binding.v1.EnvelopeR\benvelope2\\\n" +
 	"\rTunnelService\x12K\n" +
 	"\x06Tunnel\x12\x1c.room.intra.v1.TunnelRequest\x1a\x1d.room.intra.v1.TunnelResponse\"\x00(\x010\x01B\"Z api/server/room/intra/v1;intrav1b\x06proto3"
 
@@ -305,15 +324,18 @@ var file_room_intra_v1_tunnel_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
 var file_room_intra_v1_tunnel_proto_goTypes = []any{
 	(*TunnelRequest)(nil),  // 0: room.intra.v1.TunnelRequest
 	(*TunnelResponse)(nil), // 1: room.intra.v1.TunnelResponse
+	(*v1.Envelope)(nil),    // 2: binding.v1.Envelope
 }
 var file_room_intra_v1_tunnel_proto_depIdxs = []int32{
-	0, // 0: room.intra.v1.TunnelService.Tunnel:input_type -> room.intra.v1.TunnelRequest
-	1, // 1: room.intra.v1.TunnelService.Tunnel:output_type -> room.intra.v1.TunnelResponse
-	1, // [1:2] is the sub-list for method output_type
-	0, // [0:1] is the sub-list for method input_type
-	0, // [0:0] is the sub-list for extension type_name
-	0, // [0:0] is the sub-list for extension extendee
-	0, // [0:0] is the sub-list for field type_name
+	2, // 0: room.intra.v1.TunnelRequest.envelope:type_name -> binding.v1.Envelope
+	2, // 1: room.intra.v1.TunnelResponse.envelope:type_name -> binding.v1.Envelope
+	0, // 2: room.intra.v1.TunnelService.Tunnel:input_type -> room.intra.v1.TunnelRequest
+	1, // 3: room.intra.v1.TunnelService.Tunnel:output_type -> room.intra.v1.TunnelResponse
+	3, // [3:4] is the sub-list for method output_type
+	2, // [2:3] is the sub-list for method input_type
+	2, // [2:2] is the sub-list for extension type_name
+	2, // [2:2] is the sub-list for extension extendee
+	0, // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_room_intra_v1_tunnel_proto_init() }

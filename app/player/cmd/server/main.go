@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"log/slog"
 	"path/filepath"
+	"time"
 
 	"github.com/go-kratos/kratos/v3"
 	"github.com/go-kratos/kratos/v3/config"
@@ -19,7 +21,10 @@ import (
 	"github.com/go-pantheon/fabrica-net/http/health"
 	"github.com/go-pantheon/fabrica-util/xtime"
 	"github.com/go-pantheon/roma/app/player/internal/conf"
+	"github.com/go-pantheon/roma/app/player/internal/core"
 	"github.com/go-pantheon/roma/gamedata"
+	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/universe/constants"
 )
 
 var (
@@ -32,13 +37,14 @@ func init() {
 	flag.StringVar(&flagGameDataDir, "gamedata", "gen/gamedata/json", "gamedata path, eg: -gamedata json")
 }
 
-func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar) *kratos.App {
+func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, node ownership.Node, mgr *core.Manager) *kratos.App {
 	md := map[string]string{
 		profile.ServiceKey: label.Service,
 		profile.ProfileKey: label.Profile,
 		profile.VersionKey: label.Version,
 		profile.ColorKey:   label.Color,
 		profile.NodeKey:    label.Node,
+		"pantheon.boot":    node.BootID(),
 	}
 
 	url, err := gs.Endpoint()
@@ -48,13 +54,47 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 
 	profile.SetGRPCEndpoint(url)
 
-	return kratos.New(
+	var app *kratos.App
+	app = kratos.New(
 		kratos.Name(label.Service),
 		kratos.Version(label.Version),
 		kratos.Metadata(md),
 		kratos.Server(health, hs, gs),
 		kratos.Registrar(rr),
+		kratos.StopTimeout(constants.WorkerPersistTimeout),
+		kratos.BeforeStart(func(context.Context) error {
+			if !node.Valid() {
+				return ownership.ErrFenced
+			}
+			return nil
+		}),
+		kratos.BeforeStop(func(ctx context.Context) error {
+			drain, cancel := context.WithTimeout(ctx, constants.ManagerStopTimeout)
+			defer cancel()
+			return mgr.Stop(drain)
+		}),
+		kratos.AfterStart(func(ctx context.Context) error {
+			go func() {
+				ticker := time.NewTicker(time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+						if !node.Valid() {
+							if err := app.Stop(); err != nil {
+								slog.Error("retired player shutdown failed", "error", err)
+							}
+							return
+						}
+					}
+				}
+			}()
+			return nil
+		}),
 	)
+	return app
 }
 
 func main() {

@@ -5,4 +5,4 @@ import (
 	"github.com/google/wire"
 )
 
-var ProviderSet = wire.NewSet(registry.ProviderSet, NewGRPCServer, NewHTTPServer, NewRegistrar)
+var ProviderSet = wire.NewSet(registry.ProviderSet, NewGRPCServer, NewHTTPServer, NewEtcdClient, NewRegistrar)

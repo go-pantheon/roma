@@ -24,6 +24,7 @@ import (
 	"github.com/go-pantheon/roma/app/room/internal/conf"
 	"github.com/go-pantheon/roma/app/room/internal/placement"
 	"github.com/go-pantheon/roma/gamedata"
+	"github.com/go-pantheon/roma/pkg/ownership"
 )
 
 var (
@@ -36,7 +37,7 @@ func init() {
 	flag.StringVar(&gameDataDir, "gamedata", "gen/gamedata/json", "config path, eg: -gamedata json")
 }
 
-func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, shard placement.Shard, rooms *biz.RoomUseCase) *kratos.App {
+func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, shard placement.Shard, node ownership.Node, rooms *biz.RoomUseCase) *kratos.App {
 	md := map[string]string{
 		profile.ServiceKey: label.Service,
 		profile.ProfileKey: label.Profile,
@@ -45,7 +46,7 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 		profile.NodeKey:    label.Node,
 	}
 
-	shard.Advertise(md)
+	shard.Advertise(md, node)
 	url, err := gs.Endpoint()
 	if err != nil {
 		panic(err)
@@ -53,15 +54,52 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 
 	profile.SetGRPCEndpoint(url)
 
-	return kratos.New(
+	var app *kratos.App
+	app = kratos.New(
 		kratos.Name(label.Service),
 		kratos.Version(label.Version),
 		kratos.Metadata(md),
+		kratos.BeforeStart(func(context.Context) error {
+			if !node.Valid() {
+				return ownership.ErrFenced
+			}
+			return nil
+		}),
+		kratos.AfterStart(func(ctx context.Context) error {
+			go stopOnRetirement(ctx, rooms.Done(), node, app.Stop)
+			return nil
+		}),
 		kratos.BeforeStop(func(context.Context) error { rooms.Drain(); return nil }),
 		kratos.StopTimeout(3*time.Second),
 		kratos.Server(health, hs, gs),
 		kratos.Registrar(rr),
 	)
+	return app
+}
+
+// Stop deregisters before cancelling transports. Retry if discovery was
+// unavailable at retirement. All business paths already refuse the boot.
+func stopOnRetirement(ctx context.Context, done <-chan struct{}, node ownership.Node, stop func() error) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-done:
+	}
+	if node.Valid() {
+		return
+	}
+	for ctx.Err() == nil {
+		if err := stop(); err == nil {
+			return
+		} else {
+			slog.ErrorContext(ctx, "retired room deregistration failed", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
 }
 
 func main() {

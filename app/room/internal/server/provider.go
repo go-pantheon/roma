@@ -11,5 +11,5 @@ var ProviderSet = wire.NewSet(
 	NewGRPCServer,
 	NewHTTPServer,
 	NewRegistrar,
-	NewEtcd, placement.Acquire,
+	NewEtcd, placement.Start, placement.Preference,
 )

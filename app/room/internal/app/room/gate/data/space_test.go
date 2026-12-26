@@ -5,6 +5,7 @@ package data_test
 import (
 	"context"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,12 +14,15 @@ import (
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/biz"
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/data"
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/domain"
-	"github.com/go-pantheon/roma/app/room/internal/placement"
+	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/space"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/readconcern"
+	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 	"google.golang.org/grpc/metadata"
 )
 
@@ -47,7 +51,7 @@ func newRoomDB(t *testing.T) *mongo.Database {
 func newDirectory(t *testing.T) domain.Directory {
 	t.Helper()
 	db, index := fixture(t)
-	return data.NewRoomMongoRepo(db, index)
+	return data.NewRoomMongoRepo(db, index, new(localNode))
 }
 func fixture(t *testing.T) (*mongo.Database, *redis.Client) {
 	t.Helper()
@@ -70,10 +74,39 @@ func fixture(t *testing.T) (*mongo.Database, *redis.Client) {
 	return db, index
 }
 
+type localNode struct{ retired atomic.Bool }
+
+func (*localNode) BootID() string                                { return "integration" }
+func (n *localNode) Valid() bool                                 { return !n.retired.Load() }
+func (n *localNode) Retire()                                     { n.retired.Store(true) }
+func (n *localNode) Alive(context.Context, string) (bool, error) { return n.Valid(), nil }
+
+func execute(t *testing.T, repo space.Store, c space.Command, now int64) (space.State, error) {
+	t.Helper()
+	rt := space.NewRuntime(repo, func(_ int64, err error) { t.Error(err) })
+	defer func() { require.NoError(t, rt.Stop(t.Context())) }()
+	a, err := rt.Bind(t.Context(), c.ID, c.Action == space.Create)
+	if err != nil {
+		return space.State{}, err
+	}
+	return rt.Execute(t.Context(), a, c, now)
+}
+
+func primary(db *mongo.Database) *mongo.Collection {
+	return db.Collection("spaces", options.Collection().SetReadPreference(readpref.Primary()).SetReadConcern(readconcern.Majority()))
+}
+
+func stored(t *testing.T, db *mongo.Database, id int64) space.State {
+	t.Helper()
+	var s space.State
+	require.NoError(t, primary(db).FindOne(t.Context(), bson.M{"_id": id}).Decode(&s))
+	return s
+}
+
 func createSpace(t *testing.T, repo space.Store, id int64) space.State {
 	t.Helper()
 	cmd := space.Command{ID: id, Actor: 100 + id, Kind: 2, Action: space.Create}
-	created, err := space.Execute(t.Context(), repo, cmd, 1700000000+id)
+	created, err := execute(t, repo, cmd, 1700000000+id)
 	require.NoError(t, err)
 	return created
 }
@@ -81,37 +114,37 @@ func createSpace(t *testing.T, repo space.Store, id int64) space.State {
 func TestSpaceCreateAndCAS(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	repo := newDirectory(t)
-	_, err := repo.Load(ctx, 1)
-	require.ErrorIs(t, err, space.ErrMissing)
+	db, index := fixture(t)
+	repo := data.NewRoomMongoRepo(db, index, new(localNode))
+	_, _, err := repo.Acquire(ctx, 1, false)
+	require.ErrorIs(t, err, ownership.ErrMissing)
 	created := createSpace(t, repo, 1)
-	want := space.State{
-		ID: 1, Owner: 101, Kind: 2, CreatedAt: 1700000001, Version: 1,
-		Members: []space.Member{{UID: 101, JoinedAt: 1700000001}},
-	}
+	want := space.State{ID: 1, Owner: 101, Kind: 2, CreatedAt: 1700000001, Version: 1, Members: []space.Member{{UID: 101, JoinedAt: 1700000001}}}
 	require.Equal(t, want, created)
-	got, err := repo.Load(ctx, 1)
+	require.Equal(t, want, stored(t, db, 1))
+	token, got, err := repo.Acquire(ctx, 1, true)
 	require.NoError(t, err)
 	require.Equal(t, want, got)
-
+	_, _, err = repo.Acquire(ctx, 1, true)
+	var held *ownership.OwnedError
+	require.ErrorAs(t, err, &held)
+	require.Equal(t, token.BootID, held.BootID)
 	duplicate := created
 	duplicate.Owner = 999
-	require.ErrorIs(t, repo.Commit(ctx, 0, duplicate), space.ErrConflict)
-	got, err = repo.Load(ctx, 1)
-	require.NoError(t, err)
-	require.Equal(t, want, got)
-
+	duplicate.Version = 0
+	old := token
+	old.Epoch--
+	require.ErrorIs(t, repo.Save(ctx, old, duplicate), ownership.ErrFenced)
+	require.Equal(t, want, stored(t, db, 1))
 	next := created
-	next.Version++
 	next.Requests = []int64{42}
-	require.NoError(t, repo.Commit(ctx, created.Version, next))
+	require.NoError(t, repo.Save(ctx, token, next))
+	next.Version++
 	stale := created
-	stale.Version++
 	stale.Invitees = []int64{43}
-	require.ErrorIs(t, repo.Commit(ctx, created.Version, stale), space.ErrConflict)
-	got, err = repo.Load(ctx, 1)
-	require.NoError(t, err)
-	require.Equal(t, next, got)
+	require.ErrorIs(t, repo.Save(ctx, token, stale), ownership.ErrUnknown)
+	require.False(t, repo.Valid(token))
+	require.Equal(t, next, stored(t, db, 1))
 }
 
 func TestSpaceListAndClose(t *testing.T) {
@@ -121,9 +154,9 @@ func TestSpaceListAndClose(t *testing.T) {
 	for _, id := range []int64{3, 1, 2} {
 		createSpace(t, repo, id)
 	}
-	_, err := space.Execute(ctx, repo, space.Command{ID: 2, Actor: 42, Action: space.Request}, 1700000010)
+	_, err := execute(t, repo, space.Command{ID: 2, Actor: 42, Action: space.Request}, 1700000010)
 	require.NoError(t, err)
-	_, err = space.Execute(ctx, repo, space.Command{ID: 2, Actor: 102, Target: 43, Action: space.Invite}, 1700000011)
+	_, err = execute(t, repo, space.Command{ID: 2, Actor: 102, Target: 43, Action: space.Invite}, 1700000011)
 	require.NoError(t, err)
 
 	want := []space.State{
@@ -136,14 +169,19 @@ func TestSpaceListAndClose(t *testing.T) {
 	require.Equal(t, want[1:2], page)
 
 	closeCmd := space.Command{ID: 2, Actor: 102, Action: space.Close}
-	_, err = space.Execute(ctx, repo, closeCmd, 1700000012)
+	rt := space.NewRuntime(repo, func(_ int64, e error) { t.Error(e) })
+	a, err := rt.Bind(ctx, 2, false)
 	require.NoError(t, err)
-	_, err = space.Execute(ctx, repo, closeCmd, 1700000013)
+	_, err = rt.Execute(ctx, a, closeCmd, 1700000012)
 	require.NoError(t, err)
-	_, err = space.Execute(ctx, repo, space.Command{ID: 2, Actor: 44, Action: space.Request}, 1700000014)
+	_, err = rt.Execute(ctx, a, closeCmd, 1700000013)
+	require.NoError(t, err)
+	_, err = rt.Execute(ctx, a, space.Command{ID: 2, Actor: 44, Action: space.Request}, 1700000014)
 	require.ErrorIs(t, err, space.ErrClosed)
-	closed, err := repo.Load(ctx, 2)
-	require.NoError(t, err)
+	require.NoError(t, rt.Stop(ctx))
+	token, closed, err := repo.Acquire(ctx, 2, true)
+	require.ErrorIs(t, err, ownership.ErrClosed)
+	require.Zero(t, token)
 	require.True(t, closed.Closed)
 	require.Equal(t, int64(4), closed.Version)
 	require.Empty(t, closed.Members)
@@ -155,64 +193,61 @@ func TestSpaceListAndClose(t *testing.T) {
 	require.Equal(t, []space.State{want[0], want[2]}, open)
 }
 
-// Hold both writers at version 1 so one must retry against the winner's update.
-type concurrentStore struct {
-	space.Store
-	ready chan struct{}
-	start chan struct{}
-}
-
-func (s concurrentStore) Commit(ctx context.Context, prev int64, next space.State) error {
-	if prev == 1 {
-		s.ready <- struct{}{}
-		select {
-		case <-s.start:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return s.Store.Commit(ctx, prev, next)
-}
-
+// Race cold writers at the same revision. Only one may activate and serve both users.
 func TestSpaceConcurrentRequests(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	repo := newDirectory(t)
+	db, index := fixture(t)
+	repo := data.NewRoomMongoRepo(db, index, new(localNode))
 	createSpace(t, repo, 1)
-	store := concurrentStore{Store: repo, ready: make(chan struct{}, 2), start: make(chan struct{})}
+	rt := space.NewRuntime(repo, func(_ int64, e error) { t.Error(e) })
+	start := make(chan struct{})
 	results := make(chan error, 2)
 	for _, actor := range []int64{42, 43} {
 		go func() {
-			cmd := space.Command{ID: 1, Actor: actor, Action: space.Request}
-			_, err := space.Execute(ctx, store, cmd, 1700000010)
+			<-start
+			a, err := rt.Bind(ctx, 1, false)
+			if err == nil {
+				defer rt.Unbind(a)
+				_, err = rt.Execute(ctx, a, space.Command{ID: 1, Actor: actor, Action: space.Request}, 1700000010)
+			}
 			results <- err
 		}()
 	}
-	for range 2 {
-		select {
-		case <-store.ready:
-		case err := <-results:
-			t.Fatalf("request exited before both writers reached commit: %v", err)
-		}
-	}
-	close(store.start)
+	close(start)
 	for range 2 {
 		require.NoError(t, <-results)
 	}
-	got, err := repo.Load(ctx, 1)
-	require.NoError(t, err)
-	require.Equal(t, int64(3), got.Version)
+	require.NoError(t, rt.Stop(ctx))
+	got := stored(t, db, 1)
+	require.GreaterOrEqual(t, got.Version, int64(2))
+	require.LessOrEqual(t, got.Version, int64(3))
 	require.ElementsMatch(t, []int64{42, 43}, got.Requests)
+	var meta struct {
+		Ownership struct {
+			Epoch int64
+			Boot  string
+		}
+	}
+	require.NoError(t, primary(db).FindOne(ctx, bson.M{"_id": int64(1)}).Decode(&meta))
+	require.EqualValues(t, 2, meta.Ownership.Epoch)
+	require.Empty(t, meta.Ownership.Boot)
 }
 
 func TestExplicitCreationRetryAndTombstone(t *testing.T) {
 	t.Parallel()
-	repo := newDirectory(t)
-	uc, drain := biz.NewRoomUseCase(repo, placement.Shard{Count: 1})
+	db, index := fixture(t)
+	node := new(localNode)
+	repo := data.NewRoomMongoRepo(db, index, node)
+	uc, drain := biz.NewRoomUseCase(repo, node)
 	defer drain()
 	route := func(id string) context.Context {
-		return xcontext.TransferToServerContext(metadata.NewIncomingContext(t.Context(), metadata.Pairs(xcontext.CtxUID, "88", xcontext.CtxOID, id)))
+		ctx := xcontext.TransferToServerContext(metadata.NewIncomingContext(t.Context(), metadata.Pairs(xcontext.CtxUID, "88", xcontext.CtxOID, id)))
+		b, err := uc.Bind(ctx, false, true)
+		require.NoError(t, err)
+		t.Cleanup(b.Close)
+		return b.Context(ctx)
 	}
 	create := space.Command{Action: space.Create, Kind: 2}
 	first, err := uc.Execute(route("88"), create)
@@ -230,8 +265,7 @@ func TestExplicitCreationRetryAndTombstone(t *testing.T) {
 	require.Equal(t, second, again)
 	_, err = uc.Execute(route("88"), space.Command{Action: space.Close, ID: first.ID})
 	require.NoError(t, err)
-	current, err := repo.Load(t.Context(), 89)
-	require.NoError(t, err)
+	current := stored(t, db, 89)
 	require.Equal(t, second.ID, current.ID)
 	require.False(t, current.Closed)
 }
@@ -256,9 +290,9 @@ func TestRecoverDirectoryAfterOutage(t *testing.T) {
 	db, index := fixture(t)
 	unavailable := redis.NewClient(&redis.Options{Addr: "localhost:0"})
 	require.NoError(t, unavailable.Close())
-	down := data.NewRoomMongoRepo(db, unavailable)
+	down := data.NewRoomMongoRepo(db, unavailable, new(localNode))
 	committed := createSpace(t, down, 42)
-	repo := data.NewRoomMongoRepo(db, index)
+	repo := data.NewRoomMongoRepo(db, index, new(localNode))
 	list, err := repo.List(t.Context(), 0, 1)
 	require.NoError(t, err)
 	require.Empty(t, list)
@@ -271,8 +305,21 @@ func TestRecoverDirectoryAfterOutage(t *testing.T) {
 	require.Len(t, list, 1)
 	require.EqualValues(t, 42, list[0].ID)
 	require.NoError(t, index.Del(t.Context(), key).Err())
-	_, err = repo.Load(t.Context(), 42)
+	rt := space.NewRuntime(repo, func(_ int64, e error) { t.Error(e) })
+	a, err := rt.Bind(t.Context(), 42, false)
 	require.NoError(t, err)
+	count, err := index.ZCard(t.Context(), key).Result()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, count)
+	require.NoError(t, index.Del(t.Context(), key).Err())
+	_, err = rt.Load(t.Context(), a)
+	require.NoError(t, err)
+	exists, err := index.Exists(t.Context(), key).Result()
+	require.NoError(t, err)
+	require.Zero(t, exists, "resident detail recreated the missing directory")
+	_, err = rt.Execute(t.Context(), a, space.Command{Action: space.Create, Actor: 142, ID: 42, Kind: 2}, 1)
+	require.NoError(t, err)
+	require.NoError(t, rt.Stop(t.Context()))
 	list, err = repo.List(t.Context(), 0, 1)
 	require.NoError(t, err)
 	require.Len(t, list, 1)
@@ -282,14 +329,14 @@ func TestRecoverDirectoryAfterOutage(t *testing.T) {
 func TestDirectPageAfterOfflineClose(t *testing.T) {
 	t.Parallel()
 	db, index := fixture(t)
-	repo := data.NewRoomMongoRepo(db, index)
+	repo := data.NewRoomMongoRepo(db, index, new(localNode))
 	for id := int64(1); id <= 5; id++ {
 		createSpace(t, repo, id)
 	}
 	unavailable := redis.NewClient(&redis.Options{Addr: "localhost:0"})
 	require.NoError(t, unavailable.Close())
-	down := data.NewRoomMongoRepo(db, unavailable)
-	_, err := space.Execute(t.Context(), down, space.Command{ID: 1, Actor: 101, Action: space.Close}, 44)
+	down := data.NewRoomMongoRepo(db, unavailable, new(localNode))
+	_, err := execute(t, down, space.Command{ID: 1, Actor: 101, Action: space.Close}, 44)
 	require.NoError(t, err)
 	page, err := repo.List(t.Context(), 2, 2)
 	require.NoError(t, err)
@@ -301,29 +348,31 @@ func TestDirectPageAfterOfflineClose(t *testing.T) {
 func TestCreateRetryRepairsDirectoryDuringCheckpointDelay(t *testing.T) {
 	t.Parallel()
 	db, index := fixture(t)
-	repo := data.NewRoomMongoRepo(db, index)
+	repo := data.NewRoomMongoRepo(db, index, new(localNode))
 	rt := space.NewRuntime(repo, func(id int64, err error) { t.Errorf("checkpoint %d: %v", id, err) })
 	ctx := t.Context()
 	create := space.Command{ID: 42, Actor: 1, Kind: 2, Action: space.Create}
-	_, err := rt.Execute(ctx, create, 1)
+	a, err := rt.Bind(ctx, 42, true)
 	require.NoError(t, err)
-	pending, err := rt.Execute(ctx, space.Command{ID: 42, Actor: 2, Action: space.Request}, 2)
+	_, err = rt.Execute(ctx, a, create, 1)
+	require.NoError(t, err)
+	pending, err := rt.Execute(ctx, a, space.Command{ID: 42, Actor: 2, Action: space.Request}, 2)
 	require.NoError(t, err)
 	deleted, err := index.Del(ctx, "pantheon:rooms:"+db.Name()).Result()
 	require.NoError(t, err)
 	require.EqualValues(t, 1, deleted)
 
-	retry, err := rt.Execute(ctx, create, 3)
+	retry, err := rt.Execute(ctx, a, create, 3)
 	require.NoError(t, err)
-	require.Equal(t, pending, retry)
+	require.Equal(t, pending.Requests, retry.Requests)
+	require.Equal(t, pending.ID, retry.ID)
 	require.NoError(t, rt.Stop(ctx))
-	// Read the listing first. A direct load would repair the missing index.
+	// Check the listing before another activation can repair the index.
 	list, err := repo.List(ctx, 0, 10)
 	require.NoError(t, err)
 	require.Len(t, list, 1)
 	require.Equal(t, pending.ID, list[0].ID)
-	stored, err := repo.Load(ctx, pending.ID)
-	require.NoError(t, err)
-	require.Equal(t, pending.Version, stored.Version)
-	require.Equal(t, pending.Requests, stored.Requests)
+	saved := stored(t, db, pending.ID)
+	require.Equal(t, pending.Version+1, saved.Version)
+	require.Equal(t, pending.Requests, saved.Requests)
 }

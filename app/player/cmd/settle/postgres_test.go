@@ -4,46 +4,256 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/go-pantheon/roma/app/player/internal/app/recharge/gate/domain"
+	"github.com/go-pantheon/roma/app/player/internal/app/recharge/pkg"
 	"github.com/go-pantheon/roma/pkg/settlement"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/go-pantheon/roma/pkg/settlement/settletest"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/readconcern"
 )
 
-func TestRunMatchPostgres(t *testing.T) {
-	t.Parallel()
-	dsn := os.Getenv("ROMA_SETTLEMENT_TEST_DSN")
-	require.NotEmpty(t, dsn, "ROMA_SETTLEMENT_TEST_DSN is required for integration")
-	cfg, err := pgxpool.ParseConfig(dsn)
-	require.NoError(t, err)
-	require.Equal(t, "roma_settlement_test", cfg.ConnConfig.Database)
+type fixture struct {
+	settletest.Fixture
+	path string
+}
+
+func setup(t *testing.T) fixture {
+	t.Helper()
+	f := settletest.New(t)
 	dir := t.TempDir()
 	root, err := os.OpenRoot(dir)
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, root.Close()) })
-	path := filepath.Join(dir, "config.yaml")
-	require.NoError(t, root.WriteFile("config.yaml", []byte(fmt.Sprintf("data:\n  postgresql:\n    source: %q\n    database: roma_settlement_test\n", dsn)), 0600))
-	id := time.Now().UnixNano()
-	req := fmt.Sprintf(`{"match_id":%d,"player_a":10,"player_b":42,"winner":10,"points":17}`, id)
-	var out bytes.Buffer
-	require.NoError(t, run("settle", path, "", strings.NewReader(req), &out))
+	defer func() { require.NoError(t, root.Close()) }()
+	yaml := fmt.Sprintf("label:\n  profile: test\n  color: blue\ndata:\n  postgresql:\n    source: %q\n    database: %s\n  mongo:\n    source: %q\n    database: %s\n", f.DSN, f.Name, f.URI, f.Name)
+	require.NoError(t, root.WriteFile("config.yaml", []byte(yaml), 0600))
+	x := fixture{f, filepath.Join(dir, "config.yaml")}
+	x.call(t, "init", "{}", nil)
+	return x
+}
+
+func (f fixture) call(t *testing.T, op, req string, out any) {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := run(op, f.path, "", strings.NewReader(req), &buf); err != nil {
+		t.Fatalf("%s: %s", op, report(err))
+	}
+	if out != nil {
+		require.NoError(t, json.Unmarshal(buf.Bytes(), out))
+	}
+}
+
+const registration = `{"match_id":7,"generation":2,"player_a":10,"player_b":42,"rule":"zero-sum-v1","epoch":3,"boot_id":"boot","activation_id":"act","version":8,"points":17}`
+
+var resultRequest = `{"winner":10,` + registration[1:]
+
+func TestRunMatchPostgres(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	req := resultRequest
+	var m settlement.Match
+	f.call(t, "register", registration, &m)
+	require.Equal(t, settlement.Pending, m.State)
 	var result settlement.Result
-	require.NoError(t, json.Unmarshal(out.Bytes(), &result))
-	require.Equal(t, id, result.MatchID)
+	f.call(t, "settle", req, &result)
+	require.EqualValues(t, 7, result.MatchID)
 	require.EqualValues(t, 17, result.DeltaA)
 	require.EqualValues(t, -17, result.DeltaB)
-	out.Reset()
-	require.ErrorIs(t, run("settle", path, "", strings.NewReader(strings.Replace(req, "17}", "18}", 1)), &out), settlement.ErrConflict)
+	for _, bad := range []string{strings.Replace(req, "17}", "18}", 1), strings.Replace(req, "boot\"", "other\"", 1), strings.Replace(req, `"winner":10`, `"winner":42`, 1)} {
+		var out bytes.Buffer
+		require.ErrorIs(t, run("settle", f.path, "", strings.NewReader(bad), &out), settlement.ErrConflict)
+		require.Empty(t, out.Bytes())
+	}
+	f.call(t, "match", `{"match_id":7}`, &m)
+	require.Equal(t, &result, m.Result)
+	f.call(t, "cancel", `{"match_id":7,"generation":2}`, &m)
+	require.Equal(t, settlement.Settled, m.State)
+}
+
+func TestKillAfterSeal(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := t.Context()
+	dir := filepath.Dir(f.path)
+	work, err := exec.CommandContext(ctx, "go", "env", "GOWORK").Output()
+	require.NoError(t, err)
+	build := exec.CommandContext(ctx, "go", "build", "-race", "-o", "./settle", "github.com/go-pantheon/roma/app/player/cmd/settle")
+	build.Dir = dir
+	build.Env = append(os.Environ(), "GOWORK="+strings.TrimSpace(string(work)))
+	require.NoError(t, build.Run())
+	var m settlement.Match
+	f.call(t, "register", registration, &m)
+	// A row lock permits the initial read but stops finalization after Mongo.
+	tx, err := f.DB.BeginTx(ctx, pgx.TxOptions{})
+	require.NoError(t, err)
+	defer func() {
+		if err := tx.Rollback(context.Background()); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+			t.Error("rollback failed")
+		}
+	}()
+	_, err = tx.Exec(ctx, "SELECT 1 FROM pvp_settlements WHERE match_id=7 FOR UPDATE")
+	require.NoError(t, err)
+	child := exec.CommandContext(ctx, "./settle", "-conf", "config.yaml", "settle")
+	child.Dir = dir
+	child.Stdin = strings.NewReader(resultRequest)
+	require.NoError(t, child.Start())
+	coll := f.Mongo.Collection("pvp_evidence", options.Collection().SetReadConcern(readconcern.Majority()))
+	require.Eventually(t, func() bool {
+		return coll.FindOne(ctx, bson.M{"_id": m.Key, "closed": true, "version": 9, "winner": 10}).Err() == nil
+	}, 15*time.Second, 20*time.Millisecond)
+	require.NoError(t, child.Process.Kill())
+	require.Error(t, child.Wait())
+	require.NoError(t, tx.Rollback(ctx))
+	var state string
+	require.NoError(t, f.DB.QueryRowContext(ctx, "SELECT state FROM pvp_settlements WHERE match_id=7").Scan(&state))
+	require.Equal(t, "pending", state)
+	worker := exec.CommandContext(ctx, "./settle", "-conf", "config.yaml", "worker")
+	worker.Dir = dir
+	worker.Stdin = strings.NewReader("{}")
+	require.NoError(t, worker.Start())
+	require.Eventually(t, func() bool {
+		var n int
+		err := f.DB.QueryRowContext(ctx, `SELECT count(*) FROM settlement_outbox WHERE delivered AND business_id=$1`, m.Key).Scan(&n)
+		return err == nil && n == 2
+	}, 15*time.Second, 30*time.Millisecond)
+	require.NoError(t, worker.Process.Signal(os.Interrupt))
+	require.NoError(t, worker.Wait())
+	_, err = f.DB.ExecContext(ctx, "UPDATE settlement_outbox SET delivered=false")
+	require.NoError(t, err)
+	f.call(t, "recover", "{}", nil)
+	var winner, scoreA, scoreB, n int
+	require.NoError(t, f.DB.QueryRowContext(ctx, `SELECT state,(result->>'winner')::bigint,
+ (SELECT points FROM settlement_projection WHERE uid=10),
+ (SELECT points FROM settlement_projection WHERE uid=42),
+ (SELECT count(*) FROM settlement_receipts) FROM pvp_settlements WHERE match_id=7`).Scan(&state, &winner, &scoreA, &scoreB, &n))
+	require.Equal(t, "settled", state)
+	require.Equal(t, []int{10, 17, -17, 2}, []int{winner, scoreA, scoreB, n})
+}
+
+func TestOrderProjection(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := t.Context()
+	const auth = `{"uid":42,"store":"GooglePlay","transaction":"tx","product":8}`
+	const key = `{"uid":42,"store":"GooglePlay","transaction":"tx"}`
+	var p payment
+	f.call(t, "authorize", auth, &p)
+	require.Equal(t, settlement.Pending, p.State)
+	pay := payments{f.DB}
+	order := domain.Order{Store: pkg.StoreGoogle, TransID: "tx", UID: 42, Info: domain.OrderInfo{
+		Purchase:    domain.Purchase{App: "game", ProductID: "108", Token: "test", PurchasedMS: 1000},
+		Entitlement: domain.Entitlement{ProductID: 8, Cents: 99, Prize: map[int64]uint64{7: 11}},
+	}}
+	bad := order
+	bad.UID++
+	require.ErrorIs(t, pay.InsertIfAbsent(ctx, bad), settlement.ErrConflict)
+	bad = order
+	bad.Info.Entitlement.ProductID++
+	require.ErrorIs(t, pay.InsertIfAbsent(ctx, bad), settlement.ErrConflict)
+	var out bytes.Buffer
+	require.Error(t, run("purchase", f.path, "", strings.NewReader(strings.Replace(auth, "}", `,"receipt":"fake"}`, 1)), &out))
 	require.Empty(t, out.Bytes())
-	require.NoError(t, run("match", path, "", strings.NewReader(fmt.Sprintf(`{"match_id":%d}`, id)), &out))
-	var again settlement.Result
-	require.NoError(t, json.Unmarshal(out.Bytes(), &again))
-	require.Equal(t, result, again)
+	f.call(t, "order", key, &p)
+	require.Equal(t, settlement.Pending, p.State)
+	// Enter at the verified OrderRepo boundary. No store credentials are needed.
+	require.NoError(t, pay.InsertIfAbsent(ctx, order))
+	require.NoError(t, pay.InsertIfAbsent(ctx, order))
+	changed := order
+	changed.Info.Entitlement.Cents++
+	require.ErrorIs(t, pay.InsertIfAbsent(ctx, changed), settlement.ErrConflict)
+	f.call(t, "cancel-order", auth, &p)
+	require.Equal(t, settlement.Settled, p.State)
+	var e domain.Entitlement
+	f.call(t, "entitlement", key, &e)
+	require.Equal(t, order.Info.Entitlement, e)
+	f.call(t, "recover", "{}", nil)
+	_, err := f.DB.ExecContext(ctx, "UPDATE settlement_outbox SET delivered=false")
+	require.NoError(t, err)
+	f.call(t, "recover", "{}", nil)
+	var cents, n, prize int
+	require.NoError(t, f.DB.QueryRowContext(ctx, `SELECT cents,(SELECT count(*) FROM orders),
+ (SELECT (entitlement->'prize'->>'7')::bigint FROM settlement_receipts) FROM settlement_projection WHERE uid=42`).Scan(&cents, &n, &prize))
+	require.Equal(t, []int{99, 1, 11}, []int{cents, n, prize})
+}
+
+func TestOrderCancelRace(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	pay := payments{f.DB}
+	ctx := t.Context()
+	for i := range 8 {
+		id := fmt.Sprint(i)
+		key := intent{orderKey{42, "AppleAppStore", id}, 8}
+		_, err := pay.change(ctx, key, false)
+		require.NoError(t, err)
+		if i == 0 {
+			_, err = pay.change(ctx, key, true)
+			require.NoError(t, err)
+		}
+		order := domain.Order{Store: pkg.StoreApple, TransID: id, UID: 42, Info: domain.OrderInfo{
+			Purchase:    domain.Purchase{App: "game", ProductID: "game.8", Token: "test", PurchasedMS: 1},
+			Entitlement: domain.Entitlement{ProductID: 8, Cents: 99},
+		}}
+		var wg sync.WaitGroup
+		var cancelErr error
+		var got payment
+		errs := make([]error, 4)
+		wg.Go(func() { got, cancelErr = pay.change(ctx, key, true) })
+		for j := range errs {
+			wg.Go(func() { errs[j] = pay.InsertIfAbsent(ctx, order) })
+		}
+		wg.Wait()
+		require.NoError(t, cancelErr)
+		var n int
+		require.NoError(t, f.DB.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM orders WHERE trans_id=$1)+(SELECT count(*) FROM settlement_outbox WHERE business_id=$1)`, id).Scan(&n))
+		if i == 0 {
+			require.Equal(t, settlement.Cancelled, got.State)
+		}
+		if got.State == settlement.Cancelled {
+			require.Zero(t, n)
+			for _, err := range errs {
+				require.ErrorIs(t, err, settlement.ErrCancelled)
+			}
+		} else {
+			require.Equal(t, settlement.Settled, got.State)
+			require.Equal(t, 2, n)
+			for _, err := range errs {
+				require.NoError(t, err)
+			}
+		}
+	}
+}
+
+func TestPendingOrderArbitration(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	const auth = `{"uid":42,"store":"GooglePlay","transaction":"late","product":8}`
+	const key = `{"uid":42,"store":"GooglePlay","transaction":"late"}`
+	f.call(t, "authorize", auth, nil)
+	_, err := f.DB.ExecContext(t.Context(), "UPDATE payment_intents SET created_at=now()-interval '25 hours'")
+	require.NoError(t, err)
+	f.call(t, "recover", "{}", nil)
+	var p payment
+	f.call(t, "order", key, &p)
+	require.Equal(t, settlement.Arbitration, p.State)
+	var out bytes.Buffer
+	require.ErrorIs(t, run("purchase", f.path, "", strings.NewReader(strings.Replace(auth, "}", `,"receipt":"late"}`, 1)), &out), settlement.ErrArbitration)
+	require.Empty(t, out.Bytes())
+	var n int
+	require.NoError(t, f.DB.QueryRowContext(t.Context(), "SELECT count(*) FROM orders").Scan(&n))
+	require.Zero(t, n)
 }

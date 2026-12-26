@@ -3,30 +3,15 @@ package life
 import (
 	"context"
 
-	"google.golang.org/protobuf/proto"
+	"github.com/go-pantheon/roma/pkg/ownership"
 )
 
+// Only the activation's event loop may access the object or advance its version.
 type Persistent interface {
-	ObjectHolder
-
-	AllModuleKeys() []ModuleKey
-	Lock(f func() error) error
-	Refresh(ctx context.Context) (err error)
-	PrepareToPersist(ctx context.Context, modules []ModuleKey) (VersionProto, error)
-	Persist(ctx context.Context, id int64, proto VersionProto) (err error)
-	IncVersion(ctx context.Context, id int64) (err error)
-	OnStop(ctx context.Context, id int64, proto VersionProto) (err error)
-}
-
-type ObjectHolder interface {
 	ID() int64
-	Version() int64
+	Token() ownership.Token
+	Valid() bool
 	UnsafeObject() any
-	Snapshot() VersionProto
-}
-
-type VersionProto interface {
-	proto.Message
-
-	GetVersion() int64
+	Save(context.Context) error
+	Release(context.Context) error
 }

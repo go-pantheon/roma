@@ -106,7 +106,10 @@ func (uc *UserUseCase) Login(ctx core.Context, cs *climsg.CSLogin) (*climsg.SCLo
 	sc := &climsg.SCLogin{}
 	user := ctx.User()
 
-	uc.dailyReset(ctx)
+	if uc.dailyReset(ctx) || user.Status().ClientIP != ctx.ClientIP() {
+		user.Status().ClientIP = ctx.ClientIP()
+		ctx.Changed(statusobj.ModuleKey)
+	}
 
 	userProto, err := user.EncodeClient()
 	if err != nil {

@@ -3,29 +3,13 @@ package constants
 import "time"
 
 const (
-	WorkerPushTimeout    = time.Second * 3
-	WorkerPersistTimeout = time.Second * 5
-)
-
-const (
-	WorkerRenewalTickDuration = time.Second * 10
-	WorkerSecondTickDuration  = time.Second * 1
-	WorkerMinuteTickDuration  = time.Minute * 1
+	WorkerPushTimeout         = time.Second * 3
+	WorkerPersistTimeout      = time.Second * 5
+	WorkerSecondTickDuration  = time.Second
+	WorkerMinuteTickDuration  = time.Minute
 	WorkerPersistTickDuration = time.Second * 10
-	StatisticTickDuration     = time.Second * 5
-	CacheExpiredDuration      = time.Minute * 10
-)
-
-const (
-	WorkerSize       = 1024 * 20
-	WorkerEventSize  = 512
-	WorkerReplySize  = 1024
-	BroadcastMsgSize = 1024
-	WorkerHolderSize = 1024
-)
-
-const (
-	ManagerStopTimeout        = time.Second * 30
-	WorkerStopTimeout         = time.Second * 15
-	PersistManagerStopTimeout = time.Second * 10
+	WorkerReconnectGrace      = time.Second * 15
+	WorkerEventSize           = 512
+	WorkerReplySize           = 1024
+	ManagerStopTimeout        = 30 * time.Second
 )

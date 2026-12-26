@@ -3,8 +3,6 @@ package life
 import (
 	"sync"
 	"sync/atomic"
-
-	"github.com/go-pantheon/fabrica-util/xsync"
 )
 
 const shardCount = uint64(512)
@@ -60,7 +58,7 @@ func (m WorkerMap) Get(key int64) *Worker {
 
 func (m WorkerMap) SimilarCount() int {
 	count := 0
-	for i := range shardCount {
+	for i := range m.shards {
 		count += int(m.shards[i].similarCount())
 	}
 
@@ -71,74 +69,27 @@ func (m WorkerMap) Remove(key int64) {
 	m.getShard(key).delete(key)
 }
 
-// Tuple used by the Iter functions to wrap two variables together over a channel,
-type Tuple struct {
-	Key int64
-	Val *Worker
-}
-
-// Iter returns a buffered iterator which could be used in a for range loop.
-func (m WorkerMap) Iter() <-chan Tuple {
-	total := 0
-
-	chans := snapshot(m)
-	for _, c := range chans {
-		total += cap(c)
+func (m WorkerMap) removeWorker(w *Worker) {
+	shard := m.getShard(w.ID())
+	if shard.workers.CompareAndDelete(w.ID(), w) {
+		shard.count.Add(-1)
 	}
-
-	ch := make(chan Tuple, total)
-
-	go fanIn(chans, ch)
-
-	return ch
 }
 
-// fanIn reads elements from channels `chans` into channel `out`
-func fanIn(chans []chan Tuple, out chan Tuple) {
-	wg := sync.WaitGroup{}
-
-	wg.Add(len(chans))
-
-	for _, ch := range chans {
-		xsync.Go("workermap.fanIn", func() error {
-			for t := range ch {
-				out <- t
-			}
-
-			wg.Done()
-
-			return nil
-		})
-	}
-
-	wg.Wait()
-	close(out)
-}
-
-// snapshot returns an array of channels that contains elements in each shard,
-// which likely takes a snapshot of `m`.
-// It returns once the size of each buffered channel is determined,
-// before all the channels are populated using goroutines.
-func snapshot(m WorkerMap) (chans []chan Tuple) {
-	chans = make([]chan Tuple, shardCount)
-	for index, shard := range m.shards {
-		chans[index] = make(chan Tuple, int(shard.similarCount()))
-		shard.workers.Range(func(key, value any) bool {
-			chans[index] <- Tuple{key.(int64), value.(*Worker)}
+// Counts are only a capacity hint. Workers may finish during a snapshot.
+func (m WorkerMap) snapshot() []*Worker {
+	workers := make([]*Worker, 0, m.SimilarCount())
+	for _, shard := range m.shards {
+		shard.workers.Range(func(_, v any) bool {
+			workers = append(workers, v.(*Worker))
 			return true
 		})
-		close(chans[index])
 	}
-
-	return chans
+	return workers
 }
 
 func (m WorkerMap) getShard(key int64) *mapShared {
-	return m.shards[getShardIndex(key)]
-}
-
-func getShardIndex(key int64) uint64 {
-	return wyhash(key) & (shardCount - 1)
+	return m.shards[wyhash(key)%uint64(len(m.shards))]
 }
 
 // wyhash generates a 64-bit hash for the given 64-bit key using wyhash algorithm.

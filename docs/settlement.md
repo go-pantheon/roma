@@ -1,41 +1,70 @@
 # 订单权益与 PvP 结算
 
-支付和 PvP 属于独立的持久化领域。房间暂存状态、客户端动画和玩家在线状态都不能确认成交。订单记录包含商品、价格和授予内容。PvP 记录包含双方、结果与各自的积分变动。一次成功写入只确认这一笔业务事实。
+只有 PostgreSQL 中的 `settled` 表示成交。比赛证据、客户端动画、房间快照和投影都不能单独授权发奖。受信后端通过 `app/player/cmd/settle` 调用结算域。命令没有网络监听，每次从标准输入读取一个不超过 1 MiB 的 JSON 对象，拒绝重复键、未知字段和尾随对象。
 
-## 可信调用方
+## 启用
 
-`app/player/cmd/settle` 供已经完成授权的服务端作业调用。每个进程从标准输入接收一个 JSON 对象。HTTP、TCP、WS 没有公开这个命令。调用者必须从已认证会话或可信订单取 UID，从已结束的权威对局取结果，禁止把玩家提交的原始 JSON 直接送入进程。运维只向指定后端授予数据库和商店配置权限。命令不持有玩家连接。
+每个环境、颜色使用独立 PostgreSQL 库和 MongoDB 副本集数据库。沿用 Player 配置，设置 `label.profile`、`label.color`、`data.postgresql.source`、`data.postgresql.database`、`data.mongo.source` 和 `data.mongo.database`。PostgreSQL 连接串须指向指定库。Mongo 需支持主节点多数读和多数持久化写。数据库账号、商店密钥、配置文件和命令执行权限仅授予受信服务。禁止透传玩家的 JSON。
 
-在 Roma 目录编译。使用 Player 的配置文件，PostgreSQL 连接串内的库名必须与 data.postgresql.database 一致。以下示例只用于独立测试库，第一条业务命令会写入一笔测试结算。
+先停旧写者并排空，备份并离线核对旧订单和对局。以下步骤适用于全新隔离库。旧表没有登记、摘要和投影回执，不能直接混用。需要保留历史数据时须先另行完成转换和去重验证。回退前隔离所有新写者。
+
+在 Roma 根目录编译，先用建表账号执行一次 `init`，再由进程管理器常驻运行 `worker`。运行账号需要业务表读写权限，无需建库。初始化时 PostgreSQL 绑定环境、颜色和 Mongo 库名，运行时不匹配会拒绝服务。
 
 ```sh
 go build -o bin/settle ./app/player/cmd/settle
-printf '%s\n' '{"match_id":7,"player_a":17,"player_b":82,"winner":17,"points":20}' |
-  bin/settle -conf /path/to/isolated-test-config settle
-printf '%s\n' '{"match_id":7}' | bin/settle -conf /path/to/isolated-test-config match
+conf=/path/to/isolated-test-config
+printf '%s\n' '{}' | bin/settle -conf "$conf" init
+printf '%s\n' '{}' | bin/settle -conf "$conf" worker
 ```
 
-| 操作 | 必需输入 | 成功含义 |
-| --- | --- | --- |
-| purchase | uid、store、transaction、product、receipt | 已验证指定交易，已按商店和交易号存入唯一权益，回读一致 |
-| entitlement | uid、store、transaction | 返回该用户原始权益，不重新验票或发放 |
-| settle | match_id、player_a、player_b、winner、points | 该局有唯一结算，赢家和双方积分变动与输入一致 |
-| match | match_id | 读取原始结算 |
+`worker` 启动即扫描，此后每秒触发一轮，上一轮未结束时不会并发启动下一轮。SIGINT 或 SIGTERM 停止。单次补扫可用 `printf '%s\n' '{}' | bin/settle -conf "$conf" recover`。每轮最多轮转 16 场比赛、处理 128 笔超期订单和 128 条待投递记录。持续检查错误日志、最老未决行的年龄、仲裁和未投递数量。
 
-winner 必须显式提供，0 表示平局。points 为正整数。商店名取 AppleAppStore 或 GooglePlay。product 为服务端商品表中的整数 ID。receipt 为 Apple 票据字符串或包含 Google 签名购买信息的 JSON 字符串。仅生产配置可验生产票据。请通过受控进程管道传入，避免将票据放进命令行、环境变量或日志。
+## 比赛
 
-同一张 Apple 票据可以对应多笔交易。一次 purchase 只允许确认指定的一笔。权益与订单一起保存，禁止管理接口直接改写已确认权益。读取原始权益不依赖当前商品表。更改商品配置后，已持久化的原单仍按旧内容生效。对同一键更改玩家、商品或结算结果会收到冲突。
-
-## 失败恢复
-
-输入上限 1 MiB。重复键、缺失关键字段、额外字段和尾随对象都会被拒绝。成功以退出码 0 和有效 JSON 为准。提交超时、断线、回执丢失时使用原键调用只读操作确认，禁止生成新键重试。不能确认结果时由调用方保留待核对任务。若已有重复历史交易，唯一索引创建将失败，需先依据原始业务凭证核对。部署前在隔离库运行建表与唯一约束检查。
-
-PostgreSQL 是订单与终局结果的事实来源。当前交付包含权益凭证和两方积分变化记录。未对接商店真实账户、外部退款、库存兑现或跨两个独立钱包的原子转账。下游消费时必须把业务键和消费结果保存在同一原子写入范围内，读取一次结果不代表应该重复发奖。
-
-## 测试
-
-使用空的临时 PostgreSQL，库名必须是 roma_settlement_test。将测试连接串放入 ROMA_SETTLEMENT_TEST_DSN 后运行以下命令。集成模式缺少该变量时直接失败。
+开局作业完成双方资格校验，绑定对局代、双方、规则、分值和专用对局写权。一个正 `match_id` 只允许登记一次。版本为本次比赛实体的已确认正版本。示例中的身份仅供独立测试。
 
 ```sh
-go test -tags=integration -race -count=1 -v ./app/player/cmd/settle ./app/player/internal/app/recharge/gate/{data,domain} ./pkg/settlement
+terms='{"match_id":7,"generation":2,"player_a":17,"player_b":82,"rule":"zero-sum-v1","points":20,"epoch":1,"boot_id":"test-node","activation_id":"test-match","version":1}'
+printf '%s\n' "$terms" | bin/settle -conf "$conf" register
+printf '{"winner":17,%s\n' "${terms#\{}" | bin/settle -conf "$conf" settle
+printf '%s\n' '{"match_id":7}' | bin/settle -conf "$conf" match
 ```
+
+1. `register` 先写 PostgreSQL 未决行及唯一证据键，再按 `_id` 建立 Mongo `pvp_evidence` 文档。只有登记命令成功且返回 `pending` 才可开局。查单看到未决行不能代替开局确认。同键改变任一条件都会冲突。
+2. 权威比赛进程调用 `settle`，原样提交登记条件并显式指定 `winner`。只能是参赛者之一或 0，0 表示平局。按键、完整写权、版本、登记条件和未关闭状态一次写入胜者和摘要，版本加一并永久关闭。随后锁定 PostgreSQL 登记行，检查撤销及全部条件，按 `zero-sum-v1` 计算一增一减或双方零分，同事务写结果与两条发件箱记录。相同结果重试返回原结果。
+3. 撤销用 `printf '%s\n' '{"match_id":7,"generation":2}' | bin/settle -conf "$conf" cancel`。先成交则返回原结果。先撤销则 PostgreSQL 进入 `revoking` 并立即阻断入账，Mongo 按同一键关闭尚未封存的文档或补建墓碑，保留已有证据。多数确认后才返回 `cancelled`。旧主即使已通过前置读取，也无法在撤销完成后首次封存。进程中断由后台接续。
+4. 本域锁定专用对局代，不能直接转让给另一进程，不跟随 Player 或 Room 换主。原主退出时，调度方先按原键撤销并查明终态。已成交沿用原结果，已撤销才允许按业务规则另开新局。禁止把同场滞留结果换代重发。
+
+## 订单
+
+订单来源须先核对已认证主体、商店、交易号和商品归属，并保留可以同键对账的原单。调用方不得根据客户端自报 UID 登记。商店名为 `AppleAppStore` 或 `GooglePlay`，交易号与商店共同唯一。
+
+| 命令 | JSON 字段 | 作用 |
+| --- | --- | --- |
+| `authorize` | uid、store、transaction、product | 根据可信订单登记固定用户与商品，读取当前状态 |
+| `purchase` | 上述字段加 receipt | 生产配置下按商品表和指定交易验票，原子确认权益、摘要与发件箱 |
+| `order` | uid、store、transaction | 查询登记状态 |
+| `entitlement` | uid、store、transaction | 核对权益归属及原单摘要，读取原价格和奖品，无需当前商品表 |
+| `cancel-order` | 与 authorize 相同 | 仅撤销未决订单，已成交返回 settled，原权益不变 |
+
+`product` 是服务端商品表的正整数 ID。Apple 票据可包含多笔交易，只确认指定的一笔，刷新票据外壳不改变已验证的交易身份。Google 传入含签名购买信息的 JSON 字符串。票据通过受控管道传入，禁止写入日志、命令行和环境变量。商店验票前中断由可信订单源同键对账。未接入退款、外部钱包或游戏背包兑现。
+
+## 未知结果和恢复
+
+退出码非零、超时或响应丢失时保留原业务键，通过 `match` 或 `order` 查证。不得推定失败、改键补发或用投影判断成交。部分命令返回当前状态，必须同时核对 JSON 的 `state`。封存后即使无人重访，后台也会从 PostgreSQL 发现未决行，按已知证据键读取 Mongo 主节点多数确认的结果。无跨键扫描或跨库事务。
+
+从登记起满 24 小时，扫描仍未看到证据的比赛以及未确认的订单转 `arbitration`，保留原行供人工核对。读取故障不能证明缺少证据。仲裁状态禁止自动入账。超期与成交以 PostgreSQL 行上的先后顺序为准。
+
+投影按 `(source,business_id,uid)` 永久保存 `settlement_receipts`，权益明细不带票据。仅新回执在同一条 SQL 中累加 `settlement_projection` 的积分与累计支付金额（分），随后单独确认发件箱。重投不会重复入账。禁止清除回执后重放。外部消费者如需再次兑现，必须在其自身存储中把去重与兑现原子提交。
+
+## 验证
+
+在工作区父目录加载约定 Go 环境后运行下列命令。lab 提供独立 PostgreSQL 和三节点 Mongo 副本集，测试使用 `D2_POSTGRES_DSN`（指向 `/postgres`，具有创建和删除自建库权限）和 `D2_MONGO_URI`，无需 `D2_ETCD_ENDPOINT`。每个测试及存储基准单独创建随机库并清理，缺少配置直接失败。禁止指向共享服务。
+
+```sh
+go -C roma test -race -count=1 ./pkg/settlement ./app/player/cmd/settle
+python3 -B verification/ownership/lab/run.py -- go -C roma test -tags=integration -race -count=1 -timeout=120s ./pkg/settlement ./app/player/cmd/settle
+python3 -B verification/ownership/lab/run.py -- go -C roma test -tags=integration -run '^$' -bench=. -benchmem -benchtime=100x ./pkg/settlement
+```
+
+集成测试用行锁把真实命令停在封存和成交之间，确认封存后杀进程，单独启动 worker，核对原始行、积分、回执及重投结果。另测撤销与重试竞速、旧凭据首次封存、撤销中断、交易回滚和超期仲裁。支付成功路径从商店验票后的 OrderRepo 边界注入测试订单，未验证真实商店账户。

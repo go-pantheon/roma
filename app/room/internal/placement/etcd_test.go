@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-pantheon/roma/app/room/internal/conf"
 	"github.com/stretchr/testify/require"
 	client "go.etcd.io/etcd/client/v3"
 )
@@ -20,28 +21,35 @@ func TestClaimAndHandoff(t *testing.T) {
 	c, err := client.New(client.Config{Endpoints: []string{endpoint}, DialTimeout: 5 * time.Second})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, c.Close()) }()
-	prefix := "/pantheon/test/" + rand.Text()
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, err := c.Delete(ctx, prefix+"/", client.WithPrefix())
-		require.NoError(t, err)
-	}()
-	first, release, err := claim(c, prefix, "a", Shard{0, 2})
+
+	label := &conf.Label{Profile: rand.Text(), Service: "room", Color: "test"}
+	first, release, err := Start(c, label)
 	require.NoError(t, err)
-	require.True(t, first.Owns(42))
-	_, _, err = claim(c, prefix, "b", Shard{0, 2})
-	require.Error(t, err)
-	_, _, err = claim(c, prefix, "b", Shard{1, 3})
-	require.Error(t, err)
-	_, other, err := claim(c, prefix, "b", Shard{1, 2})
+	defer release()
+	shard := Shard{0, 2}
+	require.True(t, shard.Prefers(42))
+	other, stop, err := Start(c, label)
 	require.NoError(t, err)
-	defer other()
+	defer stop()
+	require.NotEqual(t, first.BootID(), other.BootID())
+	md := map[string]string{}
+	shard.Advertise(md, other)
+	require.Equal(t, map[string]string{"pantheon.boot": other.BootID(), "pantheon.shard": "0", "pantheon.shards": "2"}, md)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	alive, err := other.Alive(ctx, first.BootID())
+	require.NoError(t, err)
+	require.True(t, alive)
 	release()
-	_, next, err := claim(c, prefix, "a", Shard{0, 2})
+	alive, err = other.Alive(ctx, first.BootID())
 	require.NoError(t, err)
-	defer next()
+	require.False(t, alive)
+	next, cleanup, err := Start(c, label)
+	require.NoError(t, err)
+	defer cleanup()
+	require.NotEqual(t, first.BootID(), next.BootID())
 	release()
-	_, _, err = claim(c, prefix, "c", Shard{0, 2})
-	require.Error(t, err, "stale cleanup must never release the new generation")
+	alive, err = other.Alive(ctx, next.BootID())
+	require.NoError(t, err)
+	require.True(t, alive, "stale cleanup must never release the new generation")
 }

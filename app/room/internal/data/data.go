@@ -16,7 +16,7 @@ func NewMongoClient(c *conf.Data) (mdb *mongo.Database, cleanup func(), err erro
 }
 
 // The directory is a projection. Dial lazily so a cache outage does not
-// prevent the shard from serving authoritative commands after a restart.
+// prevent the node from serving authoritative commands after a restart.
 func NewRedisClient(c *conf.Data) (redis.UniversalClient, func(), error) {
 	cfg := c.GetRedis()
 	if cfg.GetAddr() == "" {

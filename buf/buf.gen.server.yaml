@@ -4,13 +4,13 @@ clean: true
 plugins:
   - local: protoc-gen-go
     out: gen/api/server
-    opt: paths=source_relative
+    opt: paths=source_relative,Mbinding/v1/envelope.proto=github.com/go-pantheon/roma/gen/api/server/binding/v1
   - local: protoc-gen-go-grpc
     out: gen/api/server
     opt: paths=source_relative
   - local: protoc-gen-validate
     out: gen/api/server
-    opt: paths=source_relative,lang=go
+    opt: paths=source_relative,lang=go,Mbinding/v1/envelope.proto=github.com/go-pantheon/roma/gen/api/server/binding/v1
   - local: protoc-gen-go-errors
     out: gen/api/server
     opt: paths=source_relative

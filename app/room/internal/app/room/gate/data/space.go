@@ -8,63 +8,68 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/space"
 	"github.com/redis/go-redis/v9"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 )
 
-func (r *roomMongoRepo) Load(ctx context.Context, id int64) (space.State, error) {
-	s, err := r.read(ctx, id)
-	if err == nil {
-		r.project(ctx, s)
+func (r *roomMongoRepo) Acquire(ctx context.Context, id int64, create bool) (ownership.Token, space.State, error) {
+	var seed bson.M
+	if create {
+		seed = bson.M{"version": int64(0), "closed": false}
 	}
-	return s, err
+	t, raw, err := r.owner.Acquire(ctx, id, seed)
+	if err != nil && !errors.Is(err, ownership.ErrClosed) {
+		return t, space.State{}, err
+	}
+	var s space.State
+	if decodeErr := bson.Unmarshal(raw, &s); decodeErr != nil {
+		// A malformed acquired snapshot must never leave a live unreachable owner.
+		if err == nil {
+			r.node.Retire()
+		}
+		return ownership.Token{}, space.State{}, decodeErr
+	}
+	return t, s, err
+}
+
+func (r *roomMongoRepo) Valid(t ownership.Token) bool { return r.owner.Valid(t) }
+
+func (r *roomMongoRepo) Release(ctx context.Context, id int64, t ownership.Token, v int64) error {
+	return r.owner.Release(ctx, id, t, v)
+}
+
+func (r *roomMongoRepo) Save(ctx context.Context, t ownership.Token, s space.State) error {
+	if s.ID <= 0 || s.Kind <= 0 || s.Owner <= 0 || s.Version < 0 || s.Version == 0 && s.Closed {
+		return space.ErrInvalid
+	}
+	return r.owner.Save(ctx, s.ID, t, s.Version, bson.M{
+		"kind": s.Kind, "owner": s.Owner, "createdat": s.CreatedAt, "members": s.Members,
+		"requests": s.Requests, "invitees": s.Invitees, "closed": s.Closed,
+	})
 }
 
 // read does not modify the directory during pagination.
 func (r *roomMongoRepo) read(ctx context.Context, id int64) (space.State, error) {
 	var s space.State
 	err := r.spaces.FindOne(ctx, bson.M{"_id": id}).Decode(&s)
-	if errors.Is(err, mongo.ErrNoDocuments) {
+	if errors.Is(err, mongo.ErrNoDocuments) || err == nil && s.Version == 0 {
 		return space.State{}, space.ErrMissing
 	}
 	return s, err
-}
-
-func (r *roomMongoRepo) Commit(ctx context.Context, prev int64, s space.State) error {
-	if s.ID <= 0 || prev < 0 || s.Version <= prev {
-		return space.ErrInvalid
-	}
-	if prev == 0 {
-		_, err := r.spaces.InsertOne(ctx, s)
-		if mongo.IsDuplicateKeyError(err) {
-			return space.ErrConflict
-		}
-		if err == nil {
-			r.project(ctx, s)
-		}
-		return err
-	}
-	res, err := r.spaces.ReplaceOne(ctx, bson.M{"_id": s.ID, "version": prev}, s)
-	if err != nil {
-		return err
-	}
-	if res.MatchedCount != 1 {
-		return space.ErrConflict
-	}
-	if s.Closed {
-		r.project(ctx, s)
-	}
-	return nil
 }
 
 // Equal scores and padded decimal members preserve every bit of an int64 ID.
 func member(id int64) string { return fmt.Sprintf("%019d", id) }
 
 // Project only committed data. A cache outage cannot revoke a successful
-// primary write. A direct load (including a retried create) repairs the index.
-func (r *roomMongoRepo) project(ctx context.Context, s space.State) {
+// primary write. Cold loads, explicit creates and periodic repair restore the index.
+func (r *roomMongoRepo) Project(ctx context.Context, t ownership.Token, s space.State) {
+	if s.Version <= 0 || !r.Valid(t) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
 	var err error
@@ -99,19 +104,12 @@ func (r *roomMongoRepo) List(ctx context.Context, offset, limit int64) ([]space.
 		}
 		for _, id := range ids {
 			cursor = "(" + id
-			n, err := strconv.ParseInt(id, 10, 64)
+			s, err := r.candidate(ctx, id)
 			if err != nil {
 				return nil, err
 			}
-			s, err := r.read(ctx, n)
-			if errors.Is(err, space.ErrMissing) || err == nil && s.Closed {
-				if err := r.index.ZRem(ctx, r.key, id).Err(); err != nil {
-					return nil, err
-				}
+			if s.ID == 0 {
 				continue
-			}
-			if err != nil {
-				return nil, err
 			}
 			if offset > 0 {
 				offset--
@@ -121,4 +119,19 @@ func (r *roomMongoRepo) List(ctx context.Context, offset, limit int64) ([]space.
 		}
 	}
 	return out, nil
+}
+
+func (r *roomMongoRepo) candidate(ctx context.Context, id string) (space.State, error) {
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return space.State{}, err
+	}
+	s, err := r.read(ctx, n)
+	if errors.Is(err, space.ErrMissing) || err == nil && s.Closed {
+		if !r.node.Valid() {
+			return space.State{}, ownership.ErrFenced
+		}
+		return space.State{}, r.index.ZRem(ctx, r.key, id).Err()
+	}
+	return s, err
 }

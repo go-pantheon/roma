@@ -2,521 +2,311 @@ package life
 
 import (
 	"context"
-	"fmt"
-	"log/slog"
-	"strconv"
-	"strings"
-	"sync/atomic"
+	"errors"
+	"sync"
 	"time"
 
-	"github.com/go-pantheon/fabrica-kit/profile"
-	"github.com/go-pantheon/fabrica-kit/router/routetable"
-	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
-	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/fabrica-util/xsync"
-	climsg "github.com/go-pantheon/roma/gen/api/client/message"
-	climod "github.com/go-pantheon/roma/gen/api/client/module"
-	cliseq "github.com/go-pantheon/roma/gen/api/client/sequence"
-	intrav1 "github.com/go-pantheon/roma/gen/api/server/gate/intra/v1"
+	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/universe/constants"
-	"golang.org/x/sync/errgroup"
 )
 
-var (
-	globalWorkerUnique = &atomic.Uint64{}
-)
-
-type Workable interface {
-	xsync.Stoppable
-	EventManageable
-
-	ID() int64
+type job struct {
+	ctx   context.Context
+	reply Responsive
+	f     EventFunc
+	done  chan error
 }
-
-var _ Workable = (*Worker)(nil)
-var _ Responsive = (*Worker)(nil)
 
 type Worker struct {
-	xsync.Stoppable
-	Broadcastable
-	Responsive
-	*BuiltinEventFuncs
-	*Tickers
+	mgr        *Manager
+	p          Persistent
+	window     ownership.Window
+	referer    string
+	events     chan job
+	stop, done chan struct{}
+	err        error
+	dirty      bool
 
-	appRouteTable    routetable.ReNewalRouteTable
-	nextRTRenewAt    time.Time
-	rtRenewFailCount int
-
-	log      *slog.Logger
-	status   intrav1.OnlineStatus
-	referer  string
-	clientIP string
-
-	// unique identifier for the current worker, used to distinguish between multiple instances of the same ID, one of usages is the optimistic lock for deletion from the Manager
-	unique uint64
-	events chan EventFunc
-	// different error that occurred during the disconnect for logout message, default is xsync.ErrStopByTrigger
-	disconnectErr  atomic.Value
-	persistManager *PersistManager
-
-	// drainingEvents flag, indicating that the events are being drained, allowing new events to be added during the process
-	drainingEvents atomic.Bool
-
-	notifyStoppedFunc func(userId int64, index uint64)
-	newContextFunc    newContextFunc
+	// mu orders stream replacement, queue admission and the start of shutdown.
+	// The actor alone executes jobs, checkpoints, drains and releases.
+	mu        sync.Mutex
+	session   *Session
+	idleUntil time.Time
+	stopping  bool
 }
 
-func newWorker(
-	ctx context.Context,
-	log *slog.Logger,
-	appRouteTable routetable.ReNewalRouteTable,
-	replier Responsive,
-	broadcaster Broadcastable,
-	builtinEventFuncs *BuiltinEventFuncs,
-	persistManager *PersistManager,
-	notifyStoppedFunc func(uid int64, index uint64),
-	newContextFunc newContextFunc,
-) (w *Worker) {
-	w = &Worker{
-		Stoppable:         xsync.NewStopper(constants.WorkerStopTimeout),
-		unique:            globalWorkerUnique.Add(1),
-		log:               log,
-		appRouteTable:     appRouteTable,
-		Broadcastable:     broadcaster,
-		Responsive:        replier,
-		BuiltinEventFuncs: builtinEventFuncs,
-		Tickers:           newTickers(),
-		persistManager:    persistManager,
-		notifyStoppedFunc: notifyStoppedFunc,
-		newContextFunc:    newContextFunc,
-	}
-
-	w.disconnectErr.Store(xsync.ErrStopByTrigger)
-	w.events = make(chan EventFunc, constants.WorkerEventSize)
-
-	w.status = OnlineStatus(xcontext.Status(ctx))
-	w.referer = xcontext.GateReferer(ctx)
-	w.clientIP = xcontext.ClientIP(ctx)
-
-	w.logger().DebugContext(ctx, "create worker")
-
-	return w
+type Session struct {
+	w      *Worker
+	ctx    context.Context
+	reply  Responsive
+	closed chan struct{}
 }
 
-func (w *Worker) start(ctx context.Context) {
-	w.GoAndStop(fmt.Sprintf("worker-%d", w.ID()), func() error {
-		return w.run(ctx)
-	}, func() error {
-		return w.Stop(ctx)
-	}, xerrors.IsUnlogErr)
-}
-
-func (w *Worker) run(ctx context.Context) error {
-	eg, ctx := errgroup.WithContext(ctx)
-	eg.Go(func() error {
-		select {
-		case <-w.StopTriggered():
-			return xsync.ErrStopByTrigger
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	})
-	eg.Go(func() error {
-		return xsync.Run(func() error {
-			return w.runEventLoop(ctx)
-		})
-	})
-	eg.Go(func() error {
-		return xsync.Run(func() error {
-			return w.runResponseLoop(ctx)
-		})
-	})
-	eg.Go(func() error {
-		return xsync.Run(func() error {
-			return w.runPersistLoop(ctx)
-		})
-	})
-	eg.Go(func() error {
-		return xsync.Run(func() error {
-			return w.runRenewalLoop(ctx)
-		})
-	})
-
-	err := eg.Wait()
-	if err != nil {
-		w.sendLogoutMsg(ctx, err)
-	}
-
-	return err
-}
-
-func (w *Worker) runEventLoop(ctx context.Context) error {
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-w.secondTicker.C:
-			if IsGateStatus(w.Status()) {
-				if err := w.EmitEvent(EventTypeSecondTick); err != nil {
-					return err
-				}
-			}
-		case <-w.minuteTicker.C:
-			if IsGateStatus(w.Status()) {
-				if err := w.EmitEvent(EventTypeMinuteTick); err != nil {
-					return err
-				}
-			}
-		case e, ok := <-w.ConsumeEvent():
-			if !ok {
-				return xerrors.ErrLifeStopped
-			}
-
-			if err := w.ExecuteEvent(w.newContextFunc(ctx, w), e); err != nil {
-				return err
-			}
-		case <-w.persistManager.Immediately():
-			if err := w.persistManager.PrepareToPersist(ctx); err != nil {
-				return err
-			}
-		case <-w.persistTicker.C:
-			if err := w.persistManager.PrepareToPersist(ctx); err != nil {
-				return err
-			}
-		}
-	}
-}
-
-func (w *Worker) runResponseLoop(ctx context.Context) error {
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case msg, ok := <-w.ConsumeTunnelResponse():
-			if !ok {
-				return xerrors.ErrLifeStopped
-			}
-
-			if err := w.ExecuteSend(msg); err != nil {
-				w.logger().ErrorContext(ctx, "worker execute reply failed", "index", msg.GetIndex(), "mod", msg.GetMod(), "seq", msg.GetSeq(), "error", err)
-			}
-		case msg, ok := <-w.ConsumeBroadcast():
-			if !ok {
-				return xerrors.ErrLifeStopped
-			}
-
-			if err := w.ExecuteBroadcast(ctx, msg); err != nil {
-				w.logger().ErrorContext(ctx, "worker execute broadcast failed", "error", err)
-			}
-		}
-	}
-}
-
-func (w *Worker) runPersistLoop(ctx context.Context) error {
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case proto, ok := <-w.persistManager.SaveChan():
-			if !ok {
-				return xerrors.ErrLifeStopped
-			}
-
-			if err := w.persistManager.Persist(ctx, proto); err != nil {
-				if errors.Is(err, xerrors.ErrDBRecordNotAffected) {
-					return err
-				} else {
-					w.logger().ErrorContext(ctx, "worker persist failed", "error", err)
-				}
-			}
-		}
-	}
-}
-
-func (w *Worker) runRenewalLoop(ctx context.Context) error {
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-w.renewalTicker.C:
-			if err := w.renewalTick(ctx); err != nil {
-				return err
-			}
-		}
-	}
-}
-
-func (w *Worker) setDisconnectErr(err error) {
-	w.disconnectErr.Store(err)
-}
-
-func (w *Worker) sendLogoutMsg(_ context.Context, err error) {
-	msg := &climsg.SCServerLogout{}
-
-	switch {
-	case errors.Is(err, xerrors.ErrLogoutConflictingLogin), errors.Is(err, xerrors.ErrDBRecordNotAffected):
-		msg.Code = climsg.SCServerLogout_ConflictingLogin
-	case errors.Is(err, xerrors.ErrLogoutKickOut):
-		msg.Code = climsg.SCServerLogout_AdminKickOut
-	case errors.Is(err, xerrors.ErrLogoutBanned):
-		msg.Code = climsg.SCServerLogout_Banned
+func (w *Worker) Referer() string              { return w.referer }
+func (w *Worker) ID() int64                    { return w.p.ID() }
+func (w *Worker) WaitStopped() <-chan struct{} { return w.done }
+func (s *Session) Done() <-chan struct{}       { return s.closed }
+func (s *Session) Token() ownership.Token      { return s.w.p.Token() }
+func (s *Session) Valid() bool {
+	select {
+	case <-s.closed:
+		return false
 	default:
-		msg.Code = climsg.SCServerLogout_Waiting
+		return s.w.p.Valid()
 	}
-
-	_ = w.PushImmediately(int32(climod.ModuleID_System), int32(cliseq.SystemSeq_ServerLogout), w.ID(), msg)
 }
 
-// reuse check if the worker can be reused and update the worker status and reply function.
-// if the worker is inner status or the connection is inner context, it can be reused.
-// otherwise, the worker is gate context, it can be reused if the gate referer is the same.
-func (w *Worker) canReuse(ctx context.Context, replier Responsive) bool {
-	if !IsInnerStatus(w.Status()) && !IsInnerContext(ctx) {
-		return false
+func (w *Worker) attach(ctx context.Context, r Responsive) (*Session, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-
-	if xcontext.GateReferer(ctx) != w.Referer() {
-		return false
+	if w.stopping || !w.mgr.accepting() || !w.p.Valid() {
+		return nil, ownership.ErrFenced
 	}
-
-	if xcontext.Status(ctx) == int64(intrav1.OnlineStatus_ONLINE_STATUS_GATE) {
-		w.status = intrav1.OnlineStatus_ONLINE_STATUS_GATE
-		w.referer = xcontext.GateReferer(ctx)
-		w.clientIP = xcontext.ClientIP(ctx)
-		w.UpdateSendFunc(replier.SendFunc())
+	if w.session != nil {
+		close(w.session.closed)
 	}
-
-	return true
+	s := &Session{w: w, ctx: context.WithoutCancel(ctx), reply: r, closed: make(chan struct{})}
+	w.session = s
+	w.idleUntil = time.Time{}
+	return s, nil
 }
 
-func (w *Worker) Stop(ctx context.Context) (err error) {
-	return w.TurnOff(func() (err error) {
-		if w.notifyStoppedFunc != nil {
-			w.notifyStoppedFunc(w.ID(), w.Unique())
-		}
-
-		w.Tickers.Stop()
-
-		wctx := w.newContextFunc(ctx, w)
-		if drainErr := w.drainEvents(wctx); drainErr != nil {
-			err = errors.Join(err, drainErr)
-		}
-
-		if persistErr := w.persistManager.Stop(ctx); persistErr != nil {
-			err = errors.Join(err, persistErr)
-		}
-
-		return err
-	})
+func (s *Session) Close() {
+	w := s.w
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.session == s {
+		close(s.closed)
+		w.session = nil
+		w.idleUntil = time.Now().Add(constants.WorkerReconnectGrace)
+	}
 }
 
-func (w *Worker) EmitEvent(t WorkerEventType, args ...WithArg) error {
-	if w.OnStopping() {
-		return xerrors.ErrLifeStopped
-	}
+func (s *Session) Call(f func(Context, *ownership.Window) error) error {
+	return s.w.call(s, job{ctx: s.ctx, reply: s.reply, f: func(c Context) error { return f(c, &s.w.window) }})
+}
 
-	f, err := w.eventFunc(t, args...)
-	if err != nil {
+func (w *Worker) call(s *Session, j job) error {
+	j.done = make(chan error, 1)
+	if err := w.enqueue(s, j); err != nil {
 		return err
 	}
-
-	return w.EmitEventFunc(f)
-}
-
-func (w *Worker) EmitEventFunc(f EventFunc) error {
-	// if the events are being drained, allow new events to be added
-	if w.drainingEvents.Load() {
+	select {
+	case err := <-j.done:
+		return err
+	case <-w.done:
+		if w.err != nil {
+			return w.err
+		}
 		select {
-		case w.events <- f:
-			return nil
+		case err := <-j.done:
+			return err
 		default:
-			return errors.Errorf("worker event channel is full on draining. %s", w.LogInfo())
+			return xerrors.ErrLifeStopped
 		}
 	}
-
-	if w.OnStopping() {
-		return xerrors.ErrLifeStopped
-	}
-
-	w.events <- f
-
-	return nil
 }
 
-func (w *Worker) eventFunc(t WorkerEventType, args ...WithArg) (f EventFunc, e error) {
+func (w *Worker) enqueue(s *Session, j job) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopping || !w.mgr.accepting() || (s != nil && w.session != s) {
+		return xerrors.ErrLifeStopped
+	}
+	if !w.p.Valid() {
+		return ownership.ErrFenced
+	}
+	select {
+	case w.events <- j:
+		return nil
+	default:
+		return errors.New("player event queue full")
+	}
+}
+
+type emitter struct {
+	w     *Worker
+	ctx   context.Context
+	reply Responsive
+}
+
+func (e *emitter) EmitEventFunc(f EventFunc) error {
+	return e.w.enqueue(nil, job{ctx: e.ctx, reply: e.reply, f: f})
+}
+
+func (e *emitter) EmitEvent(t WorkerEventType, args ...WithArg) error {
 	switch t {
 	case EventTypeSecondTick:
-		f = w.secondTick
+		return e.EmitEventFunc(e.w.mgr.secondTick)
 	case EventTypeMinuteTick:
-		f = w.minuteTick
-	default:
-		arg := GetEventArg()
-		defer PutEventArg(arg)
-
-		for _, a := range args {
-			a(arg)
-		}
-
-		if ffs := customEventFuncMap.get(t); len(ffs) > 0 {
-			f = func(wctx Context) (err error) {
-				for _, ff := range ffs {
-					if execErr := ff(wctx, arg); execErr != nil {
-						err = errors.Join(err, execErr)
-					}
-				}
-
-				return nil
-			}
-
-			return f, nil
-		}
+		return e.EmitEventFunc(e.w.mgr.minuteTick)
 	}
-
-	if f == nil {
-		return nil, errors.Errorf("worker prepared event func not found. type=%d %s", t, w.LogInfo())
+	handlers := e.w.mgr.custom.get(t)
+	if len(handlers) == 0 {
+		return errors.New("unknown player event")
 	}
-
-	return f, nil
-}
-
-func (w *Worker) ConsumeEvent() <-chan EventFunc {
-	return w.events
-}
-
-func (w *Worker) ExecuteEvent(wctx Context, f EventFunc) error {
-	return w.persistManager.Persister().Lock(func() error {
-		if err := f(wctx); err != nil {
-			return err
+	arg := new(EventArg)
+	for _, a := range args {
+		a(arg)
+	}
+	return e.EmitEventFunc(func(c Context) error {
+		var err error
+		for _, f := range handlers {
+			err = errors.Join(err, f(c, arg))
 		}
-
-		mods, immediately := wctx.ChangedModules()
-		if len(mods) > 0 {
-			w.persistManager.Change(wctx, mods, immediately)
-		}
-
-		return nil
+		return err
 	})
 }
 
-// drainEvents drain the events safely, including the new events generated during the event processing
-func (w *Worker) drainEvents(wctx Context) (err error) {
-	w.drainingEvents.Store(true)
-	defer w.drainingEvents.Store(false)
-
-	var (
-		consecutiveEmptyChecks int
-		maxEmptyChecks         = 3 // if the consecutive empty checks is 3, the drain is considered to be completed
-		checkInterval          = time.Millisecond * 10
-	)
-
-	for {
-		hasEvent := false
-
-		select {
-		case e, ok := <-w.ConsumeEvent():
-			if !ok {
-				break
-			}
-
-			hasEvent = true
-
-			if executeErr := w.ExecuteEvent(wctx, e); executeErr != nil {
-				err = errors.Join(err, executeErr)
-			}
-		default:
-		}
-
-		if hasEvent {
-			consecutiveEmptyChecks = 0
-		} else {
-			consecutiveEmptyChecks++
-			if consecutiveEmptyChecks >= maxEmptyChecks {
-				break
-			}
-
-			time.Sleep(checkInterval)
-		}
+func (w *Worker) stopLocked() {
+	if w.stopping {
+		return
 	}
-
-	close(w.events)
-
-	// handle the remaining events after the channel is closed
-	for e := range w.ConsumeEvent() {
-		if executeErr := w.ExecuteEvent(wctx, e); executeErr != nil {
-			err = errors.Join(err, executeErr)
-		}
+	w.stopping = true
+	close(w.stop)
+	if w.session != nil {
+		close(w.session.closed)
+		w.session = nil
 	}
-
-	return err
 }
 
-func (w *Worker) renewalTick(ctx context.Context) error {
-	if ct := time.Now(); ct.After(w.nextRTRenewAt) {
-		w.nextRTRenewAt = ct.Add(w.appRouteTable.TTL() / 2)
+func (w *Worker) Stop(ctx context.Context) error {
+	w.mu.Lock()
+	w.stopLocked()
+	w.mu.Unlock()
+	select {
+	case <-w.done:
+		return w.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
-		if err := w.appRouteTable.RenewSelf(ctx, profile.Color(), w.ID(), profile.GRPCEndpoint()); err != nil {
-			if errors.Is(err, xerrors.ErrRouteTableNotFound) || errors.Is(err, xerrors.ErrRouteTableValueNotSame) {
+func (w *Worker) run() {
+	w.err = xsync.Run(w.loop)
+	w.mu.Lock()
+	w.stopLocked()
+	w.mu.Unlock()
+	if w.err != nil {
+		w.mgr.log.Warn("player stopped", "uid", w.ID(), "error", w.err)
+		if !errors.Is(w.err, ownership.ErrFenced) && !errors.Is(w.err, ownership.ErrClosed) {
+			w.mgr.node.Retire()
+		}
+	}
+	w.mgr.workers.removeWorker(w)
+	close(w.done)
+}
+
+func (w *Worker) loop() error {
+	second := time.NewTicker(constants.WorkerSecondTickDuration)
+	minute := time.NewTicker(constants.WorkerMinuteTickDuration)
+	save := time.NewTicker(constants.WorkerPersistTickDuration)
+	defer second.Stop()
+	defer minute.Stop()
+	defer save.Stop()
+	for {
+		select {
+		case <-w.stop:
+			return w.drain()
+		case j := <-w.events:
+			if err := w.execute(j); err != nil {
 				return err
 			}
-
-			w.rtRenewFailCount++
-			w.nextRTRenewAt = ct.Add(w.appRouteTable.TTL() / 10)
-
-			if w.rtRenewFailCount > 3 {
+		case <-second.C:
+			if err := w.tick(w.mgr.secondTick); err != nil {
+				return err
+			}
+		case <-minute.C:
+			if err := w.tick(w.mgr.minuteTick); err != nil {
+				return err
+			}
+		case <-save.C:
+			if err := w.checkpoint(); err != nil {
 				return err
 			}
 		}
-	} else {
-		w.rtRenewFailCount = 0
 	}
+}
 
+func (w *Worker) tick(f EventFunc) error {
+	if !w.p.Valid() {
+		return ownership.ErrFenced
+	}
+	ownership.Progress(w.mgr.node)
+	w.mu.Lock()
+	s := w.session
+	if s == nil && !w.idleUntil.IsZero() && !time.Now().Before(w.idleUntil) {
+		w.stopLocked()
+	}
+	w.mu.Unlock()
+	if s == nil || !w.mgr.accepting() {
+		return nil
+	}
+	return w.execute(job{ctx: s.ctx, reply: s.reply, f: f})
+}
+
+func (w *Worker) execute(j job) error {
+	if !w.p.Valid() {
+		return ownership.ErrFenced
+	}
+	c := w.mgr.newContext(j.ctx, w, j.reply)
+	err := j.f(c)
+	if !w.p.Valid() {
+		return ownership.ErrFenced
+	}
+	changed, immediate := c.Changes()
+	w.dirty = w.dirty || changed
+	if immediate {
+		if saveErr := w.checkpoint(); saveErr != nil {
+			return saveErr
+		}
+	}
+	if j.done != nil {
+		j.done <- err
+	} else if err != nil {
+		w.mgr.log.Warn("player event failed", "uid", w.ID(), "error", err)
+	}
 	return nil
 }
 
-func (w *Worker) ID() int64 {
-	return w.persistManager.ID()
+func (w *Worker) checkpoint() error {
+	if !w.p.Valid() {
+		return ownership.ErrFenced
+	}
+	if !w.dirty {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), constants.WorkerPersistTimeout)
+	defer cancel()
+	if err := w.p.Save(ctx); err != nil {
+		return err
+	}
+	w.dirty = false
+	return nil
 }
 
-func (w *Worker) IsAdminID() bool {
-	return IsAdminID(w.ID())
+func (w *Worker) drain() error {
+	for len(w.events) > 0 {
+		if err := w.execute(<-w.events); err != nil {
+			return err
+		}
+	}
+	if err := w.checkpoint(); err != nil {
+		return err
+	}
+	return w.release()
 }
 
-func IsAdminID(id int64) bool {
-	return id == 0
-}
-
-func (w *Worker) Unique() uint64 {
-	return w.unique
-}
-
-func (w *Worker) Status() intrav1.OnlineStatus {
-	return w.status
-}
-
-func (w *Worker) Referer() string {
-	return w.referer
-}
-
-func (w *Worker) ClientIP() string {
-	return w.clientIP
-}
-
-func (w *Worker) logger() *slog.Logger {
-	return w.log.With("id", w.ID(), "status", w.Status().String(), "referer", w.Referer(), "client_ip", w.ClientIP())
-}
-
-func (w *Worker) LogInfo() string {
-	buf := strings.Builder{}
-
-	buf.WriteString("id=")
-	buf.WriteString(strconv.FormatInt(w.ID(), 10))
-	buf.WriteString(" status=")
-	buf.WriteString(w.Status().String())
-	buf.WriteString(" referer=")
-	buf.WriteString(w.Referer())
-	buf.WriteString(" client_ip=")
-	buf.WriteString(w.ClientIP())
-
-	return buf.String()
+func (w *Worker) release() error {
+	if !w.p.Valid() {
+		return ownership.ErrFenced
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), constants.WorkerPersistTimeout)
+	defer cancel()
+	return w.p.Release(ctx)
 }

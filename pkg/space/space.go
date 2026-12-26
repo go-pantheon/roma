@@ -2,7 +2,6 @@
 package space
 
 import (
-	"context"
 	"errors"
 	"slices"
 )
@@ -37,7 +36,6 @@ type Command struct {
 var (
 	ErrInvalid   = errors.New("invalid command")
 	ErrMissing   = errors.New("space missing")
-	ErrConflict  = errors.New("version conflict")
 	ErrClosed    = errors.New("space closed")
 	ErrExists    = errors.New("space exists")
 	ErrForbidden = errors.New("owner required")
@@ -48,51 +46,6 @@ var (
 	ErrAbsent    = errors.New("member missing")
 	ErrFull      = errors.New("participation record limit")
 )
-
-// Store returns detached snapshots. Commit must insert for version zero or
-// replace exactly the matching version. Only definite conflicts may be retried.
-type Store interface {
-	Load(context.Context, int64) (State, error)
-	Commit(context.Context, int64, State) error
-}
-
-func Execute(ctx context.Context, store Store, c Command, now int64) (State, error) {
-	if c.Actor <= 0 || c.ID <= 0 {
-		return State{}, ErrInvalid
-	}
-	for range 8 {
-		if err := ctx.Err(); err != nil {
-			return State{}, err
-		}
-		s, err := store.Load(ctx, c.ID)
-		if errors.Is(err, ErrMissing) && c.Action == Create {
-			s = State{ID: c.ID}
-		} else if err != nil {
-			return State{}, err
-		}
-		if s.ID != c.ID {
-			return State{}, ErrInvalid
-		}
-		prior := s.Version
-		changed, err := s.apply(c, now)
-		if err != nil {
-			return State{}, err
-		}
-		if !changed {
-			return s, nil
-		}
-		s.Version = prior + 1
-		err = store.Commit(ctx, prior, s)
-		if errors.Is(err, ErrConflict) {
-			continue
-		}
-		if err != nil {
-			return State{}, err
-		}
-		return s, nil
-	}
-	return State{}, ErrConflict
-}
 
 func (s State) Has(uid int64) bool {
 	return slices.ContainsFunc(s.Members, func(m Member) bool { return m.UID == uid })

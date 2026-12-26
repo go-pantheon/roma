@@ -1,24 +1,28 @@
 package service
 
 import (
-	"context"
+	"errors"
+	"io"
 	"log/slog"
 	"time"
 
+	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/fabrica-net/xnet"
-	"github.com/go-pantheon/fabrica-util/errors"
-	"github.com/go-pantheon/fabrica-util/xsync"
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
 	climod "github.com/go-pantheon/roma/gen/api/client/module"
 	cliseq "github.com/go-pantheon/roma/gen/api/client/sequence"
+	bindingv1 "github.com/go-pantheon/roma/gen/api/server/binding/v1"
 	intrav1 "github.com/go-pantheon/roma/gen/api/server/player/intra/v1"
 	"github.com/go-pantheon/roma/gen/app/player/handler"
 	"github.com/go-pantheon/roma/gen/app/player/service"
+	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/universe/constants"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/go-pantheon/roma/pkg/universe/middleware/logging"
-	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type TunnelService struct {
@@ -37,82 +41,136 @@ func NewTunnelService(logger *slog.Logger, mgr *core.Manager, svc *service.Playe
 	}
 }
 
-func (s *TunnelService) Tunnel(stream intrav1.TunnelService_TunnelServer) (err error) {
+func (s *TunnelService) Tunnel(stream intrav1.TunnelService_TunnelServer) error {
 	ctx := xcontext.TransferToServerContext(stream.Context())
-	defer func() {
-		if err != nil {
-			s.log.ErrorContext(ctx, "tunnel error", "error", err)
-		}
-	}()
-
-	if !life.IsGateContext(ctx) {
-		return errors.Errorf("must be called by Gateway. status=%d", xcontext.Status(ctx))
+	uid := xcontext.UIDOrZero(ctx)
+	if !life.IsGateContext(ctx) || uid <= 0 || uid != xcontext.OIDOrZero(ctx) || xcontext.Color(ctx) != profile.Color() {
+		return status.Error(codes.PermissionDenied, "invalid player gate identity")
 	}
-
-	oid, err := xcontext.OID(ctx)
+	hello, err := stream.Recv()
 	if err != nil {
 		return err
 	}
-
-	sendFunc := func(p xnet.TunnelMessage) error {
-		return core.SendFunc(stream, p)
+	e := hello.GetEnvelope()
+	if !e.GetBind() || e.Uid != uid || hello.Obj != uid || len(hello.Data) != 0 || e.Session == "" || len(e.Session) > 128 ||
+		ownership.TokenOf(e) != (ownership.Token{}) || e.RedirectBoot != "" || e.CommandId != "" || len(e.Digest) > 0 || e.DeadlineMs != 0 {
+		return status.Error(codes.InvalidArgument, "invalid player bind")
 	}
-
-	w, err := s.mgr.Worker(ctx, oid, core.NewResponser(sendFunc))
-	if err != nil {
-		return err
-	}
-
-	defer func() {
-		if stopErr := w.Stop(ctx); stopErr != nil {
-			err = errors.Join(err, stopErr)
-		}
-	}()
-
-	return s.run(ctx, w, stream)
-}
-
-func (s *TunnelService) run(ctx context.Context, w life.Workable, stream intrav1.TunnelService_TunnelServer) (err error) {
-	eg, ctx := errgroup.WithContext(ctx)
-	eg.Go(func() error {
+	out := make(chan xnet.TunnelMessage, constants.WorkerReplySize)
+	reply := core.NewResponser(func(msg xnet.TunnelMessage) error {
 		select {
-		case <-w.StopTriggered():
-			return xsync.ErrStopByTrigger
-		case <-ctx.Done():
-			return ctx.Err()
+		case out <- msg:
+			return nil
+		default:
+			return status.Error(codes.ResourceExhausted, "player reply queue full")
 		}
 	})
-	eg.Go(func() error {
-		return xsync.Run(func() error {
-			for {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				default:
-					if err = s.recv(w, stream); err != nil {
-						return err
-					}
+	session, err := s.mgr.Connect(ctx, uid, reply)
+	var owner *ownership.OwnedError
+	if errors.As(err, &owner) {
+		redirect := ownership.Binding(uid, e.Session, ownership.Token{})
+		redirect.RedirectBoot = owner.BootID
+		return stream.Send(&intrav1.TunnelResponse{Obj: uid, Envelope: redirect})
+	}
+	if err != nil {
+		return err
+	}
+	defer session.Close()
+	binding := ownership.Binding(uid, e.Session, session.Token())
+	if !session.Valid() || ctx.Err() != nil {
+		return ownership.ErrFenced
+	}
+	if err := stream.Send(&intrav1.TunnelResponse{Obj: uid, Envelope: binding}); err != nil {
+		return err
+	}
+	return s.run(stream, session, binding, out)
+}
+
+type frame struct {
+	in  *intrav1.TunnelRequest
+	err error
+}
+
+// Recv may block until gRPC cancels the stream on handler return. Only this
+// reader touches Recv and only the handler writes to the stream.
+func receive(stream intrav1.TunnelService_TunnelServer, session *life.Session, frames chan<- frame) {
+	for {
+		in, err := stream.Recv()
+		select {
+		case <-session.Done():
+			return
+		case frames <- frame{in, err}:
+			if err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (s *TunnelService) run(stream intrav1.TunnelService_TunnelServer, session *life.Session, binding *bindingv1.Envelope, out <-chan xnet.TunnelMessage) error {
+	frames := make(chan frame)
+	go receive(stream, session, frames)
+	for {
+		select {
+		case <-session.Done():
+			return ownership.ErrFenced
+		case <-stream.Context().Done():
+			return stream.Context().Err()
+		case msg := <-out:
+			if err := send(stream, session, binding, msg); err != nil {
+				return err
+			}
+		case frame := <-frames:
+			if errors.Is(frame.err, io.EOF) {
+				return nil
+			}
+			if frame.err != nil {
+				return frame.err
+			}
+			if err := s.dispatch(session, binding, frame.in); err != nil {
+				return err
+			}
+			// Flush the command's responses before a possible client half-close.
+			for len(out) > 0 {
+				if err := send(stream, session, binding, <-out); err != nil {
+					return err
 				}
 			}
-		})
-	})
-
-	return eg.Wait()
+		}
+	}
 }
 
-func (s *TunnelService) recv(w life.Workable, stream intrav1.TunnelService_TunnelServer) (err error) {
-	in, err := stream.Recv()
-	if err != nil {
-		return errors.Wrapf(err, "intrav1.TunnelRequest recv failed")
+func send(stream intrav1.TunnelService_TunnelServer, session *life.Session, binding *bindingv1.Envelope, msg xnet.TunnelMessage) error {
+	resp, ok := msg.(*intrav1.TunnelResponse)
+	if !ok || resp.Obj != binding.Uid {
+		return ownership.ErrEnvelope
 	}
+	if resp.Envelope == nil {
+		resp.Envelope = ownership.Reply(binding)
+	}
+	if resp.Envelope.Session != binding.Session || resp.Envelope.Uid != binding.Uid || ownership.TokenOf(resp.Envelope) != session.Token() {
+		return ownership.ErrEnvelope
+	}
+	if !session.Valid() {
+		return ownership.ErrFenced
+	}
+	return core.SendFunc(stream, resp)
+}
 
-	if in == nil {
+func (s *TunnelService) dispatch(session *life.Session, binding *bindingv1.Envelope, in *intrav1.TunnelRequest) error {
+	if in.GetObj() != binding.Uid {
+		return ownership.ErrEnvelope
+	}
+	err := session.Call(func(c life.Context, window *ownership.Window) error {
+		if err := window.Accept(in, binding); err != nil {
+			return err
+		}
+		return s.handle(c.(core.Context), in)
+	})
+	if errors.Is(err, ownership.ErrDuplicate) {
 		return nil
 	}
-
-	return w.EmitEventFunc(func(wctx life.Context) error {
-		return s.handle(wctx.(core.Context), in)
-	})
+	return err
 }
 
 func (s *TunnelService) handle(wctx core.Context, in *intrav1.TunnelRequest) error {
@@ -134,9 +192,12 @@ func (s *TunnelService) handle(wctx core.Context, in *intrav1.TunnelRequest) err
 
 	logging.Resp(wctx, s.log, wctx.UID(), out, time.Since(st), logging.DefaultFilter)
 
-	wctx.Reply(out)
-
-	return nil
+	resp, ok := out.(*intrav1.TunnelResponse)
+	if !ok {
+		return ownership.ErrEnvelope
+	}
+	resp.Envelope = ownership.Reply(in.Envelope)
+	return wctx.Reply(resp)
 }
 
 func (s *TunnelService) handleError(in *intrav1.TunnelRequest) (xnet.TunnelMessage, error) {

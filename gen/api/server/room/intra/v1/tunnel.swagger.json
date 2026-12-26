@@ -45,6 +45,48 @@
         }
       }
     },
+    "v1Envelope": {
+      "type": "object",
+      "properties": {
+        "bind": {
+          "type": "boolean"
+        },
+        "uid": {
+          "type": "string",
+          "format": "int64"
+        },
+        "session": {
+          "type": "string"
+        },
+        "epoch": {
+          "type": "string",
+          "format": "int64"
+        },
+        "bootId": {
+          "type": "string"
+        },
+        "activationId": {
+          "type": "string"
+        },
+        "commandId": {
+          "type": "string"
+        },
+        "deadlineMs": {
+          "type": "string",
+          "format": "int64"
+        },
+        "digest": {
+          "type": "string",
+          "format": "byte",
+          "description": "SHA-256 of the deterministic serialized tunnel request with digest unset."
+        },
+        "redirectBoot": {
+          "type": "string",
+          "description": "A live owner can redirect a bind, never an accepted command."
+        }
+      },
+      "description": "Server-to-server scope. A bind frame carries no gameplay payload.\nThe gateway never accepts these values from a public packet."
+    },
     "v1TunnelResponse": {
       "type": "object",
       "properties": {
@@ -97,6 +139,9 @@
           "type": "integer",
           "format": "int32",
           "title": "Fragment Index, belongs to the same frag_id"
+        },
+        "envelope": {
+          "$ref": "#/definitions/v1Envelope"
         }
       }
     }

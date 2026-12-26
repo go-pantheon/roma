@@ -50,7 +50,6 @@ import (
 	registry3 "github.com/go-pantheon/roma/app/player/internal/app/user/gate/registry"
 	service5 "github.com/go-pantheon/roma/app/player/internal/app/user/gate/service"
 	"github.com/go-pantheon/roma/app/player/internal/client"
-	"github.com/go-pantheon/roma/app/player/internal/client/self"
 	"github.com/go-pantheon/roma/app/player/internal/conf"
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	"github.com/go-pantheon/roma/app/player/internal/data"
@@ -69,40 +68,49 @@ import (
 
 // initApp init kratos application.
 func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge, confRegistry *conf.Registry, confData *conf.Data, logger *slog.Logger, healthServer *health.Server) (*kratos.App, func(), error) {
-	universalClient, cleanup, err := data.NewRedisClient(confData)
+	clientv3Client, cleanup, err := server.NewEtcdClient(confRegistry)
 	if err != nil {
 		return nil, nil, err
 	}
-	selfRouteTable := self.NewSelfRouteTable(universalClient, confData)
-	database, cleanup2, err := data.NewMongoClient(confData)
+	node, cleanup2, err := server.NewNode(clientv3Client, label)
 	if err != nil {
 		cleanup()
 		return nil, nil, err
 	}
-	userRepo, err := data2.NewUserMongoRepo(database, logger)
+	database, cleanup3, err := data.NewMongoClient(confData)
 	if err != nil {
 		cleanup2()
 		cleanup()
 		return nil, nil, err
 	}
-	userCache := data2.NewUserProtoCache()
-	userDomain := domain.NewUserDomain(userRepo, logger, userCache)
+	userRepo, err := data2.NewUserMongoRepo(database, node)
+	if err != nil {
+		cleanup3()
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
+	userDomain := domain.NewUserDomain(userRepo)
+	universalClient, cleanup4, err := data.NewRedisClient(confData)
+	if err != nil {
+		cleanup3()
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
 	gateRouteTable := broadcaster.NewGateRouteTable(universalClient)
-	discovery, err := client.NewDiscovery(confRegistry)
-	if err != nil {
-		cleanup2()
-		cleanup()
-		return nil, nil, err
-	}
+	discovery := client.NewDiscovery(clientv3Client)
 	conn, err := broadcaster.NewConn(logger, gateRouteTable, discovery)
 	if err != nil {
+		cleanup4()
+		cleanup3()
 		cleanup2()
 		cleanup()
 		return nil, nil, err
 	}
 	publisher := broadcaster.NewPublisher(conn)
 	pushRepo := data3.NewPushRepo(publisher, logger)
-	manager, cleanup3 := core.NewManager(logger, selfRouteTable, userDomain, pushRepo)
+	manager, cleanup5 := core.NewManager(logger, node, userDomain, pushRepo)
 	httpFilter := filter.NewHttpFilter(manager)
 	servicelessUseCase := registry.NewServicelessUseCase()
 	devUseCase := biz.NewDevUseCase(manager, logger)
@@ -138,21 +146,7 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 	storageRegistrar := registry6.NewStorageRegistrar(storageServiceServer)
 	heroRegistrar := registry7.NewHeroRegistrar(heroServiceServer)
 	gateRegistrars := registry.NewGateRegistrars(userRegistrar, devRegistrar, systemRegistrar, storageRegistrar, heroRegistrar)
-	db, cleanup4, err := data.NewPostgreSQLClient(confData)
-	if err != nil {
-		cleanup3()
-		cleanup2()
-		cleanup()
-		return nil, nil, err
-	}
-	domainUserRepo, err := data4.NewUserPostgresRepo(db, logger)
-	if err != nil {
-		cleanup4()
-		cleanup3()
-		cleanup2()
-		cleanup()
-		return nil, nil, err
-	}
+	domainUserRepo := data4.NewUserMongoRepo(database, logger)
 	domainUserDomain := domain5.NewUserDomain(domainUserRepo, logger)
 	bizUserUseCase := biz6.NewUserUseCase(manager, domainUserDomain, logger)
 	userAdminServer := service8.NewUserAdmin(logger, bizUserUseCase)
@@ -163,8 +157,19 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 	bizStorageUseCase := biz8.NewStorageUseCase(logger, storageDomain)
 	storageAdminServer := service10.NewStorageAdmin(logger, manager, bizStorageUseCase)
 	registryStorageRegistrar := registry10.NewStorageRegistrar(storageAdminServer)
+	db, cleanup6, err := data.NewPostgreSQLClient(confData)
+	if err != nil {
+		cleanup5()
+		cleanup4()
+		cleanup3()
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
 	orderRepo, err := data5.NewOrderPgRepo(db, logger)
 	if err != nil {
+		cleanup6()
+		cleanup5()
 		cleanup4()
 		cleanup3()
 		cleanup2()
@@ -178,17 +183,12 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 	adminRegistrars := registry.NewAdminRegistrars(registryUserRegistrar, gamedataRegistrar, registryStorageRegistrar, rechargeRegistrar)
 	httpServer := server.NewHTTPServer(confServer, logger, httpFilter, serviceRegistrars, gateRegistrars, adminRegistrars)
 	grpcFilter := filter.NewGrpcFilter(manager)
-	grpcServer := server.NewGRPCServer(confServer, logger, grpcFilter, serviceRegistrars, adminRegistrars)
-	registryRegistrar, err := server.NewRegistrar(confRegistry)
-	if err != nil {
-		cleanup4()
-		cleanup3()
-		cleanup2()
-		cleanup()
-		return nil, nil, err
-	}
-	app := newApp(httpServer, grpcServer, healthServer, label, registryRegistrar)
+	grpcServer := server.NewGRPCServer(confServer, logger, grpcFilter, serviceRegistrars, adminRegistrars, node)
+	registryRegistrar := server.NewRegistrar(clientv3Client)
+	app := newApp(httpServer, grpcServer, healthServer, label, registryRegistrar, node, manager)
 	return app, func() {
+		cleanup6()
+		cleanup5()
 		cleanup4()
 		cleanup3()
 		cleanup2()

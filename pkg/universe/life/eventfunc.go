@@ -3,6 +3,7 @@ package life
 import "github.com/go-pantheon/fabrica-util/errors"
 
 type BuiltinEventFuncs struct {
+	custom              *eventFuncMap
 	secondTickFuncs     []func(ctx Context) error
 	minuteTickFuncs     []func(ctx Context) error
 	onCreatedEventFuncs []func(ctx Context) error
@@ -10,7 +11,7 @@ type BuiltinEventFuncs struct {
 }
 
 func newBuiltinEventFuncs() *BuiltinEventFuncs {
-	return &BuiltinEventFuncs{}
+	return &BuiltinEventFuncs{custom: newCustomEventMap()}
 }
 
 func (tf *BuiltinEventFuncs) RegisterSecondTick(f func(ctx Context) error) {
@@ -30,7 +31,7 @@ func (tf *BuiltinEventFuncs) RegisterOnCreatedEvent(f func(ctx Context) error) {
 }
 
 func (tf *BuiltinEventFuncs) RegisterCustomEvent(e WorkerEventType, f eventFunc) {
-	customEventFuncMap.put(e, f)
+	tf.custom.put(e, f)
 }
 
 func (tf *BuiltinEventFuncs) secondTick(wctx Context) (err error) {
