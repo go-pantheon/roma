@@ -2,11 +2,13 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/go-pantheon/fabrica-util/xid"
@@ -53,13 +55,22 @@ func (p *accountPeer) RoundTrip(r *http.Request) (*http.Response, error) {
 	wire, err := protojson.Marshal(p.reply(b))
 	check(p.t, err)
 	resp := &http.Response{StatusCode: 200, Header: make(http.Header), Request: r}
-	switch p.fault {
-	case "redirect":
-		resp.StatusCode = 307
-		resp.Header.Set("Location", "http://elsewhere.invalid/"+marker)
-	case "error body":
-		resp.StatusCode = 400
-		wire = []byte(marker)
+	if p.calls == p.limit {
+		switch p.fault {
+		case "redirect":
+			resp.StatusCode = 307
+			resp.Header.Set("Location", "http://elsewhere.invalid/"+marker)
+		case "error body":
+			resp.StatusCode = 400
+			wire = []byte(marker)
+		case "malformed":
+			wire = []byte(marker)
+		case "lost reply":
+			return nil, errors.New(marker)
+		case "interrupted body":
+			resp.Body = io.NopCloser(io.MultiReader(strings.NewReader(marker), iotest.ErrReader(io.ErrUnexpectedEOF)))
+			return resp, nil
+		}
 	}
 	resp.Body = io.NopCloser(strings.NewReader(string(wire)))
 	return resp, nil
@@ -73,6 +84,7 @@ func (p *accountPeer) reply(b []byte) proto.Message {
 		if protojson.Unmarshal(b, &p.registration) != nil || p.registration.Username == "" || p.registration.Password == "" || p.registration.Color != "blue" {
 			p.t.Fatal("registration")
 		}
+		info.Register = p.fault != "register false"
 		return &account.UsernameRegisterResponse{Info: info}
 	case 2:
 		var login account.UsernameLoginRequest
@@ -85,6 +97,7 @@ func (p *accountPeer) reply(b []byte) proto.Message {
 		if p.fault == "login expired" {
 			info.SessionTimeout = 1
 		}
+		info.Register = p.fault == "login true"
 		return &account.UsernameLoginResponse{Info: info}
 	case 3:
 		var refresh account.RefreshRequest
@@ -118,6 +131,7 @@ func TestAccountChain(t *testing.T) {
 		calls int
 	}{
 		{"", 4}, {"redirect", 1}, {"error body", 1}, {"identity", 2}, {"login expired", 2},
+		{"register false", 1}, {"login true", 2},
 		{"refresh expired", 3}, {"token expired", 4}, {"token session missing", 4},
 	} {
 		t.Run(tc.fault, func(t *testing.T) {
@@ -134,6 +148,45 @@ func TestAccountChain(t *testing.T) {
 			} else if err == nil || strings.Contains(err.Error(), marker) || strings.Contains(err.Error(), p.registration.Password) {
 				t.Fatal("failure missed or sensitive data leaked")
 			}
+			if tc.fault == "register false" || tc.fault == "login true" {
+				failure, ok := errors.AsType[*AccountError](err)
+				if !ok || failure.Step != []string{"register", "login"}[tc.calls-1] || !errors.Is(err, ErrMismatch) {
+					t.Fatal("wrong registration flag must fail at the corresponding step")
+				}
+			}
 		})
+	}
+}
+
+func TestAccountStepFailures(t *testing.T) {
+	t.Parallel()
+	for i, step := range []string{"register", "login", "refresh", "token"} {
+		for _, tc := range []struct {
+			fault string
+			want  error
+		}{
+			{"lost reply", ErrTransport},
+			{"interrupted body", ErrTransport},
+			{"error body", ErrRejected},
+			{"malformed", ErrMismatch},
+		} {
+			t.Run(step+"/"+tc.fault, func(t *testing.T) {
+				t.Parallel()
+				p := &accountPeer{t: t, id: encoded(t, largeUID), fault: tc.fault, limit: i + 1}
+				a, err := register(t.Context(), p, "blue")
+				if a != nil || p.calls != i+1 || !errors.Is(err, tc.want) {
+					t.Fatal("wrong failure classification or request count")
+				}
+				failure, ok := errors.AsType[*AccountError](err)
+				if !ok || failure.Step != step {
+					t.Fatal("missing or incorrect account step")
+				}
+				for _, e := range []error{err, failure.Err} {
+					if strings.Contains(e.Error(), marker) || strings.Contains(e.Error(), p.registration.Password) {
+						t.Fatal("sensitive account error")
+					}
+				}
+			})
+		}
 	}
 }

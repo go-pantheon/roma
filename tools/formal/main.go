@@ -170,6 +170,16 @@ func execute(ctx context.Context, argv []string, input io.ReadCloser, output io.
 	// Interrupt any outstanding checkpoint read on cancellation or timeout.
 	_ = input.Close()
 	r.ElapsedMS = time.Since(start).Milliseconds()
+	return r.write(output, err)
+}
+
+func (r report) write(output io.Writer, err error) int {
+	if failure, ok := errors.AsType[*client.AccountError](err); ok {
+		switch failure.Step {
+		case "register", "login", "refresh", "token":
+			r.Stage += "." + failure.Step
+		}
+	}
 	result, code := outcome(err)
 	r.Result = result
 	if json.NewEncoder(output).Encode(r) != nil && code == 0 {

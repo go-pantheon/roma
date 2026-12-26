@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -30,6 +29,15 @@ type Account struct {
 	expires int64
 }
 
+// AccountError identifies the failed HTTP step without exposing the request or response.
+type AccountError struct {
+	Step string
+	Err  error
+}
+
+func (e *AccountError) Error() string { return "account " + e.Step + " failed" }
+func (e *AccountError) Unwrap() error { return e.Err }
+
 func (a *Account) UID() int64 { return a.uid }
 
 func Register(ctx context.Context, color string) (*Account, error) {
@@ -38,7 +46,13 @@ func Register(ctx context.Context, color string) (*Account, error) {
 	return register(ctx, transport, color)
 }
 
-func register(ctx context.Context, transport http.RoundTripper, color string) (*Account, error) {
+func register(ctx context.Context, transport http.RoundTripper, color string) (_ *Account, err error) {
+	step := "register"
+	defer func() {
+		if err != nil {
+			err = &AccountError{Step: step, Err: err}
+		}
+	}()
 	c := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	var random [20]byte
 	rand.Read(random[:])
@@ -49,29 +63,32 @@ func register(ctx context.Context, transport http.RoundTripper, color string) (*
 	}
 	id := reg.Info.GetAccountId()
 	uid, err := decodeID(id)
-	if err != nil || !validInfo(reg.Info) {
-		return nil, fmt.Errorf("register: %w", ErrMismatch)
+	if err != nil || !reg.Info.GetRegister() || !validInfo(reg.Info) {
+		return nil, ErrMismatch
 	}
+	step = "login"
 	login := new(account.UsernameLoginResponse)
 	if err := post(ctx, c, "username/login", &account.UsernameLoginRequest{Username: name, Password: password, Color: color}, login); err != nil {
 		return nil, err
 	}
-	if login.Info.GetAccountId() != id || !validInfo(login.Info) {
-		return nil, fmt.Errorf("login: %w", ErrMismatch)
+	if login.Info.GetAccountId() != id || login.Info.GetRegister() || !validInfo(login.Info) {
+		return nil, ErrMismatch
 	}
+	step = "refresh"
 	refresh := new(account.RefreshResponse)
 	if err := post(ctx, c, "refresh", &account.RefreshRequest{AccountId: id, Session: login.Info.Session}, refresh); err != nil {
 		return nil, err
 	}
 	if refresh.Session == "" || refresh.SessionTimeout <= time.Now().Unix() {
-		return nil, fmt.Errorf("refresh: %w", ErrMismatch)
+		return nil, ErrMismatch
 	}
+	step = "token"
 	ticket := new(account.TokenResponse)
 	if err := post(ctx, c, "token", &account.TokenRequest{AccountId: id, Session: refresh.Session, Color: color}, ticket); err != nil {
 		return nil, err
 	}
 	if ticket.Token == "" || ticket.Session == "" || min(ticket.TokenTimeout, ticket.SessionTimeout) <= time.Now().Unix() {
-		return nil, fmt.Errorf("token: %w", ErrMismatch)
+		return nil, ErrMismatch
 	}
 	return &Account{uid: uid, ticket: ticket.Token, expires: ticket.TokenTimeout}, nil
 }
@@ -98,9 +115,6 @@ func post(ctx context.Context, c *http.Client, path string, in, out proto.Messag
 	defer func() {
 		if ctx.Err() != nil {
 			err = ctx.Err()
-		}
-		if err != nil {
-			err = fmt.Errorf("%s: %w", path, err)
 		}
 	}()
 	data, err := protojson.Marshal(in)

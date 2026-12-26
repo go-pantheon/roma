@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -104,5 +105,47 @@ func TestExit(t *testing.T) {
 		if code != tc.code || result != tc.result {
 			t.Fatalf("wrong exit %d, %s", code, result)
 		}
+	}
+}
+
+func TestAccountReceipt(t *testing.T) {
+	t.Parallel()
+	for _, actor := range []string{"A.account", "B.account"} {
+		for _, step := range []string{"register", "login", "refresh", "token"} {
+			t.Run(actor+"."+step, func(t *testing.T) {
+				t.Parallel()
+				for _, tc := range []struct {
+					cause  error
+					result string
+					code   int
+				}{
+					{client.ErrTransport, "PENDING", 2},
+					{context.DeadlineExceeded, "PENDING", 2},
+					{client.ErrRejected, "FAIL", 1},
+					{client.ErrMismatch, "FAIL", 1},
+				} {
+					var output bytes.Buffer
+					err := &client.AccountError{Step: step, Err: errors.Join(tc.cause, errors.New("PRIVATE-RESPONSE"))}
+					code := (report{Stage: actor}).write(&output, err)
+					var got report
+					if code != tc.code || json.Unmarshal(output.Bytes(), &got) != nil || got.Result != tc.result ||
+						got.Stage != actor+"."+step || strings.Contains(output.String(), "PRIVATE-RESPONSE") {
+						t.Fatal("wrong or unsanitized account receipt")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestAccountReceiptIgnoresUnrecognizedStep(t *testing.T) {
+	t.Parallel()
+	var output bytes.Buffer
+	err := &client.AccountError{Step: "PRIVATE-RESPONSE", Err: client.ErrTransport}
+	code := (report{Stage: "B.account"}).write(&output, err)
+	var got report
+	if code != 2 || json.Unmarshal(output.Bytes(), &got) != nil || got.Stage != "B.account" ||
+		got.Result != "PENDING" || strings.Contains(output.String(), "PRIVATE-RESPONSE") {
+		t.Fatal("unexpected step exposed in receipt")
 	}
 }
