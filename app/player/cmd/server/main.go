@@ -181,7 +181,13 @@ func main() {
 
 	logger := xlog.Init(bc.Log.Type, bc.Log.Level, bc.Label.Profile, bc.Label.Color, bc.Label.Service, bc.Label.Version, bc.Label.Node)
 
-	app, cleanup, err := initApp(bc.Server, bc.Label, bc.Recharge, &rc, bc.Data, logger, health.NewServer(bc.Server.Health))
+	healthServer, err := admission.NewHealthServer("roma.player.service", bc.Label.Service, bc.Label.Node,
+		bc.Server.GetHealth(), bc.Server.GetHttp().GetAddr(), bc.Server.GetGrpc().GetAddr())
+	if err != nil {
+		panic(err)
+	}
+
+	app, cleanup, err := initApp(bc.Server, bc.Label, bc.Recharge, &rc, bc.Data, logger, healthServer)
 	if err != nil {
 		panic(err)
 	}

@@ -162,7 +162,13 @@ func main() {
 
 	gamedata.Load(gameDataDir)
 
-	app, cleanup, err := initApp(bc.Server, bc.Label, &rc, bc.Data, logger, health.NewServer(bc.Server.Health))
+	healthServer, err := admission.NewHealthServer("roma.room.service", bc.Label.Service, bc.Label.Node,
+		bc.Server.GetHealth(), bc.Server.GetHttp().GetAddr(), bc.Server.GetGrpc().GetAddr())
+	if err != nil {
+		panic(err)
+	}
+
+	app, cleanup, err := initApp(bc.Server, bc.Label, &rc, bc.Data, logger, healthServer)
 	if err != nil {
 		panic(err)
 	}
