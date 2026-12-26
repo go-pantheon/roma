@@ -1,0 +1,58 @@
+package PACKAGE
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"runtime/metrics"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+// Sample within the process so the observer does not need profiling endpoints.
+func sampleUntilStop(t *testing.T, role string) {
+	t.Helper()
+	root, err := os.OpenRoot(".")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, root.Close()) }()
+	f, err := root.OpenFile(role+".ndjson", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, f.Close()) }()
+	out := json.NewEncoder(f)
+	start := time.Now()
+	values := []metrics.Sample{
+		{Name: "/gc/heap/live:bytes"},
+		{Name: "/sched/goroutines:goroutines"},
+		{Name: "/gc/cycles/total:gc-cycles"},
+	}
+	sample := func() {
+		metrics.Read(values)
+		require.NoError(t, out.Encode(map[string]uint64{
+			"elapsed_ns":      uint64(time.Since(start)),
+			"heap_live_bytes": values[0].Value.Uint64(),
+			"goroutines":      values[1].Value.Uint64(),
+			"gc_cycles":       values[2].Value.Uint64(),
+		}))
+	}
+	sample()
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-tick.C:
+			sample()
+		default:
+			_, err := root.Stat(role + ".stop")
+			if err == nil {
+				sample()
+				return
+			}
+			if !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+}
