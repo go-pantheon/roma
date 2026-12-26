@@ -9,6 +9,7 @@
 ```sh
 export PATH="$PWD/.pantheon-tools/bin:$PATH" GOCACHE=/tmp/pantheon-build-501 GOMODCACHE=/tmp/pantheon-modcache GOLANGCI_LINT_CACHE=/tmp/pantheon-lint GOTOOLCHAIN=local GOMAXPROCS=4 GOPROXY=off MISE_LOG_LEVEL=error
 python3 -B roma/tools/d2lab/canary/test_run.py -v
+python3 -B roma/tools/d2lab/canary/test_interrupt.py -v
 python3 -B roma/tools/d2lab/canary/run.py --check
 python3 -B verification/ownership/lab/run.py -- python3 -B roma/tools/d2lab/canary/run.py --short
 python3 -B verification/ownership/lab/run.py -- python3 -B roma/tools/d2lab/canary/run.py
@@ -25,3 +26,7 @@ python3 -B verification/ownership/lab/run.py -- python3 -B roma/tools/d2lab/cana
 - 每档最多 8 路并发给全部 100 键各追加一个唯一申请。逐个核对回复、Runtime 与 primary majority 读取的业务状态、精确令牌和凭据变化。8 秒内推进一版，Redis 目录数为 100。未迁移组在写前保持原激活与原业务值。完整演练共 800 次申请、120 次键迁移，最终每键 v9 且无持有者。
 - 完整演练另用第 101 键。专用子进程确认 v2 后以 37 异常退出，跳过撤租和排空。先确认旧 boot 可见且接管被拒，随后每 250 ms 线性读取租约并检查第 100 键。自然过期观察期要求 10 至 25 秒，至少 30 次邻键对照。B 接管后拒绝旧版本相同的迟到写，继承原申请，再追加一笔，确认 v3 和释放。
 - 任何阶段缺失、业务错误、竞态、超时、跳过、输入变化或回收检查失败均非零退出。Go 测试上限 150 秒。退出时核对 Mongo 临时库、Redis 目录、etcd boot 和 challenge 已清空，外层 lab 负责回收服务。异常中断按 lab README 仅检查与回收本次 ID 的资源。
+
+## 中断
+
+收到 TERM、HUP 或 Ctrl-C 后，演练器在下一处检查点中止。它先终止本次构建或测试的子进程组，等待输出管道关闭，再删除私有构建目录。退出码为 128 加信号编号。外层实验室负责回收本次临时实例。强制结束整个运行器或宿主失电时需单独核对残留。

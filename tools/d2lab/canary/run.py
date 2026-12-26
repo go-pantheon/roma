@@ -7,9 +7,11 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import subprocess as sp
 import sys
 import tempfile
+import time
 
 HERE = Path(__file__).resolve().parent
 ROMA = HERE.parents[2]
@@ -24,6 +26,67 @@ import fixture
 def check(condition, message):
     if not condition:
         raise SystemExit(message)
+
+
+# Defer cancellation until a child is owned or a filesystem operation
+# completes. A second signal must not interrupt cleanup.
+cancel_signal = None
+
+
+def cancel(sig, _frame):
+    global cancel_signal
+    if cancel_signal is None:
+        cancel_signal = sig
+
+
+def checkpoint():
+    if cancel_signal is not None:
+        raise SystemExit(128 + cancel_signal)
+
+
+def terminate_group(proc):
+    # Only the new session created by run_child. The compiler and the
+    # short-lived crash worker can both have a descendant of their own.
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        # Wait for pipe EOF as well as the process. Descendants inherit
+        # the build output pipe, even if the group leader exits first.
+        try:
+            proc.communicate(timeout=2)
+        except sp.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    finally:
+        proc.wait()
+
+
+def run_child(argv, *, timeout=180, check=False, **kwargs):
+    checkpoint()
+    with sp.Popen(argv, start_new_session=True, stdout=sp.PIPE, stderr=sp.STDOUT,
+                  text=True, **kwargs) as proc:
+        end = time.monotonic() + timeout
+        try:
+            while True:
+                checkpoint()
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    raise sp.TimeoutExpired(argv, timeout)
+                try:
+                    stdout, stderr = proc.communicate(timeout=min(0.2, remaining))
+                    break
+                except sp.TimeoutExpired:
+                    continue
+        except BaseException:
+            terminate_group(proc)
+            raise
+    checkpoint()
+    result = sp.CompletedProcess(argv, proc.returncode, stdout, stderr)
+    if check:
+        if stdout:
+            print(stdout, end="", flush=True)
+        result.check_returncode()
+    return result
 
 
 def output(*args):
@@ -64,10 +127,12 @@ def build(tmp, lint):
     src = tmp/"roma"
     src.mkdir()
     for folder in ("app", "pkg", "gen"):
+        checkpoint()
         shutil.copytree(ROMA/folder, src/folder)
     for name in ("go.mod", "go.sum", ".golangci.yml"):
         shutil.copyfile(ROMA/name, src/name)
     for rel, dep in modules():
+        checkpoint()
         shutil.copytree(dep, src/rel, ignore=shutil.ignore_patterns(".git"))
     mapping = {}
     for f in sorted((HERE/"testdata").glob("*.go")):
@@ -79,12 +144,12 @@ def build(tmp, lint):
     binary = tmp/"canary.test"
     env = dict(os.environ, GOWORK="off", GOPROXY="off", GOTOOLCHAIN="local")
     check(not output("gofmt", "-l", *mapping.values()), "gofmt required")
-    sp.run(["go", "test", "-mod=readonly", "-race", "-c", f"-overlay={overlay}",
+    run_child(["go", "test", "-mod=readonly", "-race", "-c", f"-overlay={overlay}",
             "-o", binary, "./"+GATE], env=env, cwd=src, check=True)
     if lint:
         for dest, origin in mapping.items():
             shutil.copyfile(origin, dest)
-        sp.run(["golangci-lint", "run", "--allow-parallel-runners", "./"+GATE,
+        run_child(["golangci-lint", "run", "--allow-parallel-runners", "./"+GATE,
                 "./pkg/ownership"], env=env, cwd=src, check=True)
     return binary
 
@@ -127,8 +192,8 @@ def main():
             env.update(CANARY_VERIFIED=token, CANARY_DB=f"canary_{token}_{secrets.token_hex(6)}",
                        CANARY_MODE="short" if args.short else "full")
             tests.append("TestCanary")
-        result = sp.run([binary, "-test.timeout=150s", "-test.v", "-test.run=^("+"|".join(tests)+")$"],
-                        cwd=tmp, env=env, text=True, stdout=sp.PIPE, stderr=sp.STDOUT, timeout=165)
+        result = run_child([binary, "-test.timeout=150s", "-test.v", "-test.run=^("+"|".join(tests)+")$"],
+                        cwd=tmp, env=env, timeout=165)
         log = result.stdout
         for key in ("D2_REDIS_PASSWORD", "D2_MONGO_URI"):
             if env.get(key):
@@ -147,4 +212,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    signals = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+    previous = {sig: signal.signal(sig, cancel) for sig in signals}
+    try:
+        main()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        checkpoint()
