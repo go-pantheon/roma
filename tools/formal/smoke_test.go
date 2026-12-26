@@ -14,6 +14,7 @@ import (
 
 	msg "github.com/go-pantheon/roma/gen/api/client/message"
 	seq "github.com/go-pantheon/roma/gen/api/client/sequence"
+	"github.com/go-pantheon/roma/tools/formal/client"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -129,6 +130,9 @@ func (a actor) Room(ctx context.Context, id int64, op seq.RoomSeq, in, out proto
 			a.t.Fatal("detail order or body")
 		}
 		a.reads[a.i]++
+		if a.fault == "busy" && a.step == 2 {
+			return client.ErrRejected
+		}
 		if a.fault == "flow budget" && a.step == 2 {
 			time.Sleep(750 * time.Millisecond)
 		}
@@ -142,6 +146,9 @@ func (a actor) Room(ctx context.Context, id int64, op seq.RoomSeq, in, out proto
 		return nil
 	}
 	a.change(op, in, out)
+	if a.fault == "unknown write" && a.step == 2 {
+		return client.ErrOutcomeUnknown
+	}
 	return nil
 }
 
@@ -209,6 +216,7 @@ func TestSmoke(t *testing.T) {
 		last  int
 	}{
 		{"", 5}, {"wrong receipt", 1}, {"no receipt", 1}, {"leak", 2}, {"timeout", 2}, {"flow budget", 2}, {"reject", 3},
+		{"busy", 2}, {"unknown write", 2},
 		{"creator", 3}, {"member", 3}, {"time", 3}, {"invitation", 3}, {"left", 4}, {"tombstone", 5}, {"residual", 5},
 	} {
 		t.Run(tc.fault, func(t *testing.T) {
@@ -240,13 +248,8 @@ func (f *fixture) verify(last int) {
 	if r.Planned != r.OK+r.Rejected+r.Errors+r.Timeout+r.Unsent {
 		t.Fatal("unbalanced receipt")
 	}
-	if (f.fault == "timeout" || f.fault == "flow budget") && (!errors.Is(err, context.DeadlineExceeded) || r.Timeout != 1) {
-		t.Fatal("late success counted")
-	}
-	if f.fault == "reject" && r.Rejected != 1 {
-		t.Fatal("approval rejection misclassified")
-	}
 	if f.fault != "" {
+		f.verifyFailure(r, err)
 		return
 	}
 	if f.lists != 2 || f.acked != 5 || r.Confirmed != 5 || r.Unsent != 0 || r.OK < 21 || r.WaitMS < 6000 {
@@ -262,6 +265,28 @@ func (f *fixture) verify(last int) {
 		t.Fatal("unexpected output")
 	}
 	f.verifyBeats()
+}
+
+func (f *fixture) verifyFailure(r report, err error) {
+	result, code := outcome(err)
+	switch f.fault {
+	case "timeout", "flow budget":
+		if !errors.Is(err, context.DeadlineExceeded) || r.Timeout != 1 {
+			f.t.Fatal("late success counted")
+		}
+	case "reject":
+		if r.Rejected != 1 {
+			f.t.Fatal("approval rejection misclassified")
+		}
+	case "busy":
+		if result != "FAIL" || code != 1 || r.Rejected != 1 || r.Errors != 0 || r.Confirmed != 1 {
+			f.t.Fatal("busy detail should stop as a confirmed rejection")
+		}
+	case "unknown write":
+		if result != "PENDING" || code != 2 || r.Errors != 1 || r.Rejected != 0 || r.Confirmed != 1 {
+			f.t.Fatal("unconfirmed join should stop pending reconciliation")
+		}
+	}
 }
 
 func (f *fixture) verifyBeats() {

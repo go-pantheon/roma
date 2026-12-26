@@ -7,10 +7,12 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -276,7 +278,7 @@ func checkRoomRoutes(t *testing.T, session *Session, p *peer) {
 	if h.Index != 39 || h.RouteId != 0 || h.Mod != int32(mod.ModuleID_Room) || h.Seq != int32(seq.RoomSeq_RoomList) {
 		t.Fatal("list route")
 	}
-	p.send(t, h, &msg.SCRoomList{Code: msg.SCRoomList_Succeeded})
+	p.send(t, &pkt.Packet{Mod: h.Mod, Seq: h.Seq, Index: h.Index, RouteId: 0, Obj: 1}, &msg.SCRoomList{Code: msg.SCRoomList_Succeeded})
 	check(t, <-done)
 	done = async(func() error {
 		return session.Room(t.Context(), math.MaxInt64, seq.RoomSeq_RoomDetail, &msg.CSRoomDetail{RoomId: math.MaxInt64}, new(msg.SCRoomDetail))
@@ -289,4 +291,121 @@ func checkRoomRoutes(t *testing.T, session *Session, p *peer) {
 	h.Obj = math.MaxInt64
 	p.send(t, h, &msg.SCRoomDetail{Code: msg.SCRoomDetail_ErrRoomNotFound})
 	check(t, <-done)
+}
+
+func TestRoomReplyIdentity(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name             string
+		room, route, obj int64
+		want             error
+	}{
+		{"list", 0, 0, 1, nil},
+		{"echoed list object", 0, 0, 0, ErrMismatch},
+		{"foreign list object", 0, 0, 2, ErrMismatch},
+		{"internal list route", 0, 1, 1, ErrMismatch},
+		{"room one", 1, 1, 1, nil},
+		{"list instead of room one", 1, 0, 1, ErrMismatch},
+		{"foreign room object", 72, 72, 1, ErrMismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, p := handshake(t, GateA, "")
+			op := seq.RoomSeq_RoomDetail
+			var in, out proto.Message = &msg.CSRoomDetail{RoomId: tc.room}, new(msg.SCRoomDetail)
+			if tc.room == 0 {
+				op, in, out = seq.RoomSeq_RoomList, new(msg.CSRoomList), new(msg.SCRoomList)
+			}
+			done := async(func() error { return s.Room(t.Context(), tc.room, op, in, out) })
+			q := p.read(t, proto.Clone(in))
+			if q.RouteId != tc.room || q.Mod != int32(mod.ModuleID_Room) || q.Seq != int32(op) {
+				t.Fatal("wrong outgoing request")
+			}
+			p.send(t, &pkt.Packet{Mod: q.Mod, Seq: q.Seq, Index: q.Index, RouteId: tc.route, Obj: tc.obj}, proto.Clone(out))
+			if err := <-done; !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestServerError(t *testing.T) {
+	t.Parallel()
+	const (
+		detail = seq.RoomSeq_RoomDetail
+		create = seq.RoomSeq_CreateRoom
+		list   = seq.RoomSeq_RoomList
+		busy   = "room_read_busy"
+		full   = "room_command_window_full"
+	)
+	for _, tc := range []struct {
+		name   string
+		op     seq.RoomSeq
+		reason string
+		mutate func(*pkt.Packet, *msg.SCServerUnexpectedErr)
+		want   error
+	}{
+		{"busy", detail, busy, nil, ErrRejected},
+		{"read window", detail, "room_read_window_full", nil, ErrRejected},
+		{"command window", create, full, nil, ErrRejected},
+		{"legacy detail", detail, full, nil, ErrRejected},
+		{"unconfirmed write", create, "", nil, ErrOutcomeUnknown},
+		{"private reason", create, "PRIVATE-RESPONSE", nil, ErrOutcomeUnknown},
+		{"read reason on write", create, busy, nil, ErrOutcomeUnknown},
+		{"list system error", list, "", nil, ErrOutcomeUnknown},
+		{"list is not a command window", list, full, nil, ErrOutcomeUnknown},
+		{"list route on system error", list, "", func(h *pkt.Packet, _ *msg.SCServerUnexpectedErr) { h.RouteId = 0 }, ErrMismatch},
+		{"wrong index", detail, busy, func(h *pkt.Packet, _ *msg.SCServerUnexpectedErr) { h.Index++ }, ErrMismatch},
+		{"zero index", detail, busy, func(h *pkt.Packet, _ *msg.SCServerUnexpectedErr) { h.Index = 0 }, ErrMismatch},
+		{"wrong connection", detail, busy, func(h *pkt.Packet, _ *msg.SCServerUnexpectedErr) { h.ConnId++ }, ErrMismatch},
+		{"wrong route", detail, busy, func(h *pkt.Packet, _ *msg.SCServerUnexpectedErr) { h.RouteId++ }, ErrMismatch},
+		{"wrong object", detail, busy, func(h *pkt.Packet, _ *msg.SCServerUnexpectedErr) { h.Obj++ }, ErrMismatch},
+		{"wrong original module", detail, busy, func(_ *pkt.Packet, b *msg.SCServerUnexpectedErr) { b.Mod++ }, ErrMismatch},
+		{"wrong original operation", detail, busy, func(_ *pkt.Packet, b *msg.SCServerUnexpectedErr) { b.Seq++ }, ErrMismatch},
+		{"other system message", detail, busy, func(h *pkt.Packet, _ *msg.SCServerUnexpectedErr) { h.Seq++ }, ErrMismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, p := handshake(t, GateA, "")
+			var route, obj int64 = 72, 72
+			var in, out proto.Message = &msg.CSRoomDetail{RoomId: route}, new(msg.SCRoomDetail)
+			switch tc.op {
+			case create:
+				in, out = &msg.CSCreateRoom{RoomType: 4}, new(msg.SCCreateRoom)
+			case list:
+				route, obj = 0, 1
+				in, out = new(msg.CSRoomList), new(msg.SCRoomList)
+			}
+			done := async(func() error { return s.Room(t.Context(), route, tc.op, in, out) })
+			q := p.read(t, proto.Clone(in))
+			header := &pkt.Packet{Mod: int32(mod.ModuleID_System), Seq: int32(seq.SystemSeq_ServerUnexpectedErr), Index: q.Index, RouteId: obj, Obj: obj, Compress: true}
+			body := &msg.SCServerUnexpectedErr{Mod: q.Mod, Seq: q.Seq, Msg: tc.reason}
+			if tc.mutate != nil {
+				tc.mutate(header, body)
+			}
+			p.send(t, header, body)
+			err := <-done
+			if err == nil || strings.Contains(err.Error(), "PRIVATE-RESPONSE") || s.Pushes() != 0 {
+				t.Fatal("system error lost, leaked or counted as push")
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestPlayerServerError(t *testing.T) {
+	t.Parallel()
+	s, p := handshake(t, GateB, "")
+	done := async(func() error { return s.Heartbeat(t.Context()) })
+	q := p.read(t, new(msg.CSHeartbeat))
+	// Heartbeat and RoomDetail share a sequence number. The module must also match.
+	p.send(t, &pkt.Packet{
+		Mod: int32(mod.ModuleID_System), Seq: int32(seq.SystemSeq_ServerUnexpectedErr),
+		Index: q.Index, RouteId: largeUID, Obj: largeUID,
+	}, &msg.SCServerUnexpectedErr{Mod: q.Mod, Seq: q.Seq, Msg: "room_read_busy"})
+	if err := <-done; !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatal("player failure classified as a room rejection")
+	}
 }

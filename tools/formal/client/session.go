@@ -19,6 +19,9 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// ErrOutcomeUnknown means the server replied but did not confirm execution or rejection.
+var ErrOutcomeUnknown = errors.New("operation outcome unknown")
+
 // A Session owns exactly one connection generation and one outstanding exchange.
 type Session struct {
 	uid         int64
@@ -149,14 +152,47 @@ func (s *Session) receive(ctx context.Context, q *pkt.Packet, out proto.Message)
 			s.pushes.Add(1)
 			continue
 		}
-		if r.Mod != q.Mod || r.Seq != q.Seq || r.Index != q.Index || r.ConnId != q.ConnId || r.RouteId != q.RouteId || r.Obj != q.RouteId {
-			return ErrMismatch
-		}
-		if proto.Unmarshal(r.Data, out) != nil {
-			return ErrMismatch
-		}
-		return nil
+		return decodeReply(q, r, out)
 	}
+}
+
+func decodeReply(q, r *pkt.Packet, out proto.Message) error {
+	obj := q.RouteId
+	if q.Mod == int32(mod.ModuleID_Room) && q.Seq == int32(seq.RoomSeq_RoomList) {
+		obj = 1
+	}
+	if r.Index != q.Index || r.ConnId != q.ConnId || r.Obj != obj {
+		return ErrMismatch
+	}
+	// Janus restores route 0 only for Room.RoomList. System replies keep the tunnel OID.
+	if r.Mod == int32(mod.ModuleID_System) && r.Seq == int32(seq.SystemSeq_ServerUnexpectedErr) {
+		if q.Index <= 0 || r.RouteId != obj {
+			return ErrMismatch
+		}
+		return serverError(q, r.Data)
+	}
+	if r.Mod != q.Mod || r.Seq != q.Seq || r.RouteId != q.RouteId || proto.Unmarshal(r.Data, out) != nil {
+		return ErrMismatch
+	}
+	return nil
+}
+
+func serverError(q *pkt.Packet, data []byte) error {
+	var body msg.SCServerUnexpectedErr
+	if proto.Unmarshal(data, &body) != nil || body.Mod != q.Mod || body.Seq != q.Seq {
+		return ErrMismatch
+	}
+	if q.Mod == int32(mod.ModuleID_Room) && q.Seq != int32(seq.RoomSeq_RoomList) {
+		switch body.Msg {
+		case "room_command_window_full":
+			return ErrRejected
+		case "room_read_window_full", "room_read_busy":
+			if q.Seq == int32(seq.RoomSeq_RoomDetail) {
+				return ErrRejected
+			}
+		}
+	}
+	return ErrOutcomeUnknown
 }
 
 func (s *Session) write(q *pkt.Packet) error {
