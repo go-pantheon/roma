@@ -2,7 +2,9 @@ package mongoschema
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
+	"os"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -18,32 +20,39 @@ func UserIndexes() []mongo.IndexModel {
 
 // Init preflights the target before prepare executes the pending SQL DDL.
 // MongoDB DDL can survive a failure. Nothing here retries or removes it.
-func Init(ctx context.Context, source, database string, prepare func() error) error {
+func Init(ctx context.Context, source, database string, prepare func() error) (Identity, error) {
 	db, err := open(ctx, source, database, Initializer)
 	if err != nil {
-		return err
+		return Identity{}, err
 	}
 	defer disconnect(db)
 	return initialize(ctx, db, prepare)
 }
 
-func initialize(ctx context.Context, db *mongo.Database, prepare func() error) error {
+func initialize(ctx context.Context, db *mongo.Database, prepare func() error) (Identity, error) {
 	names, err := db.ListCollectionNames(ctx, bson.D{})
 	if err != nil || len(names) != 0 {
-		return errors.New("MongoDB initialization requires a verified empty database")
+		return Identity{}, errors.New("MongoDB initialization requires a verified empty database")
 	}
 	if err := prepare(); err != nil {
-		return err
+		return Identity{}, err
 	}
 	for _, name := range []string{"user", "spaces"} {
 		if err := db.CreateCollection(ctx, name); err != nil {
-			return errors.New("MongoDB collection creation unconfirmed")
+			return Identity{}, errors.New("MongoDB collection creation unconfirmed")
 		}
 	}
-	if _, err := db.Collection("user").Indexes().CreateMany(ctx, UserIndexes()); err != nil {
-		return errors.New("MongoDB index creation unconfirmed")
+	original, err := readIDs(ctx, db)
+	if err != nil {
+		return Identity{}, err
 	}
-	return check(ctx, db)
+	if _, err := db.Collection("user").Indexes().CreateMany(ctx, UserIndexes()); err != nil {
+		return Identity{}, errors.New("MongoDB index creation unconfirmed")
+	}
+	if err := check(ctx, db, original); err != nil {
+		return Identity{}, err
+	}
+	return original, nil
 }
 
 func validIndex(index bson.Raw, field string, unique bool) bool {
@@ -94,44 +103,86 @@ func validIndexes(collection string, indexes []bson.Raw) bool {
 	return len(want) == 0
 }
 
-// identity changes even if a dropped collection is recreated with identical indexes.
-type identity struct {
+// Identity preserves the MongoDB subtype-4 UUID bytes in wire order.
+type Identity struct {
 	User, Spaces [16]byte
 }
 
-func readIDs(ctx context.Context, db *mongo.Database) (identity, error) {
-	specs, err := db.ListCollectionSpecifications(ctx, bson.D{})
-	if err != nil {
-		return identity{}, errors.New("MongoDB collection inspection failed")
-	}
-	return collectionIDs(specs)
+func (id Identity) Valid() bool {
+	return id.User != [16]byte{} && id.Spaces != [16]byte{} && id.User != id.Spaces
 }
 
-func collectionIDs(specs []mongo.CollectionSpecification) (identity, error) {
-	invalid := errors.New("unexpected MongoDB collections or options")
-	var id identity
-	want := map[string]*[16]byte{"user": &id.User, "spaces": &id.Spaces}
-	for _, spec := range specs {
-		dst := want[spec.Name]
-		opts, err := spec.Options.Elements()
-		if dst == nil || spec.Type != "collection" || spec.ReadOnly || err != nil || len(opts) != 0 ||
-			spec.UUID == nil || spec.UUID.Subtype != 4 || len(spec.UUID.Data) != 16 {
-			return identity{}, invalid
+// Expected reads the immutable deployment declaration, never the live database.
+func Expected() (Identity, error) {
+	var id Identity
+	decode := func(key string, dst *[16]byte) bool {
+		value := os.Getenv(key)
+		if len(value) != 32 {
+			return false
 		}
-		copy(dst[:], spec.UUID.Data)
-		delete(want, spec.Name)
+		_, err := hex.Decode(dst[:], []byte(value))
+		return err == nil && hex.EncodeToString(dst[:]) == value
 	}
-	if len(want) != 0 || id.User == id.Spaces {
-		return identity{}, invalid
+	if !decode("PANTHEON_USER_UUID", &id.User) || !decode("PANTHEON_SPACES_UUID", &id.Spaces) || !id.Valid() {
+		return Identity{}, errors.New("invalid MongoDB collection identity declaration")
 	}
 	return id, nil
 }
 
-func check(ctx context.Context, db *mongo.Database) error {
-	before, err := readIDs(ctx, db)
-	if err != nil {
-		return err
+// CollectionUUID returns the unique named collection in one listCollections snapshot.
+func CollectionUUID(specs []mongo.CollectionSpecification, name string) ([16]byte, error) {
+	var id [16]byte
+	invalid := errors.New("unexpected MongoDB collection identity")
+	for _, spec := range specs {
+		if spec.Name != name {
+			continue
+		}
+		if id != [16]byte{} || spec.Type != "collection" || spec.ReadOnly ||
+			spec.UUID == nil || spec.UUID.Subtype != 4 || len(spec.UUID.Data) != 16 {
+			return [16]byte{}, invalid
+		}
+		id = [16]byte(spec.UUID.Data)
+		if id == [16]byte{} {
+			return id, invalid
+		}
 	}
+	if id == [16]byte{} {
+		return id, invalid
+	}
+	return id, nil
+}
+
+func readIDs(ctx context.Context, db *mongo.Database) (Identity, error) {
+	specs, err := db.ListCollectionSpecifications(ctx, bson.D{})
+	if err != nil {
+		return Identity{}, errors.New("MongoDB collection inspection failed")
+	}
+	return collectionIDs(specs)
+}
+
+func collectionIDs(specs []mongo.CollectionSpecification) (Identity, error) {
+	invalid := errors.New("unexpected MongoDB collections or options")
+	if len(specs) != 2 {
+		return Identity{}, invalid
+	}
+	for _, spec := range specs {
+		opts, err := spec.Options.Elements()
+		if err != nil || len(opts) != 0 {
+			return Identity{}, invalid
+		}
+	}
+	user, err := CollectionUUID(specs, "user")
+	if err != nil {
+		return Identity{}, err
+	}
+	spaces, err := CollectionUUID(specs, "spaces")
+	if err != nil || user == spaces {
+		return Identity{}, invalid
+	}
+	return Identity{User: user, Spaces: spaces}, nil
+}
+
+func check(ctx context.Context, db *mongo.Database, want Identity) error {
 	for _, name := range []string{"user", "spaces"} {
 		cursor, err := db.Collection(name).Indexes().List(ctx)
 		if err != nil {
@@ -143,17 +194,29 @@ func check(ctx context.Context, db *mongo.Database) error {
 		}
 	}
 	after, err := readIDs(ctx, db)
-	if err != nil || before != after {
+	if err != nil || want != after {
 		return errors.New("MongoDB collection identity changed or unconfirmed")
 	}
 	return nil
 }
 
 func Verify(ctx context.Context, source, database string) error {
+	want, err := Expected()
+	if err != nil {
+		return err
+	}
 	db, err := open(ctx, source, database, Runtime)
 	if err != nil {
 		return err
 	}
 	defer disconnect(db)
-	return check(ctx, db)
+	return verify(ctx, db, want)
+}
+
+func verify(ctx context.Context, db *mongo.Database, want Identity) error {
+	before, err := readIDs(ctx, db)
+	if err != nil || before != want {
+		return errors.New("MongoDB collection identity mismatch")
+	}
+	return check(ctx, db, want)
 }

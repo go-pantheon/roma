@@ -48,49 +48,63 @@ func collections(id byte) bson.D {
 
 func TestVerifyCommands(t *testing.T) {
 	t.Parallel()
+	want := Identity{User: [16]byte{1}, Spaces: [16]byte{2}}
 	pk := rawIndex(t, "_id_", "_id")
 	user := cursor("user", pk, rawIndex(t, "id_1", "id", bson.E{Key: "unique", Value: true}), rawIndex(t, "sid_1", "sid"))
 	spaces := cursor("spaces", pk)
 	var read []string
 	db := mockDB(t, &read, collections(1), user, spaces, collections(1))
-	require.NoError(t, check(t.Context(), db))
+	require.NoError(t, verify(t.Context(), db, want))
 	require.Equal(t, []string{"listCollections", "listIndexes", "listIndexes", "listCollections"}, read)
 	var changed []string
 	db = mockDB(t, &changed, collections(1), user, spaces, collections(3))
-	require.Error(t, check(t.Context(), db))
+	require.Error(t, verify(t.Context(), db, want))
 	require.Equal(t, read, changed)
 	var missing []string
 	db = mockDB(t, &missing, cursor("$cmd.listCollections"))
-	require.Error(t, check(t.Context(), db))
+	require.Error(t, verify(t.Context(), db, want))
 	require.Equal(t, []string{"listCollections"}, missing)
+	var replaced []string
+	db = mockDB(t, &replaced, collections(3), user, spaces, collections(3))
+	require.Error(t, verify(t.Context(), db, want))
+	require.Equal(t, []string{"listCollections"}, replaced)
 	var writes []string
 	ok := bson.D{{Key: "ok", Value: 1}}
-	db = mockDB(t, &writes, cursor("$cmd.listCollections"), ok, ok, ok, collections(1), user, spaces, collections(1))
-	require.NoError(t, initialize(t.Context(), db, func() error {
+	db = mockDB(t, &writes, cursor("$cmd.listCollections"), ok, ok, collections(1), ok, user, spaces, collections(1))
+	ids, err := initialize(t.Context(), db, func() error {
 		writes = append(writes, "PG")
 		return nil
-	}))
-	require.Equal(t, append([]string{"listCollections", "PG", "create", "create", "createIndexes"}, read...), writes)
+	})
+	require.NoError(t, err)
+	require.Equal(t, want, ids)
+	require.Equal(t, append([]string{"listCollections", "PG", "create", "create", "listCollections", "createIndexes"}, read[1:]...), writes)
+	var swapped []string
+	db = mockDB(t, &swapped, cursor("$cmd.listCollections"), ok, ok, collections(1), ok, user, spaces, collections(3))
+	ids, err = initialize(t.Context(), db, func() error { return nil })
+	require.Error(t, err)
+	require.Zero(t, ids)
 }
 
 func TestInitializationStops(t *testing.T) {
 	t.Parallel()
 	var commands []string
 	db := mockDB(t, &commands, collections(1))
-	require.Error(t, initialize(t.Context(), db, func() error {
+	_, err := initialize(t.Context(), db, func() error {
 		t.Fatal("SQL DDL before confirming fresh MongoDB")
 		return nil
-	}))
+	})
+	require.Error(t, err)
 	require.Equal(t, []string{"listCollections"}, commands)
 	var refused []string
 	db = mockDB(t, &refused, cursor("$cmd.listCollections"))
 	failure := errors.New("SQL precondition failed")
-	require.ErrorIs(t, initialize(t.Context(), db, func() error { return failure }), failure)
+	_, err = initialize(t.Context(), db, func() error { return failure })
+	require.ErrorIs(t, err, failure)
 	require.Equal(t, []string{"listCollections"}, refused)
 	var partial []string
 	db = mockDB(t, &partial, cursor("$cmd.listCollections"), bson.D{{Key: "ok", Value: 1}},
 		bson.D{{Key: "ok", Value: 0}, {Key: "errmsg", Value: "private server detail"}})
-	err := initialize(t.Context(), db, func() error { return nil })
+	_, err = initialize(t.Context(), db, func() error { return nil })
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "private")
 	require.Equal(t, []string{"listCollections", "create", "create"}, partial)
@@ -126,4 +140,24 @@ func TestEffectivePrivileges(t *testing.T) {
 	require.False(t, allowed(Runtime, "pantheon", run))
 	require.False(t, allowed(Runtime, "admin", run[:3]))
 	require.False(t, allowed(Runtime, "admin", []string{"find", "insert", "update", "listIndexes", "createIndex"}))
+}
+
+func TestExpectedFromDeployment(t *testing.T) {
+	const user = "00112233445566778899aabbccddeeff"
+	const spaces = "98000000000000000000000000000002"
+	t.Setenv("PANTHEON_USER_UUID", user)
+	t.Setenv("PANTHEON_SPACES_UUID", spaces)
+	got, err := Expected()
+	require.NoError(t, err)
+	require.Equal(t, [16]byte{0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187, 204, 221, 238, 255}, got.User)
+	require.Equal(t, [16]byte{0x98, 15: 2}, got.Spaces)
+	for _, invalid := range []string{"", "00000000000000000000000000000000", user[:30], user + "00",
+		"00112233445566778899AABBCCDDEEFF", "00112233445566778899aabbccddeezz", "00112233-4455-6677-8899-aabbccddeeff", spaces} {
+		t.Setenv("PANTHEON_USER_UUID", invalid)
+		_, err = Expected()
+		require.Error(t, err)
+	}
+	t.Setenv("PANTHEON_USER_UUID", user)
+	t.Setenv("PANTHEON_SPACES_UUID", "")
+	require.ErrorContains(t, Verify(t.Context(), "", ""), "identity declaration")
 }

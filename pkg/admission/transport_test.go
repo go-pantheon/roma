@@ -60,12 +60,14 @@ func TestHealthAndInFlight(t *testing.T) {
 
 type fakeStream struct {
 	grpc.ServerStream
-	ctx  context.Context
-	recv func()
+	ctx     context.Context
+	recv    func()
+	trailer metadata.MD
 }
 
-func (s *fakeStream) Context() context.Context { return s.ctx }
-func (s *fakeStream) RecvMsg(any) error        { s.recv(); return nil }
+func (s *fakeStream) Context() context.Context  { return s.ctx }
+func (s *fakeStream) RecvMsg(any) error         { s.recv(); return nil }
+func (s *fakeStream) SetTrailer(md metadata.MD) { s.trailer = metadata.Join(s.trailer, md) }
 
 func TestTunnelBoundary(t *testing.T) {
 	t.Parallel()
@@ -87,13 +89,30 @@ func TestTunnelBoundary(t *testing.T) {
 		require.Equal(t, codes.Unavailable, status.Code(err))
 		require.Equal(t, "drained", g.Status().State)
 		require.Equal(t, codes.Unavailable, status.Code(g.Stream(nil, ss, info, unexpected)))
+		require.Empty(t, ss.trailer)
 		ss.ctx = metadata.NewIncomingContext(t.Context(), metadata.Pairs("pantheon-probe", "nonce"))
 		require.NoError(t, g.Stream(nil, ss, info, func(_ any, stream grpc.ServerStream) error {
 			require.Same(t, ss, stream)
 			require.Zero(t, g.Status().Connections)
 			return nil
 		}))
+		require.Equal(t, []string{"closed"}, ss.trailer.Get("pantheon-admission"))
 	}
+}
+
+func TestDrainDuringProbe(t *testing.T) {
+	t.Parallel()
+	g := New(new(testNode))
+	g.refresh(true, time.Now())
+	ss := &fakeStream{ctx: metadata.NewIncomingContext(t.Context(), metadata.Pairs("pantheon-probe", "nonce"))}
+	info := &grpc.StreamServerInfo{FullMethod: room.TunnelService_Tunnel_FullMethodName}
+	err := g.Stream(nil, ss, info, func(any, grpc.ServerStream) error {
+		require.True(t, g.Ready())
+		g.BeginDrain()
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"closed"}, ss.trailer.Get("pantheon-admission"))
 }
 
 func TestDrainVersusRefresh(t *testing.T) {

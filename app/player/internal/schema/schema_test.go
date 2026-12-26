@@ -47,3 +47,15 @@ func TestRepositoriesDoNotInstallSchema(t *testing.T) {
 	_, err = user.NewUserMongoRepo(client.Database("pantheon"), nil, db)
 	require.NoError(t, err)
 }
+
+func TestInitRequiresRunID(t *testing.T) {
+	t.Setenv("PANTHEON_SCHEMA_MODE", "init")
+	for _, bad := range []string{"", "0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef0123456789abcde", " 0123456789abcdef0123456789abcdef"} {
+		t.Setenv("PANTHEON_RUN_ID", bad)
+		require.ErrorContains(t, Init(t.Context(), nil), "schema batch")
+	}
+	t.Setenv("PANTHEON_RUN_ID", "0123456789abcdef0123456789abcdef")
+	require.ErrorContains(t, Init(t.Context(), nil), "PostgreSQL target")
+	t.Setenv("PANTHEON_SCHEMA_MODE", "verify")
+	require.ErrorContains(t, Init(t.Context(), nil), "explicit")
+}

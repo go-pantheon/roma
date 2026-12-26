@@ -42,7 +42,16 @@ func (g *Gate) Stream(srv any, stream grpc.ServerStream, info *grpc.StreamServer
 	case player.TunnelService_Tunnel_FullMethodName, room.TunnelService_Tunnel_FullMethodName:
 		// Both handlers consume marked streams exclusively through ownership.TunnelProbe.
 		if len(metadata.ValueFromIncomingContext(stream.Context(), "pantheon-probe")) != 0 {
-			return next(srv, stream)
+			if err := next(srv, stream); err != nil {
+				return err
+			}
+			// Sample after the challenge. Draining may have begun during the exchange.
+			value := "closed"
+			if snapshot := g.Status(); snapshot.State == "ready" {
+				value = snapshot.ID
+			}
+			stream.SetTrailer(metadata.Pairs("pantheon-admission", value))
+			return nil
 		}
 	default:
 		return next(srv, stream)

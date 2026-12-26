@@ -29,7 +29,7 @@ func NewEtcd(conf *conf.Registry) (*etcdclient.Client, func(), error) {
 }
 
 func NewNode(client *etcdclient.Client, label *conf.Label, _ placement.Shard, _ admission.Probe) (ownership.Node, func(), error) {
-	return placement.Start(client, label)
+	return ownership.StartForSlot(client, label.Profile, label.Service, label.Color, label.Node)
 }
 
 func NewDependencies(db *mongo.Database, cache redis.UniversalClient) (admission.Probe, error) {

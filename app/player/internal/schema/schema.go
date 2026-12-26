@@ -34,7 +34,8 @@ func Init(ctx context.Context, c *conf.Data) error {
 	if os.Getenv("PANTHEON_SCHEMA_MODE") != "init" {
 		return errors.New("explicit Player schema initialization required")
 	}
-	return postgres(ctx, c.GetPostgresql(), initUser, func(ctx context.Context, tx pgx.Tx) error {
+	batch := os.Getenv("PANTHEON_RUN_ID")
+	return initPlayer(ctx, c.GetPostgresql(), batch, func(ctx context.Context, tx pgx.Tx) (mongoschema.Identity, error) {
 		m := c.GetMongo()
 		return mongoschema.Init(ctx, m.GetSource(), m.GetDatabase(), func() error {
 			return createPlayer(ctx, tx)
@@ -64,11 +65,7 @@ func postgres(ctx context.Context, c *conf.Data_Postgresql, role string, work fu
 	if err != nil {
 		return errors.New("player PostgreSQL connection failed")
 	}
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = conn.Close(cleanup)
-	}()
+	defer closePostgres(conn)
 
 	opts := pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
 	if role == initUser {
@@ -93,4 +90,10 @@ func postgres(ctx context.Context, c *conf.Data_Postgresql, role string, work fu
 		return errors.New("player schema transaction outcome unconfirmed")
 	}
 	return nil
+}
+
+func closePostgres(conn *pgx.Conn) {
+	cleanup, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = conn.Close(cleanup)
 }

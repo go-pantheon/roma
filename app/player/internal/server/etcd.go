@@ -27,7 +27,7 @@ func NewEtcdClient(c *conf.Registry) (*clientv3.Client, func(), error) {
 }
 
 func NewNode(client *clientv3.Client, label *conf.Label, _ admission.Probe) (ownership.Node, func(), error) {
-	return ownership.Start(client, label.Profile, label.Service, label.Color)
+	return ownership.StartForSlot(client, label.Profile, label.Service, label.Color, label.Node)
 }
 
 func NewDependencies(db *mongo.Database, cache redis.UniversalClient, postgres *pg.DB) (admission.Probe, error) {
