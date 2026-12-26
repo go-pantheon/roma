@@ -1,4 +1,4 @@
-// Package client connects to the three fixed P10 exercise endpoints.
+// Package client connects to the fixed P10 account and gate endpoints.
 package client
 
 import (
@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"regexp"
 	"time"
 
 	"github.com/go-pantheon/fabrica-util/xid"
@@ -40,23 +41,40 @@ func (e *AccountError) Unwrap() error { return e.Err }
 
 func (a *Account) UID() int64 { return a.uid }
 
-func Register(ctx context.Context, color string) (*Account, error) {
-	transport := &http.Transport{DisableCompression: true}
-	defer transport.CloseIdleConnections()
-	return register(ctx, transport, color)
+func randomName() string {
+	var random [7]byte
+	rand.Read(random[:])
+	return "p" + hex.EncodeToString(random[:])
 }
 
-func register(ctx context.Context, transport http.RoundTripper, color string) (_ *Account, err error) {
+func Register(ctx context.Context, color string) (*Account, error) {
+	return RegisterNamed(ctx, color, randomName())
+}
+
+var isolatedName = regexp.MustCompile(`^p[0-9a-f]{14}$`)
+
+// RegisterNamed creates a fresh account for a fixed logical identity. Only
+// the name is reproducible across independent runs, never the password.
+func RegisterNamed(ctx context.Context, color, name string) (*Account, error) {
+	transport := &http.Transport{DisableCompression: true}
+	defer transport.CloseIdleConnections()
+	return register(ctx, transport, color, name)
+}
+
+func register(ctx context.Context, transport http.RoundTripper, color, name string) (_ *Account, err error) {
 	step := "register"
 	defer func() {
 		if err != nil {
 			err = &AccountError{Step: step, Err: err}
 		}
 	}()
+	if !isolatedName.MatchString(name) {
+		return nil, ErrMismatch
+	}
 	c := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	var random [20]byte
+	var random [13]byte
 	rand.Read(random[:])
-	name, password := "p"+hex.EncodeToString(random[:7]), hex.EncodeToString(random[7:])
+	password := hex.EncodeToString(random[:])
 	reg := new(account.UsernameRegisterResponse)
 	if err := post(ctx, c, "username/register", &account.UsernameRegisterRequest{Username: name, Password: password, Color: color}, reg); err != nil {
 		return nil, err

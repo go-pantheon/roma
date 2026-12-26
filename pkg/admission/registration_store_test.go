@@ -16,12 +16,14 @@ import (
 // the store only while all background activity is blocked in synctest.Wait.
 type registryStore struct {
 	pb.KVClient
+	pb.LeaseClient
 	clientv3.Lease
 	client              *clientv3.Client
 	mu                  sync.Mutex
 	rows                map[string]*mvccpb.KeyValue
 	leases              map[int64]bool
 	renewals            map[int64]int
+	revokes             map[int64]int
 	next, writes, ttl   int64
 	cluster             uint64
 	renewErr, revokeErr error
@@ -33,7 +35,7 @@ func newRegistryStore(t *testing.T) *registryStore {
 	t.Helper()
 	c := clientv3.NewCtxClient(t.Context())
 	store := &registryStore{client: c, cluster: 23, ttl: 15, rows: make(map[string]*mvccpb.KeyValue),
-		leases: make(map[int64]bool), renewals: make(map[int64]int)}
+		leases: make(map[int64]bool), renewals: make(map[int64]int), revokes: make(map[int64]int)}
 	c.KV, c.Lease = clientv3.NewKVFromKVClient(store, c), store
 	return store
 }
@@ -59,6 +61,7 @@ func (s *registryStore) Grant(_ context.Context, ttl int64) (*clientv3.LeaseGran
 func (s *registryStore) Revoke(_ context.Context, id clientv3.LeaseID) (*clientv3.LeaseRevokeResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.revokes[int64(id)]++
 	if s.revokeErr != nil {
 		return nil, s.revokeErr
 	}
@@ -72,6 +75,11 @@ func (s *registryStore) Revoke(_ context.Context, id clientv3.LeaseID) (*clientv
 		}
 	}
 	return &clientv3.LeaseRevokeResponse{Header: s.header()}, nil
+}
+
+func (s *registryStore) LeaseRevoke(ctx context.Context, req *pb.LeaseRevokeRequest, _ ...grpc.CallOption) (*pb.LeaseRevokeResponse, error) {
+	resp, err := s.Revoke(ctx, clientv3.LeaseID(req.ID))
+	return (*pb.LeaseRevokeResponse)(resp), err
 }
 
 func (s *registryStore) KeepAliveOnce(_ context.Context, id clientv3.LeaseID) (*clientv3.LeaseKeepAliveResponse, error) {

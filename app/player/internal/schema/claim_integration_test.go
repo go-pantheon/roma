@@ -6,7 +6,11 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-pantheon/roma/app/player/internal/conf"
 	"github.com/go-pantheon/roma/pkg/data/mongoschema"
@@ -69,6 +73,83 @@ var originalIDs = mongoschema.Identity{User: [16]byte{0x01, 1: 0x2a, 15: 0xfe}, 
 
 func installFixture(ctx context.Context, tx pgx.Tx) (mongoschema.Identity, error) {
 	return originalIDs, createPlayer(ctx, tx)
+}
+
+func TestClaimBackendSwitch(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	first, second := newClaimFixture(t), newClaimFixture(t)
+	require.Equal(t, first.oid, second.oid)
+	for _, f := range []*claimFixture{first, second} {
+		f.accountStep(t, false)
+		f.accountStep(t, true)
+	}
+
+	// Keep the business session open while the same Unix endpoint starts
+	// routing new connections to another independently authorized cluster.
+	endpoint := filepath.Join(t.TempDir(), "pg")
+	host := first.business.Config().Host
+	require.NoError(t, os.Symlink(host, endpoint))
+	cfg := &conf.Data_Postgresql{Database: "pantheon", Source: strings.Replace(first.cfg.Source, host, endpoint, 1)}
+	claim := playerClaim{batch: testBatch}
+	err := postgres(ctx, cfg, initUser, func(ctx context.Context, tx pgx.Tx) error {
+		require.NoError(t, os.Remove(endpoint))
+		require.NoError(t, os.Symlink(second.admin.Config().Host, endpoint))
+		err := claim.acquire(ctx, tx)
+		require.NotNil(t, claim.admin)
+		defer closePostgres(claim.admin)
+		business, control := tx.Conn().PgConn(), claim.admin.PgConn()
+		require.Equal(t, business.Conn().RemoteAddr().String(), control.Conn().RemoteAddr().String())
+		var switched bool
+		require.NoError(t, second.admin.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid=$1)
+			AND NOT EXISTS (SELECT FROM pg_stat_activity WHERE pid=$2)`, control.PID(), business.PID()).Scan(&switched))
+		require.True(t, switched)
+		return err
+	})
+	require.ErrorContains(t, err, "claim denied")
+	for _, f := range []*claimFixture{first, second} {
+		var unclaimed bool
+		require.NoError(t, f.admin.QueryRow(ctx, `SELECT NOT EXISTS (SELECT FROM schema_claim WHERE purpose='player')`).Scan(&unclaimed))
+		require.True(t, unclaimed)
+	}
+}
+
+func TestClaimBackendIdentity(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newClaimFixture(t)
+	f.accountStep(t, false)
+	f.accountStep(t, true)
+	business, err := pgx.Connect(ctx, f.cfg.Source)
+	require.NoError(t, err)
+	defer closePostgres(business)
+
+	start := func(conn *pgx.Conn) time.Time {
+		t.Helper()
+		var started time.Time
+		require.NoError(t, f.account.QueryRow(ctx, "SELECT backend_start FROM pg_stat_activity WHERE pid=$1",
+			conn.PgConn().PID()).Scan(&started))
+		return started
+	}
+	reject := func(pid uint32, started time.Time) {
+		t.Helper()
+		var granted bool
+		err := f.account.QueryRow(ctx, claimPlayerSQL, testBatch, f.oid, pid, started).Scan(&granted)
+		require.ErrorIs(t, err, pgx.ErrNoRows)
+	}
+	reject(0, start(business))
+	reject(business.PgConn().PID(), start(business).Add(time.Microsecond))
+	reject(f.account.PgConn().PID(), start(f.account)) // Right role, wrong database.
+
+	// Make the other role's backend_start visible so only its role differs.
+	_, err = f.admin.Exec(ctx, "GRANT pg_read_all_stats TO pantheon_init")
+	require.NoError(t, err)
+	reject(f.business.PgConn().PID(), start(f.business))
+	_, err = f.admin.Exec(ctx, "REVOKE pg_read_all_stats FROM pantheon_init")
+	require.NoError(t, err)
+
+	// No failed match consumed this batch. Use the normal Job grants again.
+	require.NoError(t, initPlayer(ctx, f.cfg, testBatch, installFixture))
 }
 
 func TestClaimAndComplete(t *testing.T) {

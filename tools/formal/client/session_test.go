@@ -13,7 +13,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	tcpframe "github.com/go-pantheon/fabrica-net/tcp/frame"
@@ -40,6 +42,35 @@ func check(t *testing.T, err error) {
 type peer struct {
 	frames xnet.Codec
 	key    xnet.Cryptor
+	server net.Conn
+	client *observedConn
+}
+
+type observedConn struct {
+	net.Conn
+	closes atomic.Int32
+	writes atomic.Int32
+}
+
+func (c *observedConn) Close() error {
+	c.closes.Add(1)
+	return c.Conn.Close()
+}
+
+func (c *observedConn) Write(b []byte) (int, error) {
+	c.writes.Add(1)
+	return c.Conn.Write(b)
+}
+
+func (p *peer) checkClosed(t *testing.T, s *Session) {
+	t.Helper()
+	if p.client.closes.Load() != 1 {
+		t.Fatal("failed exchange did not close the connection exactly once")
+	}
+	writes := p.client.writes.Load()
+	if s.Heartbeat(t.Context()) == nil || p.client.writes.Load() != writes || p.client.closes.Load() != 1 {
+		t.Fatal("closed session allowed further traffic or repeated close")
+	}
 }
 
 func (p *peer) read(t *testing.T, body proto.Message) *pkt.Packet {
@@ -99,13 +130,13 @@ func (w upgradeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return w.conn, w.buffer, nil
 }
 
-func upgrade(t *testing.T, conn net.Conn) xnet.Codec {
+func upgrade(t *testing.T, conn net.Conn, slot string) xnet.Codec {
 	t.Helper()
 	rw := bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn))
 	req, err := http.ReadRequest(rw.Reader)
 	check(t, err)
 	check(t, req.Body.Close())
-	if req.Host != "gate-b:7002" || req.RequestURI != "/ws" || len(req.Header.Values("Origin")) != 1 {
+	if req.Host != slot+":7002" || req.RequestURI != "/ws" || len(req.Header.Values("Origin")) != 1 {
 		t.Fatal("wrong WebSocket endpoint or Origin count")
 	}
 	u := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool {
@@ -116,8 +147,19 @@ func upgrade(t *testing.T, conn net.Conn) xnet.Codec {
 	return wsframe.New(wsconn.NewWebSocketConn(sock))
 }
 
-// Only the socket is substituted. Neither gateway uses a listener or DNS.
 func handshake(t *testing.T, gate Gate, fault string) (*Session, *peer) {
+	t.Helper()
+	slot, protocol := "gate-a", "tcp"
+	if gate == GateB {
+		slot, protocol = "gate-b", "ws"
+	}
+	return handshakeWith(t, slot, protocol, fault, func(a *Account, keys *Credentials, dial dialFunc) (*Session, error) {
+		return connect(t.Context(), gate, a, keys, 7, dial)
+	})
+}
+
+// Only the socket is substituted. No listener or DNS is needed.
+func handshakeWith(t *testing.T, slot, protocol, fault string, start func(*Account, *Credentials, dialFunc) (*Session, error)) (*Session, *peer) {
 	t.Helper()
 	c, s := net.Pipe()
 	t.Cleanup(func() { check(t, c.Close()); check(t, s.Close()) })
@@ -127,22 +169,23 @@ func handshake(t *testing.T, gate Gate, fault string) (*Session, *peer) {
 	server, signer, err := ed25519.GenerateKey(rand.Reader)
 	check(t, err)
 	var session *Session
+	client := &observedConn{Conn: c}
 	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		deadline, ok := ctx.Deadline()
-		if !ok || time.Until(deadline) > time.Second || network != "tcp" || addr != map[Gate]string{GateA: "gate-a:7001", GateB: "gate-b:7002"}[gate] {
+		if !ok || time.Until(deadline) > time.Second || network != "tcp" || addr != slot+map[string]string{"tcp": ":7001", "ws": ":7002"}[protocol] {
 			t.Error("gate target or connection budget changed")
 		}
-		return c, nil
+		return client, nil
 	}
 	account := &Account{uid: largeUID, ticket: "ticket", expires: time.Now().Unix() + 60}
 	done := async(func() error {
 		var connectErr error
-		session, connectErr = connect(t.Context(), gate, account, &Credentials{client: priv, server: server}, 7, dial)
+		session, connectErr = start(account, &Credentials{client: priv, server: server}, dial)
 		return connectErr
 	})
-	p := new(peer)
-	if gate == GateB {
-		p.frames = upgrade(t, s)
+	p := &peer{server: s, client: client}
+	if protocol == "ws" {
+		p.frames = upgrade(t, s, slot)
 	} else {
 		p.frames = tcpframe.New(s)
 	}
@@ -168,8 +211,8 @@ func handshake(t *testing.T, gate Gate, fault string) (*Session, *peer) {
 	p.send(t, &pkt.Packet{Mod: h.Mod, Seq: h.Seq}, out)
 	err = <-done
 	if fault != "" {
-		if err == nil {
-			t.Fatal("bad handshake admitted")
+		if !errors.Is(err, ErrMismatch) || session != nil || client.closes.Load() != 1 {
+			t.Fatal("bad handshake admitted, misclassified or left open")
 		}
 		return nil, nil
 	}
@@ -208,6 +251,11 @@ func TestSession(t *testing.T) {
 func checkLogin(t *testing.T, gate Gate, fault string) {
 	t.Helper()
 	session, p := handshake(t, gate, "")
+	checkLoginOn(t, session, p, fault)
+}
+
+func checkLoginOn(t *testing.T, session *Session, p *peer, fault string) {
+	t.Helper()
 	done := async(func() error { return session.Login(t.Context(), false) })
 	login := new(msg.CSLogin)
 	h := p.read(t, login)
@@ -240,28 +288,29 @@ func checkLogin(t *testing.T, gate Gate, fault string) {
 	p.send(t, h, &msg.SCLogin{Code: msg.SCLogin_Succeeded, User: user})
 	err := <-done
 	if fault != "" {
-		if err == nil {
+		if !errors.Is(err, ErrMismatch) {
 			t.Fatal("accepted incorrect reply")
 		}
+		p.checkClosed(t, session)
 		return
 	}
 	check(t, err)
 	if session.Pushes() != 1 {
 		t.Fatal("push not counted")
 	}
-	checkHeartbeat(t, session, p)
+	checkHeartbeat(t, session, p, 38)
 	checkRoomRoutes(t, session, p)
 	if err := session.Close(); err != nil {
 		t.Fatal("client close failed", err)
 	}
 }
 
-func checkHeartbeat(t *testing.T, session *Session, p *peer) {
+func checkHeartbeat(t *testing.T, session *Session, p *peer, index int32) {
 	t.Helper()
 	done := async(func() error { return session.Heartbeat(t.Context()) })
 	beat := new(msg.CSHeartbeat)
 	h := p.read(t, beat)
-	if h.Index != 38 || h.RouteId != largeUID || h.Mod != int32(mod.ModuleID_System) || h.Seq != int32(seq.SystemSeq_Heartbeat) || beat.ClientTime < time.Now().Unix()-1 {
+	if h.Index != index || h.RouteId != largeUID || h.Mod != int32(mod.ModuleID_System) || h.Seq != int32(seq.SystemSeq_Heartbeat) || beat.ClientTime < time.Now().Unix()-1 {
 		t.Fatal("heartbeat")
 	}
 	h.Obj = largeUID
@@ -325,6 +374,9 @@ func TestRoomReplyIdentity(t *testing.T) {
 			if err := <-done; !errors.Is(err, tc.want) {
 				t.Fatalf("got %v, want %v", err, tc.want)
 			}
+			if tc.want != nil {
+				p.checkClosed(t, s)
+			}
 		})
 	}
 }
@@ -345,13 +397,15 @@ func TestServerError(t *testing.T) {
 		mutate func(*pkt.Packet, *msg.SCServerUnexpectedErr)
 		want   error
 	}{
-		{"busy", detail, busy, nil, ErrRejected},
-		{"read window", detail, "room_read_window_full", nil, ErrRejected},
-		{"command window", create, full, nil, ErrRejected},
-		{"legacy detail", detail, full, nil, ErrRejected},
+		{"busy", detail, busy, nil, ErrRoomReadBusy},
+		{"read window", detail, "room_read_window_full", nil, ErrRoomReadWindowFull},
+		{"command window", create, full, nil, ErrRoomCommandWindowFull},
+		{"legacy detail", detail, full, nil, ErrRoomCommandWindowFull},
 		{"unconfirmed write", create, "", nil, ErrOutcomeUnknown},
 		{"private reason", create, "PRIVATE-RESPONSE", nil, ErrOutcomeUnknown},
 		{"read reason on write", create, busy, nil, ErrOutcomeUnknown},
+		{"read window on write", create, "room_read_window_full", nil, ErrOutcomeUnknown},
+		{"near match", detail, busy + " ", nil, ErrOutcomeUnknown},
 		{"list system error", list, "", nil, ErrOutcomeUnknown},
 		{"list is not a command window", list, full, nil, ErrOutcomeUnknown},
 		{"list route on system error", list, "", func(h *pkt.Packet, _ *msg.SCServerUnexpectedErr) { h.RouteId = 0 }, ErrMismatch},
@@ -391,6 +445,18 @@ func TestServerError(t *testing.T) {
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("got %v, want %v", err, tc.want)
 			}
+			if errors.Is(tc.want, ErrRejected) {
+				if !errors.Is(err, ErrRejected) || p.client.closes.Load() != 0 {
+					t.Fatal("correlated rejection misclassified or closed the session")
+				}
+				checkHeartbeat(t, s, p, 38)
+				check(t, s.Close())
+			} else {
+				if errors.Is(err, ErrRejected) {
+					t.Fatal("unconfirmed response counted as a refusal")
+				}
+				p.checkClosed(t, s)
+			}
 		})
 	}
 }
@@ -408,4 +474,141 @@ func TestPlayerServerError(t *testing.T) {
 	if err := <-done; !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatal("player failure classified as a room rejection")
 	}
+	p.checkClosed(t, s)
+}
+
+func TestPlayerFailureClosesSession(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{"login rejected", ErrRejected},
+		{"heartbeat rejected", ErrRejected},
+		{"stale heartbeat", ErrMismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, p := handshake(t, GateB, "")
+			var done <-chan error
+			if tc.name == "login rejected" {
+				done = async(func() error { return s.Login(t.Context(), false) })
+				q := p.read(t, new(msg.CSLogin))
+				q.Obj = largeUID
+				p.send(t, q, &msg.SCLogin{Code: msg.SCLogin_ErrAccountBanned})
+			} else {
+				done = async(func() error { return s.Heartbeat(t.Context()) })
+				q := p.read(t, new(msg.CSHeartbeat))
+				q.Obj = largeUID
+				body := &msg.SCHeartbeat{Code: msg.SCHeartbeat_ErrTime, ServerTime: time.Now().Unix()}
+				if tc.name == "stale heartbeat" {
+					body.Code = msg.SCHeartbeat_Succeeded
+					body.ServerTime -= 60
+				}
+				p.send(t, q, body)
+			}
+			if !errors.Is(<-done, tc.want) {
+				t.Fatal("misclassified player failure")
+			}
+			p.checkClosed(t, s)
+		})
+	}
+}
+
+func TestRoomInterrupted(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{"disconnect", ErrTransport},
+		{"cancel", context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, p := handshake(t, GateA, "")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := async(func() error {
+				return s.Room(ctx, 72, seq.RoomSeq_CreateRoom, &msg.CSCreateRoom{RoomType: 4}, new(msg.SCCreateRoom))
+			})
+			q := p.read(t, new(msg.CSCreateRoom))
+			if q.Index != 37 || q.RouteId != 72 {
+				t.Fatal("wrong create request")
+			}
+			writes := p.client.writes.Load()
+			if tc.name == "disconnect" {
+				check(t, p.server.Close())
+			} else {
+				cancel()
+			}
+			err := <-done
+			if !errors.Is(err, tc.want) || errors.Is(err, ErrRejected) || p.client.writes.Load() != writes {
+				t.Fatal("interrupted request retried or misclassified")
+			}
+			p.checkClosed(t, s)
+		})
+	}
+}
+
+func TestInvalidCommandCannotConfirmRejection(t *testing.T) {
+	t.Parallel()
+	for _, op := range []seq.RoomSeq{seq.RoomSeq_RoomUnspecified, seq.RoomSeq_PushJoinedRoom, 9000} {
+		q := &pkt.Packet{Index: 37, RouteId: 72, Mod: int32(mod.ModuleID_Room), Seq: int32(op)}
+		for _, reason := range []string{"room_command_window_full", "gateway draining"} {
+			data, err := proto.Marshal(&msg.SCServerUnexpectedErr{Mod: q.Mod, Seq: q.Seq, Msg: reason})
+			check(t, err)
+			if !errors.Is(serverError(q, data), ErrOutcomeUnknown) {
+				t.Fatal("non-command accepted as a confirmed rejection")
+			}
+		}
+	}
+}
+
+func TestWebSocketRoomRecovery(t *testing.T) {
+	t.Parallel()
+	s, p := handshake(t, GateB, "")
+	for i, reason := range []string{"room_read_window_full", "room_read_busy", ""} {
+		out := new(msg.SCRoomDetail)
+		done := async(func() error {
+			return s.Room(t.Context(), 72, seq.RoomSeq_RoomDetail, &msg.CSRoomDetail{RoomId: 72}, out)
+		})
+		q := p.read(t, new(msg.CSRoomDetail))
+		if q.Index != 37+int32(i) || q.RouteId != 72 || q.Seq != int32(seq.RoomSeq_RoomDetail) {
+			t.Fatal("reused an index or changed request after a refusal")
+		}
+		q.Obj = q.RouteId
+		if reason != "" {
+			body := &msg.SCServerUnexpectedErr{Mod: q.Mod, Seq: q.Seq, Msg: reason}
+			q.Mod, q.Seq = int32(mod.ModuleID_System), int32(seq.SystemSeq_ServerUnexpectedErr)
+			p.send(t, q, body)
+			if !errors.Is(<-done, ErrRejected) || p.client.closes.Load() != 0 {
+				t.Fatal("confirmed room refusal did not preserve the existing session")
+			}
+			continue
+		}
+		p.send(t, q, &msg.SCRoomDetail{Code: msg.SCRoomDetail_Succeeded, Room: &msg.RoomProto{Basic: &msg.RoomBasicProto{Id: 72}}})
+		check(t, <-done)
+		if out.Code != msg.SCRoomDetail_Succeeded || out.Room.GetBasic().GetId() != 72 {
+			t.Fatal("missing detail on the original connection after recovery")
+		}
+	}
+	check(t, s.Close())
+}
+
+func TestRoomDeadline(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, p := handshake(t, GateB, "")
+		done := async(func() error {
+			return s.Room(t.Context(), 72, seq.RoomSeq_RoomDetail, &msg.CSRoomDetail{RoomId: 72}, new(msg.SCRoomDetail))
+		})
+		p.read(t, new(msg.CSRoomDetail))
+		writes := p.client.writes.Load()
+		err := <-done
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrRejected) || p.client.writes.Load() != writes {
+			t.Fatal("timeout retried or misclassified")
+		}
+		p.checkClosed(t, s)
+	})
 }

@@ -66,23 +66,46 @@ func Connect(ctx context.Context, gate Gate, a *Account, keys *Credentials, serv
 	return connect(ctx, gate, a, keys, serverID, (&net.Dialer{}).DialContext)
 }
 
-func connect(ctx context.Context, gate Gate, a *Account, keys *Credentials, serverID int64, dial func(context.Context, string, string) (net.Conn, error)) (*Session, error) {
+type dialFunc func(context.Context, string, string) (net.Conn, error)
+
+func connect(ctx context.Context, gate Gate, a *Account, keys *Credentials, serverID int64, dial dialFunc) (*Session, error) {
+	switch gate {
+	case GateA:
+		return connectTo(ctx, "gate-a", "tcp", a, keys, serverID, dial)
+	case GateB:
+		return connectTo(ctx, "gate-b", "ws", a, keys, serverID, dial)
+	default:
+		return nil, ErrMismatch
+	}
+}
+
+// ConnectTo opens one encrypted session to gate-a through gate-d over tcp or ws.
+func ConnectTo(ctx context.Context, slot, protocol string, a *Account, keys *Credentials, serverID int64) (*Session, error) {
+	return connectTo(ctx, slot, protocol, a, keys, serverID, (&net.Dialer{}).DialContext)
+}
+
+func connectTo(ctx context.Context, slot, protocol string, a *Account, keys *Credentials, serverID int64, dial dialFunc) (*Session, error) {
+	switch slot {
+	case "gate-a", "gate-b", "gate-c", "gate-d":
+	default:
+		return nil, ErrMismatch
+	}
 	if a == nil || a.uid <= 0 || a.ticket == "" || a.expires <= time.Now().Unix() || keys == nil || serverID <= 0 {
 		return nil, ErrMismatch
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	var s *Session
-	switch gate {
-	case GateA:
-		conn, err := dial(ctx, "tcp", "gate-a:7001")
+	switch protocol {
+	case "tcp":
+		conn, err := dial(ctx, "tcp", slot+":7001")
 		if err != nil {
 			return nil, ErrTransport
 		}
 		s = newSession(a.uid, tcpframe.New(conn), conn.SetDeadline, conn.Close)
-	case GateB:
+	case "ws":
 		ws := websocket.Dialer{NetDialContext: dial}
-		sock, resp, err := ws.DialContext(ctx, "ws://gate-b:7002/ws", http.Header{"Origin": {"http://localhost:7002"}})
+		sock, resp, err := ws.DialContext(ctx, "ws://"+slot+":7002/ws", http.Header{"Origin": {"http://localhost:7002"}})
 		if resp != nil {
 			_ = resp.Body.Close()
 		}

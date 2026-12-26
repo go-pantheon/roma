@@ -14,8 +14,10 @@ import (
 
 	"github.com/go-kratos/kratos/v3/registry"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc"
 )
 
 const (
@@ -24,21 +26,25 @@ const (
 )
 
 type registrar struct {
-	gate    *Gate
-	check   Probe
-	client  *clientv3.Client
-	ctx     context.Context
-	cancel  context.CancelFunc
-	watch   sync.WaitGroup
-	mu      sync.Mutex
-	lease   clientv3.LeaseID
-	cluster uint64
-	value   string
+	gate      *Gate
+	check     Probe
+	client    *clientv3.Client
+	leases    pb.LeaseClient
+	ctx       context.Context
+	cancel    context.CancelFunc
+	watch     sync.WaitGroup
+	mu        sync.Mutex
+	lease     clientv3.LeaseID
+	revokeErr error
+	closed    bool
+	cluster   uint64
+	value     string
 }
 
 func newRegistrar(client *clientv3.Client, g *Gate, check Probe) *registrar {
 	ctx, cancel := context.WithCancel(client.Ctx())
-	return &registrar{gate: g, check: check, client: client, ctx: ctx, cancel: cancel}
+	return &registrar{gate: g, check: check, client: client, ctx: ctx, cancel: cancel,
+		leases: pb.NewLeaseClient(client.ActiveConnection())}
 }
 
 func NewRegistrar(client *clientv3.Client, g *Gate, check Probe) (registry.Registrar, func(), error) {
@@ -210,17 +216,21 @@ func (r *registrar) Register(ctx context.Context, s *registry.ServiceInstance) (
 func (r *registrar) monitor(boot clientv3.LeaseID, proof []clientv3.Cmp, deadline time.Time) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	for r.ctx.Err() == nil && r.gate.node.Valid() {
+	for r.gate.node.Valid() {
+		if r.ctx.Err() != nil {
+			return
+		}
 		start := time.Now()
 		read, cancel := context.WithTimeout(r.ctx, probeLimit)
 		err := r.verify(read, boot, proof, &deadline)
 		cancel()
-		if r.ctx.Err() != nil {
-			return
-		}
+		// A completed negative comparison survives cancellation by close.
 		if errors.Is(err, ownership.ErrFenced) || errors.Is(err, rpctypes.ErrLeaseNotFound) ||
 			!time.Now().Before(deadline) || !r.gate.node.Valid() {
 			break
+		}
+		if r.ctx.Err() != nil {
+			return
 		}
 		if err != nil {
 			r.gate.refresh(false, start)
@@ -238,10 +248,9 @@ func (r *registrar) monitor(boot clientv3.LeaseID, proof []clientv3.Cmp, deadlin
 		case <-ticker.C:
 		}
 	}
+	r.gate.fail(ownership.ErrFenced)
+	r.gate.node.Retire()
 	if r.ctx.Err() == nil {
-		r.gate.fail(ownership.ErrFenced)
-		r.gate.node.Retire()
-		// close joins this worker before retrying any unconfirmed revoke.
 		if err := r.revoke(context.Background()); err != nil {
 			slog.Warn("retired registration revoke unconfirmed, waiting for expiry")
 		}
@@ -292,22 +301,35 @@ func (r *registrar) verify(ctx context.Context, boot clientv3.LeaseID, proof []c
 // Revoke by the originally granted lease, never by name. A replacement under
 // another lease and the unleased pending record must survive cleanup.
 func (r *registrar) revoke(parent context.Context) error {
-	if r.lease == 0 {
-		return nil
+	if r.lease == 0 || r.revokeErr != nil {
+		return r.revokeErr
 	}
 	ctx, cancel := context.WithTimeout(parent, probeLimit)
 	defer cancel()
-	resp, err := r.client.Revoke(ctx, r.lease)
-	if !errors.Is(err, rpctypes.ErrLeaseNotFound) {
-		if err != nil {
-			return err
-		}
-		if resp == nil || resp.Header.GetClusterId() != r.cluster {
-			return ownership.ErrFenced
-		}
+	// clientv3.Lease marks Revoke repeatable. Use the same connection directly
+	// and end the interceptor's retry budget when the first RPC finishes.
+	resp, err := r.leases.LeaseRevoke(ctx, &pb.LeaseRevokeRequest{ID: int64(r.lease)},
+		grpc.OnFinish(func(error) { cancel() }))
+	err = rpctypes.Error(err)
+	switch {
+	case errors.Is(err, rpctypes.ErrLeaseNotFound):
+		err = errors.Join(ownership.ErrFenced, err)
+	case err == nil && (resp == nil || resp.Header.GetClusterId() != r.cluster):
+		err = ownership.ErrFenced
+	case err == nil:
+		r.lease = 0
+		return nil
 	}
-	r.lease = 0
-	return nil
+	r.revokeErr = err
+	g := r.gate
+	g.mu.Lock()
+	g.failure = errors.Join(g.failure, err)
+	g.status.State = "failed"
+	g.mu.Unlock()
+	if errors.Is(err, ownership.ErrFenced) {
+		g.node.Retire()
+	}
+	return err
 }
 
 func (r *registrar) close(ctx context.Context, expected string) error {
@@ -316,13 +338,20 @@ func (r *registrar) close(ctx context.Context, expected string) error {
 	if expected != "" && expected != r.value {
 		return errUnavailable
 	}
+	// Kratos retries Stop on retirement and only cancels transports after a
+	// nil Deregister. AfterStop still returns Gate.Err on this local-only retry.
+	if r.closed {
+		return nil
+	}
+	r.closed = true
 	r.gate.BeginDrain()
 	r.cancel()
 	r.watch.Wait()
-	if err := r.revoke(ctx); err != nil {
-		return errors.Join(r.gate.Err(), err)
+	err := r.revoke(ctx)
+	if expected == "" {
+		return err
 	}
-	return nil
+	return r.gate.Err()
 }
 
 func (r *registrar) Deregister(ctx context.Context, s *registry.ServiceInstance) error {

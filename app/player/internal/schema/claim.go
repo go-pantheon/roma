@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"regexp"
+	"time"
 
 	"github.com/go-pantheon/roma/app/player/internal/conf"
 	"github.com/go-pantheon/roma/pkg/data/mongoschema"
@@ -22,10 +23,21 @@ type playerClaim struct {
 	oid   uint32
 }
 
+// A shared endpoint can route the two connections to different clusters
+// with identical database OIDs. Claim only if the business backend is visible.
+const claimPlayerSQL = `SELECT public.claim_schema($1::text,'player'::text,$2::oid)
+FROM pg_catalog.pg_stat_activity
+WHERE datid=$2 AND pid=$3 AND backend_start=$4
+  AND usename=session_user AND current_user=session_user
+  AND pg_catalog.current_database()='postgres'`
+
 func (c *playerClaim) acquire(ctx context.Context, tx pgx.Tx) error {
-	const target = `SELECT oid FROM pg_catalog.pg_database
-WHERE datname=pg_catalog.current_database() AND datname='pantheon'`
-	if err := tx.QueryRow(ctx, target).Scan(&c.oid); err != nil || c.oid == 0 {
+	const target = `SELECT d.oid, a.backend_start
+FROM pg_catalog.pg_database d JOIN pg_catalog.pg_stat_activity a ON a.datid=d.oid
+WHERE d.datname=pg_catalog.current_database() AND d.datname='pantheon'
+  AND a.pid=pg_catalog.pg_backend_pid() AND a.usename=current_user AND session_user=current_user`
+	var started time.Time
+	if err := tx.QueryRow(ctx, target).Scan(&c.oid, &started); err != nil || c.oid == 0 {
 		return errors.New("player database identity unconfirmed")
 	}
 	business := tx.Conn()
@@ -39,9 +51,9 @@ WHERE datname=pg_catalog.current_database() AND datname='pantheon'`
 	if admin.PgConn().Conn().RemoteAddr().String() != business.PgConn().Conn().RemoteAddr().String() {
 		return errors.New("player schema control target mismatch")
 	}
-	const claim = `SELECT public.claim_schema($1::text,'player'::text,$2::oid)`
 	var granted bool
-	if err := admin.QueryRow(ctx, claim, c.batch, c.oid).Scan(&granted); err != nil || !granted {
+	err = admin.QueryRow(ctx, claimPlayerSQL, c.batch, c.oid, business.PgConn().PID(), started).Scan(&granted)
+	if err != nil || !granted {
 		return errors.New("player schema claim denied or unconfirmed")
 	}
 	return nil

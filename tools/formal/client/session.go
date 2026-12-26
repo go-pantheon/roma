@@ -22,6 +22,20 @@ import (
 // ErrOutcomeUnknown means the server replied but did not confirm execution or rejection.
 var ErrOutcomeUnknown = errors.New("operation outcome unknown")
 
+type confirmedRejection string
+
+// Only these correlated refusals leave the session usable. All match
+// ErrRejected, but draining is not a room capacity signal.
+const (
+	ErrGatewayDraining       confirmedRejection = "gateway draining"
+	ErrRoomCommandWindowFull confirmedRejection = "room_command_window_full"
+	ErrRoomReadWindowFull    confirmedRejection = "room_read_window_full"
+	ErrRoomReadBusy          confirmedRejection = "room_read_busy"
+)
+
+func (r confirmedRejection) Error() string { return string(r) }
+func (r confirmedRejection) Unwrap() error { return ErrRejected }
+
 // A Session owns exactly one connection generation and one outstanding exchange.
 type Session struct {
 	uid         int64
@@ -29,6 +43,7 @@ type Session struct {
 	key         xnet.Cryptor
 	setDeadline func(time.Time) error
 	closeConn   func() error
+	closed      atomic.Bool
 	mu          sync.Mutex
 	next        int32
 	pushes      atomic.Uint64
@@ -41,10 +56,15 @@ func newSession(uid int64, frames xnet.Codec, deadline func(time.Time) error, cl
 func (s *Session) UID() int64     { return s.uid }
 func (s *Session) Pushes() uint64 { return s.pushes.Load() }
 func (s *Session) Close() error {
+	s.closed.Store(true)
 	if s.closeConn() != nil {
 		return ErrTransport
 	}
 	return nil
+}
+
+func (s *Session) fail(err error) error {
+	return errors.Join(err, s.Close())
 }
 
 func (s *Session) Login(ctx context.Context, reconnect bool) error {
@@ -53,11 +73,11 @@ func (s *Session) Login(ctx context.Context, reconnect bool) error {
 		return err
 	}
 	if out.Code != msg.SCLogin_Succeeded {
-		return ErrRejected
+		return s.fail(ErrRejected)
 	}
 	uid, err := decodeID(out.User.GetBasic().GetId())
 	if err != nil || uid != s.uid {
-		return ErrMismatch
+		return s.fail(ErrMismatch)
 	}
 	return nil
 }
@@ -73,10 +93,10 @@ func (s *Session) Heartbeat(ctx context.Context) error {
 		return err
 	}
 	if out.Code != msg.SCHeartbeat_Succeeded {
-		return ErrRejected
+		return s.fail(ErrRejected)
 	}
 	if !nearNow(out.ServerTime) {
-		return ErrMismatch
+		return s.fail(ErrMismatch)
 	}
 	return nil
 }
@@ -84,10 +104,10 @@ func (s *Session) Heartbeat(ctx context.Context) error {
 // Room checks framing and routing. The caller checks the operation-specific result.
 func (s *Session) Room(ctx context.Context, id int64, op seq.RoomSeq, in, out proto.Message) error {
 	if id < 0 || (id == 0) != (op == seq.RoomSeq_RoomList) {
-		return ErrMismatch
+		return s.fail(ErrMismatch)
 	}
 	if req, ok := in.(interface{ GetRoomId() int64 }); ok && req.GetRoomId() != id {
-		return ErrMismatch
+		return s.fail(ErrMismatch)
 	}
 	return s.exchange(ctx, mod.ModuleID_Room, int32(op), id, in, out)
 }
@@ -97,9 +117,12 @@ func (s *Session) exchange(ctx context.Context, module mod.ModuleID, op int32, r
 		return errors.New("request in flight")
 	}
 	defer s.mu.Unlock()
+	if s.closed.Load() {
+		return ErrTransport
+	}
 	handshake := module == mod.ModuleID_System && op == int32(seq.SystemSeq_Handshake)
 	if handshake != (s.key == nil) || !handshake && s.next <= 0 {
-		return ErrMismatch
+		return s.fail(ErrMismatch)
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
@@ -112,8 +135,8 @@ func (s *Session) exchange(ctx context.Context, module mod.ModuleID, op int32, r
 		} else if !time.Now().Before(deadline) {
 			err = context.DeadlineExceeded
 		}
-		if err != nil {
-			err = errors.Join(err, s.Close())
+		if _, rejected := errors.AsType[confirmedRejection](err); err != nil && !rejected {
+			err = s.fail(err)
 		}
 	}()
 	if ctx.Err() != nil || s.setDeadline(deadline) != nil {
@@ -164,7 +187,8 @@ func decodeReply(q, r *pkt.Packet, out proto.Message) error {
 	if r.Index != q.Index || r.ConnId != q.ConnId || r.Obj != obj {
 		return ErrMismatch
 	}
-	// Janus restores route 0 only for Room.RoomList. System replies keep the tunnel OID.
+	// Only a normal list reply restores route 0. System refusals use the
+	// normalized target for both Obj and RouteId, including 1 for lists.
 	if r.Mod == int32(mod.ModuleID_System) && r.Seq == int32(seq.SystemSeq_ServerUnexpectedErr) {
 		if q.Index <= 0 || r.RouteId != obj {
 			return ErrMismatch
@@ -182,14 +206,33 @@ func serverError(q *pkt.Packet, data []byte) error {
 	if proto.Unmarshal(data, &body) != nil || body.Mod != q.Mod || body.Seq != q.Seq {
 		return ErrMismatch
 	}
-	if q.Mod == int32(mod.ModuleID_Room) && q.Seq != int32(seq.RoomSeq_RoomList) {
-		switch body.Msg {
-		case "room_command_window_full":
-			return ErrRejected
-		case "room_read_window_full", "room_read_busy":
-			if q.Seq == int32(seq.RoomSeq_RoomDetail) {
-				return ErrRejected
-			}
+	reason := confirmedRejection(body.Msg)
+	// Existing heartbeats pass through a draining gateway. User.Login is
+	// the only player business command sent by this client.
+	if q.Mod == int32(mod.ModuleID_User) && q.Seq == int32(seq.UserSeq_Login) && q.RouteId > 0 && reason == ErrGatewayDraining {
+		return reason
+	}
+	if q.Mod != int32(mod.ModuleID_Room) {
+		return ErrOutcomeUnknown
+	}
+	if q.Seq == int32(seq.RoomSeq_RoomList) {
+		if q.RouteId == 0 && reason == ErrGatewayDraining {
+			return reason
+		}
+		return ErrOutcomeUnknown
+	}
+	if q.RouteId <= 0 {
+		return ErrOutcomeUnknown
+	}
+	switch reason {
+	case ErrGatewayDraining, ErrRoomCommandWindowFull:
+		// Neither reason applies to pushes or unknown room operations.
+		if _, err := codec.UnmarshalCSRoom(q.Seq, q.Data); err == nil {
+			return reason
+		}
+	case ErrRoomReadWindowFull, ErrRoomReadBusy:
+		if q.Seq == int32(seq.RoomSeq_RoomDetail) {
+			return reason
 		}
 	}
 	return ErrOutcomeUnknown

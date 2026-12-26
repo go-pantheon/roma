@@ -70,6 +70,7 @@ func (store *registryStore) start(t *testing.T, role string) (*registrar, *regis
 	require.NoError(t, err)
 	t.Cleanup(stop)
 	r := newRegistrar(store.client, New(node), func(context.Context) error { return nil })
+	r.leases = store
 	t.Cleanup(func() { require.NoError(t, r.close(context.Background(), "")) })
 	s := &registry.ServiceInstance{
 		ID: node.BootID(), Name: name, Version: "v0.0.1",
@@ -80,7 +81,6 @@ func (store *registryStore) start(t *testing.T, role string) (*registrar, *regis
 	if role == "room" {
 		s.Metadata["pantheon.shard"], s.Metadata["pantheon.shards"] = "0", "1"
 	}
-	synctest.Wait()
 	return r, s
 }
 
@@ -165,6 +165,8 @@ func TestRegistrarLifecycle(t *testing.T) {
 				require.Contains(t, store.rows, slot)
 				require.NoError(t, r.Deregister(t.Context(), s))
 				require.NoError(t, r.Deregister(t.Context(), s))
+				require.NoError(t, g.Err())
+				require.Equal(t, 1, store.revokes[reg.Lease])
 				require.NotContains(t, store.rows, key)
 				require.NotContains(t, store.rows, slot)
 				require.Contains(t, store.leases, boot.Lease)
@@ -191,6 +193,7 @@ func TestDeregisterPreservesFailure(t *testing.T) {
 		synctest.Wait()
 		g := r.gate
 		g.BeginDrain()
+		lease := store.rows["/pantheon-local/slots/room"].Lease
 		original := errors.New("checkpoint failed")
 		g.RecordStop(original)
 		g.RecordStop(errors.New("another failure"))
@@ -202,6 +205,8 @@ func TestDeregisterPreservesFailure(t *testing.T) {
 		store.locked(func() { store.revokeErr = nil })
 		require.NoError(t, r.Deregister(t.Context(), s))
 		require.ErrorIs(t, g.Err(), original)
+		require.ErrorIs(t, g.Err(), context.DeadlineExceeded)
+		require.Equal(t, 1, store.revokes[lease])
 	})
 }
 
@@ -232,7 +237,7 @@ func TestRegistrationRace(t *testing.T) {
 		tickRegistration()
 		require.False(t, a.gate.node.Valid())
 		require.Empty(t, store.leases)
-		require.NoError(t, a.Deregister(t.Context(), first))
+		require.ErrorIs(t, a.Deregister(t.Context(), first), ownership.ErrFenced)
 		require.Len(t, store.rows, 1)
 		require.Equal(t, first.ID, string(store.rows["/pantheon-local/pending/room"].Value))
 		_, _, err = ownership.StartForSlot(store.client, "DEV", first.Name, "local", "room")
@@ -362,7 +367,7 @@ func TestRegistrationProofLoss(t *testing.T) {
 				require.ErrorIs(t, r.gate.Err(), ownership.ErrFenced)
 				require.Empty(t, store.leases)
 				store.locked(func() { store.cluster = 23 })
-				require.NoError(t, r.Deregister(t.Context(), s))
+				require.ErrorIs(t, r.Deregister(t.Context(), s), ownership.ErrFenced)
 				if fault == "slot lease" {
 					require.EqualValues(t, 99, store.rows[slot].Lease)
 				}

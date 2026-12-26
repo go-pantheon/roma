@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -137,7 +138,7 @@ func TestAccountChain(t *testing.T) {
 		t.Run(tc.fault, func(t *testing.T) {
 			t.Parallel()
 			p := &accountPeer{t: t, id: encoded(t, largeUID), fault: tc.fault, limit: tc.calls}
-			a, err := register(context.Background(), p, "blue")
+			a, err := register(context.Background(), p, "blue", randomName())
 			if p.calls != tc.calls {
 				t.Fatalf("got %d calls, want %d", p.calls, tc.calls)
 			}
@@ -173,7 +174,7 @@ func TestAccountStepFailures(t *testing.T) {
 			t.Run(step+"/"+tc.fault, func(t *testing.T) {
 				t.Parallel()
 				p := &accountPeer{t: t, id: encoded(t, largeUID), fault: tc.fault, limit: i + 1}
-				a, err := register(t.Context(), p, "blue")
+				a, err := register(t.Context(), p, "blue", randomName())
 				if a != nil || p.calls != i+1 || !errors.Is(err, tc.want) {
 					t.Fatal("wrong failure classification or request count")
 				}
@@ -187,6 +188,50 @@ func TestAccountStepFailures(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+func TestRegisterNamed(t *testing.T) {
+	t.Parallel()
+	const name = "p01234567abcdef"
+	for _, n := range []string{name, "p00000000000000", "pffffffffffffff"} {
+		var previous string
+		for range 2 {
+			p := &accountPeer{t: t, id: encoded(t, largeUID), limit: 4}
+			a, err := register(t.Context(), p, "blue", n)
+			if err != nil || p.calls != 4 || a.UID() != largeUID || a.ticket != "fresh" || p.registration.Username != n {
+				t.Fatal("named account chain failed")
+			}
+			password := p.registration.Password
+			if password == previous || len(password) < 8 || len(password) > 32 {
+				t.Fatal("password not independent of logical identity or outside account limits")
+			}
+			previous = password
+		}
+	}
+	first, second := randomName(), randomName()
+	if first == second || !regexp.MustCompile(`^p[0-9a-f]{14}$`).MatchString(first) {
+		t.Fatal("random registration lost the isolated namespace")
+	}
+	p := &accountPeer{t: t, id: encoded(t, largeUID), limit: 1, fault: "error body"}
+	a, err := register(t.Context(), p, "blue", name)
+	if a != nil || !errors.Is(err, ErrRejected) || p.calls != 1 || strings.Contains(err.Error(), name) || strings.Contains(err.Error(), p.registration.Password) {
+		t.Fatal("named rejection leaked or proceeded to login")
+	}
+}
+
+func TestRegisterNamedInvalid(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{
+		"", "p", "p01234567abcde", "p01234567abcdef0", "P01234567abcdef", "x01234567abcdef",
+		"p01234567abcdeF", "p01234567abcdeg", "p01234567abcde/", "p01234567abcde ", "p01234567abcdef\n",
+		" p01234567abcdef", "p01234567abcde\x00", "p01234567abcde界", marker,
+	} {
+		p := &accountPeer{t: t, limit: 0}
+		a, err := register(t.Context(), p, "blue", name)
+		if a != nil || !errors.Is(err, ErrMismatch) || p.calls != 0 || strings.Contains(err.Error(), marker) {
+			t.Fatal("unsafe name accepted, sent or echoed")
 		}
 	}
 }

@@ -12,6 +12,47 @@ import (
 	"time"
 )
 
+func TestConnectTo(t *testing.T) {
+	t.Parallel()
+	for _, slot := range []string{"gate-a", "gate-b", "gate-c", "gate-d"} {
+		for _, protocol := range []string{"tcp", "ws"} {
+			t.Run(slot+"/"+protocol, func(t *testing.T) {
+				t.Parallel()
+				start := func(a *Account, keys *Credentials, dial dialFunc) (*Session, error) {
+					return connectTo(t.Context(), slot, protocol, a, keys, 7, dial)
+				}
+				s, p := handshakeWith(t, slot, protocol, "", start)
+				checkLoginOn(t, s, p, "")
+				handshakeWith(t, slot, protocol, "signature", start)
+				s, p = handshakeWith(t, slot, protocol, "", start)
+				checkLoginOn(t, s, p, "plaintext")
+			})
+		}
+	}
+}
+
+func TestConnectToInvalid(t *testing.T) {
+	t.Parallel()
+	noDial := func(context.Context, string, string) (net.Conn, error) {
+		t.Fatal("invalid endpoint reached dial")
+		return nil, nil
+	}
+	a := &Account{uid: largeUID, ticket: marker, expires: time.Now().Unix() + 60}
+	for _, tc := range []struct{ slot, protocol string }{
+		{"", "tcp"}, {"a", "ws"}, {"gate-e", "tcp"}, {"gate-A", "ws"}, {"gate-a:7001", "tcp"},
+		{"gate-b/ws", "ws"}, {"gate-c.", "tcp"}, {"gate-d ", "ws"}, {"localhost", "ws"},
+		{"gate-a", ""}, {"gate-b", "TCP"}, {"gate-c", "WS"}, {"gate-d", "wss"}, {"gate-a", "tcp\n"},
+	} {
+		s, err := connectTo(t.Context(), tc.slot, tc.protocol, a, &Credentials{}, 7, noDial)
+		if s != nil || !errors.Is(err, ErrMismatch) {
+			t.Fatal("invalid endpoint accepted")
+		}
+	}
+	if s, err := connect(t.Context(), Gate(9), a, &Credentials{}, 7, noDial); s != nil || !errors.Is(err, ErrMismatch) {
+		t.Fatal("unknown legacy gate accepted")
+	}
+}
+
 func TestWebSocketUpgrade(t *testing.T) {
 	t.Parallel()
 	t.Run("101", func(t *testing.T) {
