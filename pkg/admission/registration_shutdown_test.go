@@ -3,23 +3,16 @@ package admission
 import (
 	"context"
 	"errors"
-	"net"
-	"net/url"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/go-kratos/kratos/v3"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/stretchr/testify/require"
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-	"google.golang.org/grpc/test/bufconn"
 )
 
 func TestDeregisterBeforeNextCheck(t *testing.T) {
@@ -45,112 +38,6 @@ func TestDeregisterBeforeNextCheck(t *testing.T) {
 		synctest.Wait()
 		require.Equal(t, s.ID, string(store.rows["/pantheon-local/pending/room"].Value))
 	})
-}
-
-type lostRevokeReply struct {
-	pb.UnimplementedLeaseServer
-	code  codes.Code
-	calls atomic.Int32
-}
-
-func (s *lostRevokeReply) LeaseRevoke(context.Context, *pb.LeaseRevokeRequest) (*pb.LeaseRevokeResponse, error) {
-	if s.calls.Add(1) > 1 {
-		return nil, rpctypes.ErrGRPCLeaseNotFound
-	}
-	if s.code == codes.OK {
-		return &pb.LeaseRevokeResponse{Header: &pb.ResponseHeader{ClusterId: 23}}, nil
-	}
-	return nil, status.Error(s.code, "revoke reply lost")
-}
-
-func TestRegistrationRevokeRPC(t *testing.T) {
-	t.Parallel()
-	for _, code := range []codes.Code{codes.OK, codes.Unavailable, codes.DeadlineExceeded} {
-		t.Run(code.String(), func(t *testing.T) {
-			t.Parallel()
-			listener := bufconn.Listen(1 << 16)
-			service := &lostRevokeReply{code: code}
-			server := grpc.NewServer()
-			pb.RegisterLeaseServer(server, service)
-			go func() {
-				if err := server.Serve(listener); err != nil {
-					t.Errorf("serve lease RPC: %v", err)
-				}
-			}()
-			defer server.Stop()
-			client, err := clientv3.New(clientv3.Config{
-				Endpoints:       []string{"127.0.0.1:1"},
-				MaxUnaryRetries: 2,
-				DialOptions: []grpc.DialOption{grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-					return listener.DialContext(ctx)
-				})},
-			})
-			require.NoError(t, err)
-			defer func() { require.NoError(t, client.Close()) }()
-			r := newRegistrar(client, New(new(testNode)), nil)
-			defer r.cancel()
-			r.lease, r.cluster = 17, 23
-			err = r.revoke(t.Context())
-			require.EqualValues(t, 1, service.calls.Load())
-			require.Equal(t, code, status.Code(err))
-			require.Equal(t, code, status.Code(r.revoke(t.Context())))
-			require.EqualValues(t, 1, service.calls.Load())
-		})
-	}
-}
-
-func TestDeregisterKratosExit(t *testing.T) {
-	t.Parallel()
-	store := newRegistryStore(t)
-	r, s := store.start(t, "player")
-	endpoints := make([]*url.URL, 0, len(s.Endpoints))
-	for _, ep := range s.Endpoints {
-		u, err := url.Parse(ep)
-		require.NoError(t, err)
-		endpoints = append(endpoints, u)
-	}
-	first := errors.New("final save failed")
-	drain := func(context.Context) error {
-		r.gate.BeginDrain()
-		r.gate.RecordStop(first)
-		return r.gate.Err()
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	started := make(chan struct{})
-	app := kratos.New(kratos.Context(ctx), kratos.ID(s.ID), kratos.Name(s.Name),
-		kratos.Version(s.Version), kratos.Metadata(s.Metadata), kratos.Endpoint(endpoints...),
-		kratos.Registrar(r), kratos.BeforeStop(drain), kratos.AfterStop(drain),
-		kratos.AfterStart(func(context.Context) error { close(started); return nil }))
-	result := make(chan error, 1)
-	go func() { result <- app.Run() }()
-	select {
-	case <-started:
-	case err := <-result:
-		t.Fatalf("Run ended before registration: %v", err)
-	case <-ctx.Done():
-		t.Fatal("registration timed out")
-	}
-	require.Eventually(t, r.gate.Ready, time.Second, time.Millisecond)
-	require.Equal(t, "drained", r.gate.BeginDrain().State)
-	var lease int64
-	store.locked(func() { lease = store.rows["/pantheon-local/slots/player"].Lease })
-	_, err := store.Revoke(ctx, clientv3.LeaseID(lease))
-	require.NoError(t, err)
-	stopErr := app.Stop()
-	// The retirement loop repeats Stop so Kratos can cancel its transports.
-	require.NoError(t, app.Stop())
-	select {
-	case runErr := <-result:
-		for _, got := range []error{stopErr, runErr} {
-			require.ErrorIs(t, got, first)
-			require.ErrorIs(t, got, ownership.ErrFenced)
-			require.ErrorIs(t, got, rpctypes.ErrLeaseNotFound)
-		}
-	case <-ctx.Done():
-		t.Fatal("Kratos did not complete shutdown")
-	}
-	store.locked(func() { require.Equal(t, 2, store.revokes[lease]) })
 }
 
 // Deliver the failed comparison after Deregister has cancelled the monitor.
@@ -196,7 +83,47 @@ func TestDeregisterDuringLastCheck(t *testing.T) {
 		}
 		require.False(t, r.gate.node.Valid())
 		synctest.Wait()
-		require.Empty(t, store.leases)
+		require.Len(t, store.leases, 2)
+		require.Empty(t, store.revokes)
 		require.Equal(t, s.ID, string(store.rows["/pantheon-local/pending/player"].Value))
+	})
+}
+
+// Return a confirmed loss from the last boot renewal as release joins it.
+type lastRenewal struct {
+	*registryStore
+	started chan struct{}
+}
+
+func (l lastRenewal) KeepAliveOnce(ctx context.Context, id clientv3.LeaseID) (*clientv3.LeaseKeepAliveResponse, error) {
+	if id != 1 {
+		return l.registryStore.KeepAliveOnce(ctx, id)
+	}
+	close(l.started)
+	<-ctx.Done()
+	return nil, rpctypes.ErrLeaseNotFound
+}
+
+func TestBootLostDuringRelease(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		store := newRegistryStore(t)
+		last := lastRenewal{store, make(chan struct{})}
+		store.client.Lease = last
+		r, s := store.start(t, "room")
+		require.NoError(t, r.Register(t.Context(), s))
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		select {
+		case <-last.started:
+		default:
+			t.Fatal("boot renewal not started")
+		}
+		require.True(t, r.gate.Ready())
+		require.ErrorIs(t, r.Deregister(t.Context(), s), ownership.ErrFenced)
+		require.ErrorIs(t, r.gate.Err(), ownership.ErrFenced)
+		require.Equal(t, 1, store.removals)
+		require.Equal(t, map[int64]int{int64(r.lease): 1}, store.revokes)
+		require.Contains(t, store.rows, r.boot.PendingKey)
 	})
 }

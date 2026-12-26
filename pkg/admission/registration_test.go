@@ -70,8 +70,15 @@ func (store *registryStore) start(t *testing.T, role string) (*registrar, *regis
 	require.NoError(t, err)
 	t.Cleanup(stop)
 	r := newRegistrar(store.client, New(node), func(context.Context) error { return nil })
-	r.leases = store
-	t.Cleanup(func() { require.NoError(t, r.close(context.Background(), "")) })
+	if store.client.ActiveConnection() == nil {
+		r.kv = store
+	}
+	t.Cleanup(func() {
+		prior := r.gate.Err()
+		if err := r.close(""); err != nil {
+			require.ErrorIs(t, prior, err)
+		}
+	})
 	s := &registry.ServiceInstance{
 		ID: node.BootID(), Name: name, Version: "v0.0.1",
 		Metadata: map[string]string{"svc": name, "ver": "v0.0.1", "profile": "DEV", "color": "local",
@@ -169,7 +176,9 @@ func TestRegistrarLifecycle(t *testing.T) {
 				require.Equal(t, 1, store.revokes[reg.Lease])
 				require.NotContains(t, store.rows, key)
 				require.NotContains(t, store.rows, slot)
-				require.Contains(t, store.leases, boot.Lease)
+				require.Empty(t, store.leases)
+				require.Equal(t, 1, store.revokes[boot.Lease])
+				require.Equal(t, 1, store.removals)
 				require.Equal(t, s.ID, string(store.rows[pending].Value))
 				require.Equal(t, reg.ModRevision, store.rows[pending].ModRevision)
 				_, _, err = ownership.StartForSlot(store.client, "DEV", s.Name, "local", role)
@@ -200,13 +209,14 @@ func TestDeregisterPreservesFailure(t *testing.T) {
 		store.locked(func() { store.revokeErr = context.DeadlineExceeded })
 		err := r.Deregister(t.Context(), s)
 		require.ErrorIs(t, err, original)
-		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.NotErrorIs(t, err, context.DeadlineExceeded)
 		require.Equal(t, "failed", g.Status().State)
 		store.locked(func() { store.revokeErr = nil })
-		require.NoError(t, r.Deregister(t.Context(), s))
+		require.ErrorIs(t, r.Deregister(t.Context(), s), original)
 		require.ErrorIs(t, g.Err(), original)
-		require.ErrorIs(t, g.Err(), context.DeadlineExceeded)
-		require.Equal(t, 1, store.revokes[lease])
+		require.Zero(t, store.removals)
+		require.Empty(t, store.revokes)
+		require.True(t, store.leases[lease])
 	})
 }
 
@@ -236,9 +246,9 @@ func TestRegistrationRace(t *testing.T) {
 		require.NoError(t, err)
 		tickRegistration()
 		require.False(t, a.gate.node.Valid())
-		require.Empty(t, store.leases)
+		require.Len(t, store.leases, 1)
 		require.ErrorIs(t, a.Deregister(t.Context(), first), ownership.ErrFenced)
-		require.Len(t, store.rows, 1)
+		require.Contains(t, store.rows, "/pantheon/boots/DEV/"+first.Name+"/local/"+first.ID)
 		require.Equal(t, first.ID, string(store.rows["/pantheon-local/pending/room"].Value))
 		_, _, err = ownership.StartForSlot(store.client, "DEV", first.Name, "local", "room")
 		require.ErrorIs(t, err, ownership.ErrFenced)
@@ -293,13 +303,22 @@ func TestRegistrationRejected(t *testing.T) {
 				synctest.Wait()
 				require.False(t, r.gate.node.Valid())
 				require.False(t, r.gate.Ready())
-				require.Empty(t, store.leases)
+				if fault == "lost reply" || fault == "lost boot" {
+					require.Empty(t, store.revokes)
+					require.Len(t, store.leases, 2)
+				} else {
+					require.Empty(t, store.leases)
+				}
 				switch {
 				case occupied != "":
 					require.Len(t, store.rows, 1)
 					require.Equal(t, "old", string(store.rows[occupied].Value))
+				case fault == "lost boot":
+					require.NotContains(t, store.rows, key)
+					require.NotContains(t, store.rows, pending)
 				case fault == "lost reply":
-					require.Len(t, store.rows, 1)
+					require.Contains(t, store.rows, key)
+					require.Contains(t, store.rows, slot)
 					require.Equal(t, s.ID, string(store.rows[pending].Value))
 					require.Zero(t, store.rows[pending].Lease)
 				default:
@@ -365,7 +384,8 @@ func TestRegistrationProofLoss(t *testing.T) {
 				require.Equal(t, "failed", r.gate.Status().State)
 				require.False(t, r.gate.node.Valid())
 				require.ErrorIs(t, r.gate.Err(), ownership.ErrFenced)
-				require.Empty(t, store.leases)
+				require.Len(t, store.leases, 2)
+				require.Empty(t, store.revokes)
 				store.locked(func() { store.cluster = 23 })
 				require.ErrorIs(t, r.Deregister(t.Context(), s), ownership.ErrFenced)
 				if fault == "slot lease" {
@@ -387,12 +407,12 @@ func TestRegistrationCloseWithoutDeregister(t *testing.T) {
 		require.NoError(t, r.Register(t.Context(), s))
 		synctest.Wait()
 		require.True(t, r.gate.Ready())
-		require.NoError(t, r.close(t.Context(), ""))
+		require.ErrorIs(t, r.close(""), errUnavailable)
 		tickRegistration()
 		require.False(t, r.gate.Ready())
 		require.Error(t, r.Register(t.Context(), s))
-		require.NotContains(t, store.rows, "/microservices/"+s.Name+"/"+s.ID)
-		require.NotContains(t, store.rows, "/pantheon-local/slots/player")
+		require.Contains(t, store.rows, "/microservices/"+s.Name+"/"+s.ID)
+		require.Contains(t, store.rows, "/pantheon-local/slots/player")
 		require.Equal(t, s.ID, string(store.rows["/pantheon-local/pending/player"].Value))
 	})
 }

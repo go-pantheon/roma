@@ -17,7 +17,6 @@ import (
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
-	"google.golang.org/grpc"
 )
 
 const (
@@ -26,25 +25,29 @@ const (
 )
 
 type registrar struct {
-	gate      *Gate
-	check     Probe
-	client    *clientv3.Client
-	leases    pb.LeaseClient
-	ctx       context.Context
-	cancel    context.CancelFunc
-	watch     sync.WaitGroup
-	mu        sync.Mutex
-	lease     clientv3.LeaseID
-	revokeErr error
-	closed    bool
-	cluster   uint64
-	value     string
+	gate     *Gate
+	check    Probe
+	client   *clientv3.Client
+	kv       pb.KVClient
+	ctx      context.Context
+	cancel   context.CancelFunc
+	watch    sync.WaitGroup
+	mu       sync.Mutex
+	lease    clientv3.LeaseID
+	result   error
+	boot     ownership.BootRecord
+	key      string
+	revision int64
+	proof    []clientv3.Cmp
+	deadline time.Time
+	closed   bool
+	value    string
 }
 
 func newRegistrar(client *clientv3.Client, g *Gate, check Probe) *registrar {
 	ctx, cancel := context.WithCancel(client.Ctx())
 	return &registrar{gate: g, check: check, client: client, ctx: ctx, cancel: cancel,
-		leases: pb.NewLeaseClient(client.ActiveConnection())}
+		kv: pb.NewKVClient(client.ActiveConnection())}
 }
 
 func NewRegistrar(client *clientv3.Client, g *Gate, check Probe) (registry.Registrar, func(), error) {
@@ -54,8 +57,8 @@ func NewRegistrar(client *clientv3.Client, g *Gate, check Probe) (registry.Regis
 	}
 	r := newRegistrar(client, g, check)
 	return r, func() {
-		if err := r.close(context.Background(), ""); err != nil {
-			slog.Warn("registration revoke unconfirmed, waiting for expiry")
+		if err := r.close(""); err != nil {
+			slog.Warn("registration retirement incomplete")
 		}
 		stop()
 	}, nil
@@ -152,11 +155,16 @@ func (r *registrar) Register(ctx context.Context, s *registry.ServiceInstance) (
 		return errUnavailable
 	}
 	node := r.gate.node
+	unpublished := true
 	defer func() {
 		if err != nil {
 			r.cancel()
-			node.Retire()
-			err = errors.Join(err, r.revoke(context.Background()))
+			if unpublished && node.Valid() {
+				err = errors.Join(err, r.rollback())
+			}
+			r.gate.fail(err)
+			ownership.StopBoot(node)
+			r.closed, r.result = true, err
 		}
 	}()
 	if !validInstance(s, node.BootID()) || r.gate.Status().State != "starting" {
@@ -166,6 +174,11 @@ func (r *registrar) Register(ctx context.Context, s *registry.ServiceInstance) (
 	if err != nil {
 		return err
 	}
+	if !boot.BoundTo(r.client) {
+		unpublished = false
+		return ownership.ErrFenced
+	}
+	r.boot = boot
 	value, err := json.Marshal(s)
 	if err != nil {
 		return err
@@ -173,7 +186,8 @@ func (r *registrar) Register(ctx context.Context, s *registry.ServiceInstance) (
 	if err = r.gate.eligible(ctx, r.check); err != nil {
 		return err
 	}
-	if err = r.checkBootLease(ctx, boot.Lease, boot.Cluster); err != nil {
+	if err = r.checkLease(ctx, boot.Lease); err != nil {
+		unpublished = errors.Is(err, errUnavailable)
 		return err
 	}
 	start := time.Now()
@@ -181,13 +195,21 @@ func (r *registrar) Register(ctx context.Context, s *registry.ServiceInstance) (
 	if err != nil {
 		return err
 	}
-	if grant == nil || grant.ID == 0 || grant.ID == boot.Lease || grant.GetClusterId() != boot.Cluster {
+	if grant == nil || grant.ID == 0 || grant.ID == boot.Lease || grant.GetClusterId() != boot.Cluster || !boot.BoundTo(r.client) {
+		unpublished = false
 		return ownership.ErrFenced
 	}
-	r.lease, r.cluster, r.value = grant.ID, boot.Cluster, string(value)
+	r.lease, r.value = grant.ID, string(value)
 	if grant.Error != "" || grant.TTL <= int64(freshness/time.Second) || !node.Valid() {
 		return ownership.ErrFenced
 	}
+	r.deadline = start.Add(time.Duration(min(grant.TTL, registrationTTL)) * time.Second)
+	unpublished, err = r.publish(ctx, s)
+	return err
+}
+
+func (r *registrar) publish(ctx context.Context, s *registry.ServiceInstance) (unpublished bool, err error) {
+	boot := r.boot
 	key := "/microservices/" + s.Name + "/" + s.ID
 	proof := unchanged(boot.Key, s.ID, boot.Lease, boot.Revision)
 	free := append(slices.Clone(proof), clientv3.Compare(clientv3.Version(key), "=", 0),
@@ -198,22 +220,23 @@ func (r *registrar) Register(ctx context.Context, s *registry.ServiceInstance) (
 		clientv3.OpPut(boot.PendingKey, s.ID),
 	).Commit()
 	if err != nil {
-		return err
+		return false, err
 	}
-	if tx == nil || !tx.Succeeded || tx.Header.GetClusterId() != boot.Cluster || tx.Header.GetRevision() <= boot.Revision ||
-		ctx.Err() != nil || r.ctx.Err() != nil || !node.Valid() {
-		return ownership.ErrFenced
+	unpublished = tx != nil && !tx.Succeeded && tx.Header.GetClusterId() == boot.Cluster && boot.BoundTo(r.client)
+	if tx == nil || !tx.Succeeded || !boot.BoundTo(r.client) || tx.Header.GetClusterId() != boot.Cluster || tx.Header.GetRevision() <= boot.Revision ||
+		ctx.Err() != nil || r.ctx.Err() != nil || !r.gate.node.Valid() {
+		return unpublished, ownership.ErrFenced
 	}
 	revision := tx.Header.Revision
 	proof = append(proof, unchanged(key, r.value, r.lease, revision)...)
 	proof = append(proof, unchanged(boot.SlotKey, s.ID, r.lease, revision)...)
 	proof = append(proof, unchanged(boot.PendingKey, s.ID, 0, revision)...)
-	deadline := start.Add(time.Duration(min(grant.TTL, registrationTTL)) * time.Second)
-	r.watch.Go(func() { r.monitor(boot.Lease, proof, deadline) })
-	return nil
+	r.key, r.revision, r.proof = key, revision, proof
+	r.watch.Go(r.monitor)
+	return false, nil
 }
 
-func (r *registrar) monitor(boot clientv3.LeaseID, proof []clientv3.Cmp, deadline time.Time) {
+func (r *registrar) monitor() {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for r.gate.node.Valid() {
@@ -222,11 +245,15 @@ func (r *registrar) monitor(boot clientv3.LeaseID, proof []clientv3.Cmp, deadlin
 		}
 		start := time.Now()
 		read, cancel := context.WithTimeout(r.ctx, probeLimit)
-		err := r.verify(read, boot, proof, &deadline)
+		err := r.verify(read)
 		cancel()
 		// A completed negative comparison survives cancellation by close.
-		if errors.Is(err, ownership.ErrFenced) || errors.Is(err, rpctypes.ErrLeaseNotFound) ||
-			!time.Now().Before(deadline) || !r.gate.node.Valid() {
+		if errors.Is(err, rpctypes.ErrLeaseNotFound) {
+			r.gate.fail(errors.Join(ownership.ErrFenced, err))
+			break
+		}
+		if errors.Is(err, ownership.ErrFenced) ||
+			!time.Now().Before(r.deadline) || !r.gate.node.Valid() {
 			break
 		}
 		if r.ctx.Err() != nil {
@@ -250,19 +277,14 @@ func (r *registrar) monitor(boot clientv3.LeaseID, proof []clientv3.Cmp, deadlin
 	}
 	r.gate.fail(ownership.ErrFenced)
 	r.gate.node.Retire()
-	if r.ctx.Err() == nil {
-		if err := r.revoke(context.Background()); err != nil {
-			slog.Warn("retired registration revoke unconfirmed, waiting for expiry")
-		}
-	}
 }
 
-func (r *registrar) checkBootLease(ctx context.Context, lease clientv3.LeaseID, cluster uint64) error {
+func (r *registrar) checkLease(ctx context.Context, lease clientv3.LeaseID) error {
 	ttl, err := r.client.TimeToLive(ctx, lease)
 	if err != nil {
 		return err
 	}
-	if ttl == nil || ttl.ID != lease || ttl.GetClusterId() != cluster || ttl.TTL < 0 {
+	if ttl == nil || ttl.ID != lease || ttl.GetClusterId() != r.boot.Cluster || ttl.TTL < 0 {
 		return ownership.ErrFenced
 	}
 	if ttl.TTL <= int64(freshness/time.Second) {
@@ -271,25 +293,28 @@ func (r *registrar) checkBootLease(ctx context.Context, lease clientv3.LeaseID, 
 	return nil
 }
 
-func (r *registrar) verify(ctx context.Context, boot clientv3.LeaseID, proof []clientv3.Cmp, deadline *time.Time) error {
+func (r *registrar) verify(ctx context.Context) error {
+	if !r.boot.BoundTo(r.client) {
+		return ownership.ErrFenced
+	}
 	sent := time.Now()
 	renewed, err := r.client.KeepAliveOnce(ctx, r.lease)
 	if err != nil {
 		return err
 	}
-	if renewed == nil || renewed.ID != r.lease || renewed.GetClusterId() != r.cluster ||
-		renewed.TTL <= 0 || !time.Now().Before(*deadline) {
+	if renewed == nil || renewed.ID != r.lease || renewed.GetClusterId() != r.boot.Cluster ||
+		renewed.TTL <= 0 || !time.Now().Before(r.deadline) {
 		return ownership.ErrFenced
 	}
-	*deadline = sent.Add(time.Duration(min(renewed.TTL, registrationTTL)) * time.Second)
-	if err := r.checkBootLease(ctx, boot, r.cluster); err != nil {
+	r.deadline = sent.Add(time.Duration(min(renewed.TTL, registrationTTL)) * time.Second)
+	if err := r.checkLease(ctx, r.boot.Lease); err != nil {
 		return err
 	}
-	tx, err := r.client.Txn(ctx).If(proof...).Commit()
+	tx, err := r.client.Txn(ctx).If(r.proof...).Commit()
 	if err != nil {
 		return err
 	}
-	if tx == nil || !tx.Succeeded || tx.Header.GetClusterId() != r.cluster {
+	if tx == nil || !tx.Succeeded || tx.Header.GetClusterId() != r.boot.Cluster || tx.Header.GetRevision() < r.revision {
 		return ownership.ErrFenced
 	}
 	if renewed.TTL <= int64(freshness/time.Second) {
@@ -298,66 +323,60 @@ func (r *registrar) verify(ctx context.Context, boot clientv3.LeaseID, proof []c
 	return ctx.Err()
 }
 
-// Revoke by the originally granted lease, never by name. A replacement under
-// another lease and the unleased pending record must survive cleanup.
-func (r *registrar) revoke(parent context.Context) error {
-	if r.lease == 0 || r.revokeErr != nil {
-		return r.revokeErr
+// A negative publication comparison is different from a lost commit reply.
+// Only a confirmed unpublished registration can release an unused grant.
+func (r *registrar) rollback() error {
+	if r.lease != 0 {
+		alive, err := r.gate.node.Alive(context.Background(), r.gate.node.BootID())
+		if err != nil {
+			return err
+		}
+		if !alive || !r.boot.BoundTo(r.client) {
+			return ownership.ErrFenced
+		}
+		if err := r.boot.RevokeRegistration(r.lease); err != nil {
+			return err
+		}
 	}
-	ctx, cancel := context.WithTimeout(parent, probeLimit)
-	defer cancel()
-	// clientv3.Lease marks Revoke repeatable. Use the same connection directly
-	// and end the interceptor's retry budget when the first RPC finishes.
-	resp, err := r.leases.LeaseRevoke(ctx, &pb.LeaseRevokeRequest{ID: int64(r.lease)},
-		grpc.OnFinish(func(error) { cancel() }))
-	err = rpctypes.Error(err)
-	switch {
-	case errors.Is(err, rpctypes.ErrLeaseNotFound):
-		err = errors.Join(ownership.ErrFenced, err)
-	case err == nil && (resp == nil || resp.Header.GetClusterId() != r.cluster):
-		err = ownership.ErrFenced
-	case err == nil:
-		r.lease = 0
-		return nil
-	}
-	r.revokeErr = err
-	g := r.gate
-	g.mu.Lock()
-	g.failure = errors.Join(g.failure, err)
-	g.status.State = "failed"
-	g.mu.Unlock()
-	if errors.Is(err, ownership.ErrFenced) {
-		g.node.Retire()
-	}
-	return err
+	return ownership.ReleaseBoot(r.gate.node)
 }
 
-func (r *registrar) close(ctx context.Context, expected string) error {
+func (r *registrar) close(expected string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if expected != "" && expected != r.value {
 		return errUnavailable
 	}
-	// Kratos retries Stop on retirement and only cancels transports after a
-	// nil Deregister. AfterStop still returns Gate.Err on this local-only retry.
 	if r.closed {
-		return nil
+		return r.result
 	}
 	r.closed = true
-	r.gate.BeginDrain()
+	g := r.gate
+	g.BeginDrain()
 	r.cancel()
 	r.watch.Wait()
-	err := r.revoke(ctx)
-	if expected == "" {
-		return err
+	if expected == "" && r.value == "" {
+		r.result = ownership.ReleaseBoot(g.node)
+		return r.result
 	}
-	return r.gate.Err()
+	if g.Err() == nil {
+		if expected == "" || g.Status().State != "drained" {
+			g.fail(errUnavailable)
+		} else if err := r.retire(); err != nil {
+			g.fail(err)
+		}
+	}
+	r.result = g.Err()
+	if r.result != nil {
+		ownership.StopBoot(g.node)
+	}
+	return r.result
 }
 
-func (r *registrar) Deregister(ctx context.Context, s *registry.ServiceInstance) error {
+func (r *registrar) Deregister(_ context.Context, s *registry.ServiceInstance) error {
 	value, err := json.Marshal(s)
 	if err != nil {
 		return errUnavailable
 	}
-	return r.close(ctx, string(value))
+	return r.close(string(value))
 }

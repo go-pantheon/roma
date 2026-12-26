@@ -23,13 +23,14 @@ type Status struct {
 }
 
 type Gate struct {
-	node     ownership.Node
-	mu       sync.Mutex
-	status   Status
-	expires  time.Time
-	deadline time.Time
-	failure  error
-	stopErr  error
+	node         ownership.Node
+	mu           sync.Mutex
+	status       Status
+	expires      time.Time
+	deadline     time.Time
+	failure      error
+	stopRecorded bool
+	releasing    bool
 }
 
 func New(node ownership.Node) *Gate {
@@ -39,12 +40,14 @@ func New(node ownership.Node) *Gate {
 func (g *Gate) failLocked(err error) {
 	if g.failure == nil {
 		g.failure = err
+	} else if !errors.Is(g.failure, err) {
+		g.failure = errors.Join(g.failure, err)
 	}
 	g.status.State = "failed"
 }
 
 func (g *Gate) updateLocked() {
-	if !g.node.Valid() {
+	if g.failure == nil && !g.releasing && !g.node.Valid() {
 		g.failLocked(ownership.ErrFenced)
 	}
 	switch g.status.State {
@@ -109,7 +112,7 @@ func (g *Gate) Err() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.updateLocked()
-	return errors.Join(g.failure, g.stopErr)
+	return g.failure
 }
 
 func (g *Gate) enter() bool {
@@ -143,8 +146,22 @@ func (g *Gate) RecordStop(err error) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.stopErr == nil {
-		g.stopErr = err
+	if !g.stopRecorded {
+		g.stopRecorded = true
+		g.failLocked(err)
 	}
-	g.status.State = "failed"
+}
+
+// Mark intentional release before stopping the boot. ReleaseBoot itself
+// still has to confirm ownership and the final revoke.
+func (g *Gate) releaseBoot() error {
+	g.mu.Lock()
+	g.updateLocked()
+	if g.status.State != "drained" {
+		g.mu.Unlock()
+		return ownership.ErrFenced
+	}
+	g.releasing = true
+	g.mu.Unlock()
+	return ownership.ReleaseBoot(g.node)
 }

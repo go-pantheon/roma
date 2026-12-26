@@ -58,59 +58,32 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 
 	profile.SetGRPCEndpoint(url)
 
-	drain := func(context.Context) error {
-		gate.BeginDrain()
-		gate.RecordStop(rooms.DrainResult())
-		return gate.Err()
-	}
 	var app *kratos.App
-	app = kratos.New(
+	app = admission.NewApp(gate, rr, rooms.DrainResult, []admission.Server{health, hs, gs},
 		kratos.ID(node.BootID()),
 		kratos.Name(label.Service),
 		kratos.Version(label.Version),
 		kratos.Metadata(md),
-		kratos.BeforeStart(func(context.Context) error {
-			if !node.Valid() {
-				return ownership.ErrFenced
-			}
-			return nil
-		}),
+		kratos.StopTimeout(3*time.Second),
 		kratos.AfterStart(func(ctx context.Context) error {
 			go stopOnRetirement(ctx, rooms.Done(), node, app.Stop)
 			return nil
 		}),
-		// AfterStop surfaces the original drain result even after deregistration.
-		kratos.BeforeStop(drain),
-		kratos.AfterStop(drain),
-		kratos.StopTimeout(3*time.Second),
-		kratos.Server(health, hs, gs),
-		kratos.Registrar(rr),
 	)
 	return app, nil
 }
 
-// Stop deregisters before cancelling transports. Retry if discovery was
-// unavailable at retirement. All business paths already refuse the boot.
 func stopOnRetirement(ctx context.Context, done <-chan struct{}, node ownership.Node, stop func() error) {
 	select {
 	case <-ctx.Done():
 		return
 	case <-done:
 	}
-	if node.Valid() {
+	if ctx.Err() != nil || node.Valid() {
 		return
 	}
-	for ctx.Err() == nil {
-		if err := stop(); err == nil {
-			return
-		} else {
-			slog.ErrorContext(ctx, "retired room deregistration failed", "error", err)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(time.Second):
-		}
+	if err := stop(); err != nil {
+		slog.ErrorContext(ctx, "retired room shutdown failed")
 	}
 }
 
@@ -198,6 +171,6 @@ func main() {
 	logger.Info("service is running", "service", bc.Label.Service)
 
 	if err = app.Run(); err != nil {
-		panic(err)
+		panic("room lifecycle failed")
 	}
 }

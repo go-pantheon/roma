@@ -33,7 +33,7 @@ func (n *shutdownNode) Alive(context.Context, string) (bool, error) { return n.V
 
 type shutdownRegistry struct {
 	ready    chan struct{}
-	retry    bool
+	failure  error
 	attempts atomic.Int32
 	drains   *atomic.Int32
 }
@@ -46,10 +46,8 @@ func (r *shutdownRegistry) Deregister(context.Context, *registry.ServiceInstance
 	if r.drains.Load() != 1 {
 		return errors.New("expected one drain before deregistration")
 	}
-	if r.attempts.Add(1) == 1 && r.retry {
-		return errors.New("registry unavailable")
-	}
-	return nil
+	r.attempts.Add(1)
+	return r.failure
 }
 
 type shutdownPlayer struct {
@@ -85,7 +83,7 @@ func checkShutdown(t *testing.T, want error, retire bool) {
 	require.NoError(t, err)
 	defer session.Close()
 	require.NoError(t, session.Call(func(c life.Context, _ *ownership.Window) error { c.Changed(); return nil }))
-	reg := &shutdownRegistry{ready: make(chan struct{}), retry: retire, drains: &store.saves}
+	reg := &shutdownRegistry{ready: make(chan struct{}), drains: &store.saves}
 	web := func() *http.Server {
 		return http.NewServer(http.Listener(bufconn.Listen(1024)), http.Endpoint(&url.URL{Scheme: "http", Host: "localhost"}))
 	}
@@ -118,16 +116,19 @@ func checkShutdown(t *testing.T, want error, retire bool) {
 	checkReady(503)
 	require.Zero(t, reg.drains.Load())
 	require.True(t, node.Valid())
-	attempts := int32(1)
 	if retire {
-		attempts = 2
+		reg.failure = errors.New("registry unavailable")
 		node.Retire()
 	} else {
 		require.NoError(t, app.Stop())
 	}
 	select {
 	case err := <-result:
-		require.Equal(t, attempts, reg.attempts.Load())
+		require.EqualValues(t, 1, reg.attempts.Load())
+		if retire {
+			require.ErrorIs(t, err, reg.failure)
+			require.ErrorIs(t, err, ownership.ErrFenced)
+		}
 		require.EqualValues(t, 1, store.saves.Load())
 		require.ErrorIs(t, err, want)
 	case <-time.After(6 * time.Second):

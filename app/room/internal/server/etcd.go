@@ -10,13 +10,16 @@ import (
 	"github.com/redis/go-redis/v9"
 	etcdclient "go.etcd.io/etcd/client/v3"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"google.golang.org/grpc"
 )
 
 func NewEtcd(conf *conf.Registry) (*etcdclient.Client, func(), error) {
 	client, err := etcdclient.New(etcdclient.Config{
-		Endpoints: conf.Etcd.Endpoints,
-		Username:  conf.Etcd.Username,
-		Password:  conf.Etcd.Password,
+		MaxUnaryRetries: 1,
+		DialOptions:     []grpc.DialOption{grpc.WithDisableRetry()},
+		Endpoints:       conf.Etcd.Endpoints,
+		Username:        conf.Etcd.Username,
+		Password:        conf.Etcd.Password,
 	})
 	if err != nil {
 		return nil, nil, err

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,13 +24,17 @@ const (
 )
 
 type boot struct {
-	client     *clientv3.Client
-	id, prefix string
-	lease      clientv3.LeaseID
-	cluster    uint64
-	slot       string
-	revision   int64
-	cancel     context.CancelFunc
+	client        *clientv3.Client
+	id, prefix    string
+	lease         clientv3.LeaseID
+	cluster       uint64
+	slot          string
+	endpoints     []string
+	done          chan struct{}
+	shutdownUntil time.Time
+	lost          bool
+	revision      int64
+	cancel        context.CancelFunc
 
 	mu                       sync.Mutex
 	sent, deadline, progress time.Time
@@ -64,6 +69,7 @@ type BootRecord struct {
 	Lease                    clientv3.LeaseID
 	Cluster                  uint64
 	Revision                 int64
+	owner                    *boot
 }
 
 func slotKeys(slot string) (string, string) {
@@ -81,13 +87,17 @@ func RegistrationFor(node Node, profile, service, color, slot string) (BootRecor
 		return BootRecord{}, ErrFenced
 	}
 	key, pending := slotKeys(slot)
-	return BootRecord{Key: n.prefix + n.id, SlotKey: key, PendingKey: pending,
+	return BootRecord{owner: n, Key: n.prefix + n.id, SlotKey: key, PendingKey: pending,
 		Lease: n.lease, Cluster: n.cluster, Revision: n.revision}, nil
 }
 
 func start(c *clientv3.Client, profile, service, color, slot string) (Node, func(), error) {
 	if c == nil || !segment(profile) || !segment(service) || !segment(color) {
 		return nil, nil, errors.New("invalid boot registry")
+	}
+	eps := c.Endpoints()
+	if slot != "" && c.ActiveConnection() != nil && (len(eps) != 1 || strings.TrimSpace(eps[0]) == "") {
+		return nil, nil, ErrFenced
 	}
 	ctx, stop := context.WithTimeout(c.Ctx(), 2*rpcLimit)
 	defer stop()
@@ -100,41 +110,72 @@ func start(c *clientv3.Client, profile, service, color, slot string) (Node, func
 		return nil, nil, ErrFenced
 	}
 	run, cancel := context.WithCancel(c.Ctx())
-	n := &boot{client: c, id: rand.Text(), prefix: "/pantheon/boots/" + profile + "/" + service + "/" + color + "/",
+	n := &boot{client: c, endpoints: eps, done: make(chan struct{}), id: rand.Text(), prefix: "/pantheon/boots/" + profile + "/" + service + "/" + color + "/",
 		lease: grant.ID, cluster: grant.GetClusterId(), slot: slot, cancel: cancel, sent: sent, deadline: expiry(sent, grant.TTL)}
-	if grant.Error != "" || !n.Valid() || (slot != "" && n.cluster == 0) {
+	if err := n.create(ctx, grant); err != nil {
 		n.Retire()
-		n.revoke()
-		return nil, nil, ErrFenced
-	}
-	key := n.prefix + n.id
-	free := []clientv3.Cmp{clientv3.Compare(clientv3.Version(key), "=", 0)}
-	if slot != "" {
-		active, pending := slotKeys(slot)
-		free = append(free, clientv3.Compare(clientv3.Version(active), "=", 0), clientv3.Compare(clientv3.Version(pending), "=", 0))
-	}
-	tx, err := c.Txn(ctx).If(free...).
-		Then(clientv3.OpPut(key, n.id, clientv3.WithLease(n.lease))).Commit()
-	if err != nil || tx == nil || !tx.Succeeded || tx.Header.GetClusterId() != n.cluster ||
-		(slot != "" && tx.Header.GetRevision() <= 0) || !n.Valid() {
-		n.Retire()
-		n.revoke()
-		if err != nil {
-			return nil, nil, err
+		if slot == "" {
+			n.revoke()
 		}
-		return nil, nil, ErrFenced
+		return nil, nil, err
 	}
-	n.revision = tx.Header.GetRevision()
 	stopProbes := n.startProbes(run)
-	done := make(chan struct{})
 	go func() {
-		defer close(done)
-		defer n.revoke()
+		defer close(n.done)
+		if slot == "" {
+			defer n.revoke()
+		}
 		defer stopProbes()
 		defer n.Retire()
 		n.renew(run)
 	}()
-	return n, func() { n.Retire(); <-done }, nil
+	return n, n.cleanup, nil
+}
+
+func (n *boot) create(ctx context.Context, grant *clientv3.LeaseGrantResponse) error {
+	c := n.client
+	if grant.Error != "" || !n.Valid() || (n.slot != "" && (n.cluster == 0 || !n.sameTarget(c))) {
+		return ErrFenced
+	}
+	key := n.prefix + n.id
+	free := []clientv3.Cmp{clientv3.Compare(clientv3.Version(key), "=", 0)}
+	if n.slot != "" {
+		active, pending := slotKeys(n.slot)
+		free = append(free, clientv3.Compare(clientv3.Version(active), "=", 0), clientv3.Compare(clientv3.Version(pending), "=", 0))
+	}
+	tx, err := c.Txn(ctx).If(free...).Then(clientv3.OpPut(key, n.id, clientv3.WithLease(n.lease))).Commit()
+	if err != nil {
+		return err
+	}
+	if tx == nil || tx.Header.GetClusterId() != n.cluster || (n.slot != "" && !n.sameTarget(c)) {
+		return ErrFenced
+	}
+	if !tx.Succeeded && n.slot != "" {
+		return errors.Join(ErrFenced, n.revokeLease(n.lease))
+	}
+	if !tx.Succeeded || (n.slot != "" && tx.Header.GetRevision() <= 0) || !n.Valid() {
+		return ErrFenced
+	}
+	n.revision = tx.Header.GetRevision()
+	return nil
+}
+
+func (n *boot) cleanup() {
+	// Only an unpublished, still live boot can be released by Wire.
+	if n.slot != "" && n.Valid() {
+		if err := ReleaseBoot(n); err != nil {
+			slog.Warn("unpublished boot release unconfirmed")
+		}
+	}
+	StopBoot(n)
+}
+
+func (n *boot) sameTarget(c *clientv3.Client) bool {
+	return c == n.client && slices.Equal(c.Endpoints(), n.endpoints)
+}
+
+func (b BootRecord) BoundTo(c *clientv3.Client) bool {
+	return b.owner != nil && b.owner.sameTarget(c)
 }
 
 func expiry(sent time.Time, ttl int64) time.Time {
@@ -150,7 +191,7 @@ func (n *boot) Valid() bool {
 }
 
 func (n *boot) valid(now time.Time) bool {
-	if !now.Before(n.deadline) || (!n.progress.IsZero() && now.Sub(n.progress) >= stallLimit) {
+	if !now.Before(n.deadline) || (!now.Before(n.shutdownUntil) && !n.progress.IsZero() && now.Sub(n.progress) >= stallLimit) {
 		n.retire()
 	}
 	return !n.retired
@@ -194,7 +235,7 @@ func (n *boot) Alive(ctx context.Context, id string) (bool, error) {
 	}
 	if id == n.id && (len(r.Kvs) != 1 || r.Kvs[0].GetLease() != int64(n.lease) ||
 		n.slot != "" && (string(r.Kvs[0].Key) != n.prefix+n.id || string(r.Kvs[0].Value) != n.id ||
-			r.Kvs[0].CreateRevision != n.revision || r.Kvs[0].ModRevision != n.revision)) {
+			r.Kvs[0].Version != 1 || r.Kvs[0].CreateRevision != n.revision || r.Kvs[0].ModRevision != n.revision)) {
 		n.Retire()
 		return false, ErrFenced
 	}
@@ -217,12 +258,14 @@ func (n *boot) renew(ctx context.Context) {
 			r, err := n.client.KeepAliveOnce(rpc, n.lease)
 			cancel()
 			if errors.Is(err, rpctypes.ErrLeaseNotFound) {
+				n.lose()
 				return
 			}
 			if err != nil {
 				continue
 			}
-			if r == nil || r.GetClusterId() != n.cluster || r.ID != n.lease {
+			if r == nil || r.GetClusterId() != n.cluster || r.ID != n.lease || r.TTL <= 0 || (n.slot != "" && !n.sameTarget(n.client)) {
+				n.lose()
 				return
 			}
 			n.confirm(sent, r.TTL)

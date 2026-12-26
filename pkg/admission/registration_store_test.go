@@ -29,6 +29,7 @@ type registryStore struct {
 	renewErr, revokeErr error
 	loseCommit          bool
 	beforePublish       func()
+	removals            int
 }
 
 func newRegistryStore(t *testing.T) *registryStore {
@@ -140,10 +141,17 @@ func (s *registryStore) Txn(_ context.Context, req *pb.TxnRequest, _ ...grpc.Cal
 	if len(req.Success) == 3 && req.Success[1].GetRequestPut() != nil && s.beforePublish != nil {
 		s.beforePublish()
 	}
+	deleting := len(req.Success) > 0 && req.Success[0].GetRequestDeleteRange() != nil
+	if deleting {
+		s.removals++
+	}
 	for _, cmp := range req.Compare {
 		if !matches(s.rows[string(cmp.Key)], cmp) {
 			return &pb.TxnResponse{Header: s.header()}, nil
 		}
+	}
+	if deleting {
+		return s.remove(req)
 	}
 	var puts []*pb.PutRequest
 	for _, op := range req.Success {
@@ -171,4 +179,22 @@ func (s *registryStore) Txn(_ context.Context, req *pb.TxnRequest, _ ...grpc.Cal
 		return nil, context.DeadlineExceeded
 	}
 	return &pb.TxnResponse{Header: s.header(), Succeeded: true}, nil
+}
+
+func (s *registryStore) remove(req *pb.TxnRequest) (*pb.TxnResponse, error) {
+	s.writes++
+	res := &pb.TxnResponse{Header: s.header(), Succeeded: true}
+	for _, op := range req.Success {
+		d := op.GetRequestDeleteRange()
+		if d == nil || len(d.RangeEnd) != 0 {
+			panic("expected exact delete")
+		}
+		data := &pb.DeleteRangeResponse{}
+		if _, ok := s.rows[string(d.Key)]; ok {
+			delete(s.rows, string(d.Key))
+			data.Deleted = 1
+		}
+		res.Responses = append(res.Responses, &pb.ResponseOp{Response: &pb.ResponseOp_ResponseDeleteRange{ResponseDeleteRange: data}})
+	}
+	return res, nil
 }

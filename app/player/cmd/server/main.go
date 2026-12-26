@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"sync"
 	"time"
 
 	"github.com/go-kratos/kratos/v3"
@@ -59,36 +58,18 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 
 	profile.SetGRPCEndpoint(url)
 
-	// Kratos replaces the BeforeStop error during deregistration. Keep the
-	// first drain result across deregistration retries and return it from Run.
-	var once sync.Once
-	drain := func(ctx context.Context) error {
-		once.Do(func() {
-			gate.BeginDrain()
-			stop, cancel := context.WithTimeout(ctx, constants.ManagerStopTimeout)
-			defer cancel()
-			gate.RecordStop(mgr.Stop(stop))
-		})
-		return gate.Err()
+	drain := func() error {
+		stop, cancel := context.WithTimeout(context.Background(), constants.ManagerStopTimeout)
+		defer cancel()
+		return mgr.Stop(stop)
 	}
-
 	var app *kratos.App
-	app = kratos.New(
+	app = admission.NewApp(gate, rr, drain, []admission.Server{health, hs, gs},
 		kratos.ID(node.BootID()),
 		kratos.Name(label.Service),
 		kratos.Version(label.Version),
 		kratos.Metadata(md),
-		kratos.Server(health, hs, gs),
-		kratos.Registrar(rr),
 		kratos.StopTimeout(constants.WorkerPersistTimeout),
-		kratos.BeforeStart(func(context.Context) error {
-			if !node.Valid() {
-				return ownership.ErrFenced
-			}
-			return nil
-		}),
-		kratos.BeforeStop(drain),
-		kratos.AfterStop(drain),
 		kratos.AfterStart(func(ctx context.Context) error {
 			go stopOnRetirement(ctx, node.Valid, app.Stop)
 			return nil
@@ -112,11 +93,8 @@ func stopOnRetirement(ctx context.Context, valid func() bool, stop func() error)
 		if valid() {
 			continue
 		}
-		// Kratos returns before cancelling the app if deregistration fails.
 		if err := stop(); err != nil {
-			slog.ErrorContext(ctx, "retired player shutdown failed", "error", err)
-			ticker.Reset(time.Second)
-			continue
+			slog.ErrorContext(ctx, "retired player shutdown failed")
 		}
 		return
 	}
@@ -212,6 +190,6 @@ func main() {
 	logger.Info("service is running", "service", bc.Label.Service)
 
 	if err = app.Run(); err != nil {
-		panic(err)
+		panic("player lifecycle failed")
 	}
 }
