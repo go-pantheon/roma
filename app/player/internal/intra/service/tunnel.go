@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"time"
 
 	"github.com/go-pantheon/fabrica-kit/profile"
@@ -114,6 +115,7 @@ func receive(stream intrav1.TunnelService_TunnelServer, session *life.Session, f
 }
 
 func (s *TunnelService) run(stream intrav1.TunnelService_TunnelServer, session *life.Session, binding *bindingv1.Envelope, out <-chan xnet.TunnelMessage) error {
+	var pushes pushSequence
 	frames := make(chan frame)
 	go receive(stream, session, frames)
 	for {
@@ -123,7 +125,7 @@ func (s *TunnelService) run(stream intrav1.TunnelService_TunnelServer, session *
 		case <-stream.Context().Done():
 			return stream.Context().Err()
 		case msg := <-out:
-			if err := send(stream, session, binding, msg); err != nil {
+			if err := pushes.send(stream, session, binding, msg); err != nil {
 				return err
 			}
 		case frame := <-frames:
@@ -138,7 +140,7 @@ func (s *TunnelService) run(stream intrav1.TunnelService_TunnelServer, session *
 			}
 			// Flush the command's responses before a possible client half-close.
 			for len(out) > 0 {
-				if err := send(stream, session, binding, <-out); err != nil {
+				if err := pushes.send(stream, session, binding, <-out); err != nil {
 					return err
 				}
 			}
@@ -146,7 +148,23 @@ func (s *TunnelService) run(stream intrav1.TunnelService_TunnelServer, session *
 	}
 }
 
-func send(stream intrav1.TunnelService_TunnelServer, session *life.Session, binding *bindingv1.Envelope, msg xnet.TunnelMessage) error {
+// Each binding has one writer. Requests keep the client index. Only
+// unsolicited frames consume a positive, stream-local sequence number.
+type pushSequence int32
+
+func (seq *pushSequence) number(resp *intrav1.TunnelResponse) error {
+	if resp.Envelope.CommandId != "" {
+		return nil
+	}
+	if *seq == math.MaxInt32 {
+		return ownership.ErrEnvelope
+	}
+	*seq++
+	resp.Index = int32(*seq)
+	return nil
+}
+
+func (seq *pushSequence) send(stream intrav1.TunnelService_TunnelServer, session *life.Session, binding *bindingv1.Envelope, msg xnet.TunnelMessage) error {
 	resp, ok := msg.(*intrav1.TunnelResponse)
 	if !ok || resp.Obj != binding.Uid {
 		return ownership.ErrEnvelope
@@ -159,6 +177,9 @@ func send(stream intrav1.TunnelService_TunnelServer, session *life.Session, bind
 	}
 	if !session.Valid() {
 		return ownership.ErrFenced
+	}
+	if err := seq.number(resp); err != nil {
+		return err
 	}
 	return core.SendFunc(stream, resp)
 }

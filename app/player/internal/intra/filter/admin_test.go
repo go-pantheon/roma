@@ -1,0 +1,179 @@
+package filter_test
+
+import (
+	"context"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/go-kratos/kratos/v3/middleware"
+	"github.com/go-pantheon/fabrica-kit/profile"
+	"github.com/go-pantheon/fabrica-kit/xcontext"
+	"github.com/go-pantheon/roma/app/player/internal/app/user/admin/biz"
+	"github.com/go-pantheon/roma/app/player/internal/app/user/admin/domain"
+	userregistry "github.com/go-pantheon/roma/app/player/internal/app/user/admin/registry"
+	"github.com/go-pantheon/roma/app/player/internal/app/user/admin/service"
+	"github.com/go-pantheon/roma/app/player/internal/conf"
+	"github.com/go-pantheon/roma/app/player/internal/core"
+	"github.com/go-pantheon/roma/app/player/internal/intra/filter"
+	"github.com/go-pantheon/roma/app/player/internal/server"
+	"github.com/go-pantheon/roma/app/player/internal/server/registry"
+	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
+	storagev1 "github.com/go-pantheon/roma/gen/api/server/player/admin/storage/v1"
+	adminv1 "github.com/go-pantheon/roma/gen/api/server/player/admin/user/v1"
+	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/universe/life"
+	"github.com/go-pantheon/roma/pkg/zerrors"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/encoding/protojson"
+)
+
+type localNode struct{}
+
+func (localNode) BootID() string                              { return "local" }
+func (localNode) Valid() bool                                 { return true }
+func (localNode) Alive(context.Context, string) (bool, error) { return true, nil }
+func (localNode) Retire()                                     {}
+
+type snapshots struct{ reads atomic.Int32 }
+
+func (s *snapshots) GetByID(_ context.Context, p *dbv1.UserProto, _ []life.ModuleKey) error {
+	s.reads.Add(1)
+	p.Version = 42
+	return nil
+}
+
+func (s *snapshots) GetList(_ context.Context, _, _ int64, conds map[life.ModuleKey]*dbv1.UserModuleProto, _ []life.ModuleKey) ([]*dbv1.UserProto, int64, error) {
+	s.reads.Add(1)
+	if conds["basic"].GetBasic().GetName() != "alice" {
+		return nil, 0, nil
+	}
+	return []*dbv1.UserProto{{Id: 17, Version: 42}}, 1, nil
+}
+
+func TestUserAdminRouting(t *testing.T) {
+	t.Parallel()
+	defer profile.Init(profile.ServiceName(), profile.Profile(), profile.Color(), profile.Zone(), profile.Version(), profile.NodeName())
+	profile.Init("player", "dev", "blue", 0, "", "")
+	var loads atomic.Int32
+	m, stop := life.NewManager(slog.Default(), localNode{}, nil, life.NewContext, func(context.Context, int64, bool) (life.Persistent, bool, error) {
+		loads.Add(1)
+		return nil, false, &ownership.OwnedError{BootID: "remote"}
+	})
+	defer func() { require.NoError(t, stop()) }()
+	mgr := &core.Manager{Manager: m}
+	db := new(snapshots)
+	uc := biz.NewUserUseCase(mgr, domain.NewUserDomain(db, slog.Default()), slog.Default())
+	admin := userregistry.NewUserRegistrar(service.NewUserAdmin(slog.Default(), uc))
+	reg := &registry.AdminRegistrars{Rgs: []registry.Registrar{admin}}
+	checkHTTP(t, mgr, reg)
+	checkGRPC(t, mgr, reg)
+	require.EqualValues(t, 4, db.reads.Load())
+	require.Zero(t, loads.Load())
+
+	ctx := xcontext.AppendToServerContext(t.Context(), xcontext.CtxStatus, "3", xcontext.CtxOID, "17")
+	for _, wrap := range []middleware.Middleware{filter.NewGrpcFilter(mgr).Server(), filter.NewHttpFilter(mgr).Server()} {
+		write := wrap(func(context.Context, any) (any, error) {
+			t.Error("write reached handler without ownership")
+			return nil, nil
+		})
+		_, err := write(ctx, &storagev1.AddItemRequest{Id: 17})
+		var owned *ownership.OwnedError
+		require.ErrorAs(t, err, &owned)
+		require.Equal(t, "remote", owned.BootID)
+	}
+	require.EqualValues(t, 2, loads.Load())
+	profile.Init("player", "prod", "blue", 0, "", "")
+	read := filter.NewHttpFilter(mgr).Server()(func(context.Context, any) (any, error) {
+		t.Error("admin HTTP enabled outside dev")
+		return nil, nil
+	})
+	_, err := read(ctx, &adminv1.GetByIdRequest{Id: 17})
+	require.ErrorIs(t, err, zerrors.ErrProfileIllegal)
+	require.EqualValues(t, 2, loads.Load())
+}
+
+func checkGRPC(t *testing.T, mgr *core.Manager, reg *registry.AdminRegistrars) {
+	t.Helper()
+	s := server.NewGRPCServer(&conf.Server{Grpc: &conf.Server_GRPC{}}, slog.Default(), filter.NewGrpcFilter(mgr), &registry.ServiceRegistrars{}, reg, localNode{})
+	l := bufconn.Listen(1 << 20)
+	go func() {
+		if err := s.Serve(l); err != nil {
+			t.Error(err)
+		}
+	}()
+	defer func() { require.NoError(t, s.Stop(context.Background())) }()
+	cc, err := grpc.NewClient("passthrough:///player", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+		return l.DialContext(ctx)
+	}))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+	client := adminv1.NewUserAdminClient(cc)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	byID := &adminv1.GetByIdRequest{Id: 17}
+	list := &adminv1.UserListRequest{Cond: &adminv1.GetUserListCond{Name: "alice"}}
+	get, err := client.GetById(metadata.AppendToOutgoingContext(ctx, xcontext.CtxStatus, "3", xcontext.CtxOID, "17"), byID)
+	require.NoError(t, err)
+	require.EqualValues(t, 17, get.GetUser().GetId())
+	require.Contains(t, get.User.Detail, `"version":42`)
+	page, err := client.UserList(metadata.AppendToOutgoingContext(ctx, xcontext.CtxStatus, "4"), list)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, page.Total)
+	require.Len(t, page.Users, 1)
+	require.EqualValues(t, 17, page.Users[0].Id)
+	for _, role := range []string{"", "1", "2"} {
+		caller := metadata.AppendToOutgoingContext(ctx, xcontext.CtxStatus, role, xcontext.CtxOID, "17")
+		_, err = client.GetById(caller, byID)
+		require.Equal(t, codes.PermissionDenied, status.Code(err))
+		_, err = client.UserList(caller, list)
+		require.Equal(t, codes.PermissionDenied, status.Code(err))
+	}
+}
+
+func checkHTTP(t *testing.T, mgr *core.Manager, reg *registry.AdminRegistrars) {
+	t.Helper()
+	s := server.NewHTTPServer(&conf.Server{Http: &conf.Server_HTTP{}}, slog.Default(), filter.NewHttpFilter(mgr), &registry.ServiceRegistrars{}, &registry.GateRegistrars{}, reg)
+	get := func(path, role string, want int) []byte {
+		t.Helper()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
+		req.Header.Set(xcontext.CtxStatus, role)
+		req.Header.Set(xcontext.CtxOID, "17")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, req)
+		require.Equal(t, want, w.Code, w.Body.String())
+		return w.Body.Bytes()
+	}
+	const detail, list = "/admin/users/17", "/admin/users/list?cond.name=alice"
+	user := new(adminv1.GetByIdResponse)
+	require.NoError(t, protojson.Unmarshal(get(detail, "4", http.StatusOK), user))
+	require.EqualValues(t, 17, user.GetUser().GetId())
+	page := new(adminv1.UserListResponse)
+	require.NoError(t, protojson.Unmarshal(get(list, "3", http.StatusOK), page))
+	require.EqualValues(t, 1, page.Total)
+	get(detail, "1", http.StatusForbidden)
+	get(list, "2", http.StatusForbidden)
+}
+
+func BenchmarkUserAdminReadFilter(b *testing.B) {
+	ctx := xcontext.AppendToServerContext(b.Context(), xcontext.CtxStatus, "3", xcontext.CtxOID, "17")
+	req := &adminv1.GetByIdRequest{Id: 17}
+	reply := &adminv1.GetByIdResponse{User: &adminv1.UserProto{Id: 17}}
+	read := filter.NewGrpcFilter(nil).Server()(func(context.Context, any) (any, error) { return reply, nil })
+	b.ReportAllocs()
+	for b.Loop() {
+		if got, err := read(ctx, req); err != nil || got != reply {
+			b.Fatal(got, err)
+		}
+	}
+}

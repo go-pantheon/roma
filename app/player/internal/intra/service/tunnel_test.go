@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -160,10 +161,12 @@ func TestPlayerStreamLogin(t *testing.T) {
 	push, err := stream.Recv()
 	require.NoError(t, err)
 	require.True(t, proto.Equal(ownership.Reply(b), push.Envelope))
+	require.Equal(t, int32(1), push.Index)
 	out, err := stream.Recv()
 	require.NoError(t, err)
 	require.Equal(t, int64(17), out.Obj)
 	require.True(t, proto.Equal(ownership.Reply(req.Envelope), out.Envelope))
+	require.Equal(t, req.Index, out.Index)
 	sc := new(msg.SCLogin)
 	require.NoError(t, proto.Unmarshal(out.Data, sc))
 	require.True(t, sc.Newborn)
@@ -204,4 +207,16 @@ func TestPlayerStreamInvalidBindAndRedirect(t *testing.T) {
 	_, err := stream.Recv()
 	require.ErrorIs(t, err, io.EOF)
 	require.Zero(t, login.calls.Load())
+}
+
+func TestPushSequenceStopsBeforeWrap(t *testing.T) {
+	t.Parallel()
+	last := pushSequence(math.MaxInt32 - 1)
+	ordinary := &intra.TunnelResponse{Index: 5, Envelope: &binding.Envelope{CommandId: "request"}}
+	require.NoError(t, last.number(ordinary))
+	require.Equal(t, int32(5), ordinary.Index)
+	push := &intra.TunnelResponse{Envelope: &binding.Envelope{}}
+	require.NoError(t, last.number(push))
+	require.Equal(t, int32(math.MaxInt32), push.Index)
+	require.ErrorIs(t, last.number(push), ownership.ErrEnvelope)
 }

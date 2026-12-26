@@ -146,7 +146,11 @@ func execute(ctx context.Context, db *pg.DB, bc *conf.Bootstrap, dir, op string,
 		if mc.Source == "" {
 			return nil, errors.New("missing mongo source")
 		}
-		client, err := mongo.Connect(options.Client().ApplyURI(mc.Source).SetRetryWrites(false).SetServerSelectionTimeout(4 * time.Second))
+		source := mc.Source
+		if !strings.Contains(source, "://") {
+			source = "mongodb://" + source
+		}
+		client, err := mongo.Connect(options.Client().ApplyURI(source).SetRetryWrites(false).SetServerSelectionTimeout(4 * time.Second))
 		if err != nil {
 			return nil, err
 		}

@@ -155,7 +155,7 @@ func (s *Service) Register(ctx context.Context, t Terms) (Match, error) {
 		return m, nil
 	}
 	if err = s.evidence.prepare(ctx, m); err != nil {
-		return Match{}, err
+		return Match{}, s.evidenceError(ctx, m, err)
 	}
 	return s.Get(ctx, t.MatchID)
 }
@@ -176,16 +176,21 @@ func (s *Service) Settle(ctx context.Context, a Agreement) (Result, error) {
 		return r, err
 	}
 	if err = s.evidence.seal(ctx, m, a.Winner); err != nil {
-		// The tombstone can precede the PostgreSQL cancellation receipt.
-		if errors.Is(err, ErrCancelled) {
-			current, readErr := s.Get(ctx, a.MatchID)
-			if readErr != nil || current.State != Cancelled {
-				return Result{}, errors.Join(ErrPending, readErr)
-			}
-		}
-		return Result{}, err
+		return Result{}, s.evidenceError(ctx, m, err)
 	}
 	return s.confirm(ctx, r)
+}
+
+// A Mongo tombstone fences writes before PostgreSQL confirms cancellation.
+func (s *Service) evidenceError(ctx context.Context, m Match, err error) error {
+	if !errors.Is(err, ErrCancelled) {
+		return err
+	}
+	current, readErr := s.Get(ctx, m.MatchID)
+	if readErr != nil || current.Terms != m.Terms || current.State != Cancelled {
+		return errors.Join(ErrPending, readErr)
+	}
+	return ErrCancelled
 }
 
 func (s *Service) confirm(ctx context.Context, r Result) (Result, error) {

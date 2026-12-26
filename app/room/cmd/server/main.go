@@ -70,6 +70,8 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 			return nil
 		}),
 		kratos.BeforeStop(func(context.Context) error { rooms.Drain(); return nil }),
+		// Deregistration overwrites BeforeStop errors. Run returns AfterStop's result.
+		kratos.AfterStop(func(context.Context) error { return rooms.DrainResult() }),
 		kratos.StopTimeout(3*time.Second),
 		kratos.Server(health, hs, gs),
 		kratos.Registrar(rr),

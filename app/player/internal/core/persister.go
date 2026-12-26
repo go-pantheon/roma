@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/go-pantheon/fabrica-kit/profile"
+	storageobj "github.com/go-pantheon/roma/app/player/internal/app/storage/gate/domain/object"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
 	userobj "github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain/object"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain/userregister"
@@ -66,6 +67,12 @@ func (s *UserPersister) restore(raw bson.Raw, allowCreate bool) (bool, error) {
 	for key, mod := range p.Modules {
 		if mod == nil || mod.Module == nil || s.user.Module(life.ModuleKey(key)) == nil {
 			return false, fmt.Errorf("unsupported player module %q", key)
+		}
+		if storage := mod.GetStorage(); storage != nil {
+			items := raw.Lookup("modules", key, "storage", "items")
+			if err := storageobj.ValidateItemBalances(items, storage.Items); err != nil {
+				return false, err
+			}
 		}
 	}
 	if err := s.user.DecodeServer(p); err != nil {

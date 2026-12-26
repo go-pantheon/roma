@@ -2,11 +2,18 @@ package data
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
+	"slices"
+	"sync"
+	"time"
 
+	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
-	"github.com/go-pantheon/fabrica-util/errors"
+	"github.com/go-pantheon/fabrica-util/data/db/pg"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/admin/domain"
+	"github.com/go-pantheon/roma/app/player/internal/app/user/directory"
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -16,111 +23,146 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 )
 
-const (
-	_mongoUserTableName = "user"
-)
-
-var _ domain.UserRepo = (*userMongoRepo)(nil)
-
 type userMongoRepo struct {
-	log  *slog.Logger
-	data *mongo.Database
-	coll *mongo.Collection
+	log         *slog.Logger
+	index       *directory.Index
+	coll        *mongo.Collection
+	repairMu    sync.Mutex
+	nextRepair  time.Time
+	after, last int64
 }
 
-func NewUserMongoRepo(data *mongo.Database, logger *slog.Logger) domain.UserRepo {
+func NewUserMongoRepo(data *mongo.Database, logger *slog.Logger, db *pg.DB) domain.UserRepo {
 	return &userMongoRepo{
-		data: data,
-		log:  logger.With("module", "player/user/admin/data"),
-		coll: data.Collection(_mongoUserTableName, options.Collection().SetReadPreference(readpref.Primary()).SetReadConcern(readconcern.Majority())),
+		log:   logger.With("module", "player/user/admin/data"),
+		index: directory.New(db, data.Name()),
+		coll:  data.Collection("user", options.Collection().SetReadPreference(readpref.Primary()).SetReadConcern(readconcern.Majority())),
 	}
 }
 
 func (r *userMongoRepo) GetByID(ctx context.Context, user *dbv1.UserProto, mods []life.ModuleKey) error {
-	if user.Id == 0 {
-		return errors.New("user id is required")
+	if user == nil || user.Id <= 0 {
+		return errors.New("positive user id is required")
 	}
-
-	filter := bson.M{"id": user.Id, "initializing": bson.M{"$ne": true}}
-	projection := bson.D{}
-
-	if len(mods) == 0 {
-		projection = append(projection, bson.E{Key: "_id", Value: 0})
-	} else {
-		projection = playerFields()
+	filter := bson.M{"id": user.Id, "initializing": bson.M{"$ne": true}, "version": bson.M{"$gt": 0}}
+	projection := bson.M{"_id": 0}
+	if len(mods) > 0 {
+		projection["id"], projection["sid"], projection["version"], projection["server_version"] = 1, 1, 1, 1
 		for _, mod := range mods {
-			projection = append(projection, bson.E{Key: "modules." + string(mod), Value: 1})
+			projection["modules."+string(mod)] = 1
 		}
 	}
-
-	opts := options.FindOne().SetProjection(projection)
-
-	err := r.coll.FindOne(ctx, filter, opts).Decode(user)
+	err := r.coll.FindOne(ctx, filter, options.FindOne().SetProjection(projection)).Decode(user)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return xerrors.ErrDBRecordNotFound
+	}
 	if err != nil {
-		if errors.Is(err, mongo.ErrNoDocuments) {
-			return xerrors.ErrDBRecordNotFound
-		}
-
-		return errors.Wrapf(err, "querying user %d", user.Id)
+		return fmt.Errorf("querying user %d: %w", user.Id, err)
 	}
-
 	return nil
 }
 
-func (r *userMongoRepo) GetList(ctx context.Context, start, limit int64, conds map[life.ModuleKey]*dbv1.UserModuleProto, mods []life.ModuleKey) (ret []*dbv1.UserProto, total int64, err error) {
-	filter := bson.M{"initializing": bson.M{"$ne": true}}
-	for key, cond := range conds {
-		if key != "basic" || cond.GetBasic() == nil {
-			return nil, 0, errors.New("unsupported user filter")
-		}
-		filter["modules.basic.basic.name"] = cond.GetBasic().Name
+func listFilter(start, limit int64, conds map[life.ModuleKey]*dbv1.UserModuleProto) (*string, error) {
+	if start < 0 || limit <= 0 || limit > profile.MaxPageSize {
+		return nil, errors.New("invalid player page")
 	}
+	if len(conds) == 0 {
+		return nil, nil
+	}
+	basic := conds["basic"].GetBasic()
+	if len(conds) != 1 || basic == nil {
+		return nil, errors.New("unsupported user filter")
+	}
+	return &basic.Name, nil
+}
 
-	total, err = r.coll.CountDocuments(ctx, filter)
+func (r *userMongoRepo) GetList(ctx context.Context, start, limit int64, conds map[life.ModuleKey]*dbv1.UserModuleProto, mods []life.ModuleKey) ([]*dbv1.UserProto, int64, error) {
+	name, err := listFilter(start, limit, conds)
 	if err != nil {
-		return nil, 0, errors.Wrap(err, "counting users failed")
+		return nil, 0, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	r.repair(ctx)
+	needBasic := name != nil && len(mods) > 0 && !slices.Contains(mods, "basic")
+	if needBasic {
+		mods = append(slices.Clip(mods), "basic")
 	}
 
-	if total == 0 {
-		return []*dbv1.UserProto{}, 0, nil
-	}
-
-	// Use the builder pattern for options
-	findOptions := options.Find().SetSkip(start).SetLimit(limit)
-
-	if len(mods) > 0 {
-		projection := playerFields()
-
-		for _, mod := range mods {
-			projection = append(projection, bson.E{Key: "modules." + string(mod), Value: 1})
-		}
-
-		findOptions.SetProjection(projection)
-	}
-
-	cursor, err := r.coll.Find(ctx, filter, findOptions)
+	ids, total, err := r.index.Page(ctx, start, limit, name)
 	if err != nil {
-		if errors.Is(err, mongo.ErrNoDocuments) {
-			return []*dbv1.UserProto{}, 0, nil
-		}
-
-		return nil, 0, errors.Wrap(err, "finding users failed")
+		return nil, 0, err
 	}
-
-	defer func() {
-		if closeErr := cursor.Close(ctx); closeErr != nil {
-			err = errors.Join(err, closeErr)
+	users := make([]*dbv1.UserProto, 0, len(ids))
+	for _, id := range ids {
+		u := &dbv1.UserProto{Id: id}
+		if err := r.GetByID(ctx, u, mods); err != nil {
+			return nil, 0, err
 		}
-	}()
-
-	var users []*dbv1.UserProto
-	if err = cursor.All(ctx, &users); err != nil {
-		return nil, 0, errors.Wrap(err, "decoding users failed")
+		if name != nil {
+			basic := u.Modules["basic"].GetBasic()
+			if basic == nil || basic.Name != *name {
+				return nil, 0, errors.New("player name changed during pagination")
+			}
+		}
+		if needBasic {
+			delete(u.Modules, "basic")
+		}
+		users = append(users, u)
 	}
-
 	return users, total, nil
 }
 
-func playerFields() bson.D {
-	return bson.D{{Key: "id", Value: 1}, {Key: "sid", Value: 1}, {Key: "version", Value: 1}, {Key: "server_version", Value: 1}}
+// Run at most one short repair batch per second per service instance.
+// A stale filtered page cannot force further writes or unbounded read retries.
+func (r *userMongoRepo) repair(ctx context.Context) {
+	if !r.repairMu.TryLock() {
+		return
+	}
+	defer r.repairMu.Unlock()
+	if time.Now().Before(r.nextRepair) {
+		return
+	}
+	r.nextRepair = time.Now().Add(time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	batch, err := r.index.Next(ctx, r.after, r.last)
+	if err != nil {
+		r.log.WarnContext(ctx, "player directory rotation failed")
+		return
+	}
+	if len(batch) == 0 {
+		r.after, r.last = 0, 0
+	}
+	for _, entry := range batch {
+		if ctx.Err() != nil {
+			return
+		}
+		r.after, r.last = entry.ID, entry.Last
+		if r.after == r.last {
+			r.after, r.last = 0, 0
+		}
+		if err := r.refresh(ctx, entry); err != nil {
+			r.log.WarnContext(ctx, "player directory repair pending", "id", entry.ID)
+		}
+	}
+}
+
+func (r *userMongoRepo) refresh(ctx context.Context, entry directory.Candidate) error {
+	u := &dbv1.UserProto{Id: entry.ID}
+	err := r.GetByID(ctx, u, []life.ModuleKey{"basic"})
+	if errors.Is(err, xerrors.ErrDBRecordNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	b := u.Modules["basic"].GetBasic()
+	if b == nil {
+		return errors.New("missing basic module")
+	}
+	if entry.Name != nil && string(entry.Name) == b.Name {
+		return nil
+	}
+	return r.index.Publish(ctx, u.Id, u.Version, b.Name)
 }

@@ -22,8 +22,11 @@ import (
 	"github.com/go-pantheon/roma/pkg/settlement"
 	"github.com/go-pantheon/roma/pkg/settlement/settletest"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/event"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/mongo/readconcern"
 )
@@ -49,6 +52,14 @@ func configFixture(t *testing.T, f settletest.Fixture) fixture {
 	yaml := fmt.Sprintf("label:\n  profile: test\n  color: blue\ndata:\n  postgresql:\n    source: %q\n    database: %s\n  mongo:\n    source: %q\n    database: %s\n", f.DSN, f.Name, f.URI, f.Name)
 	require.NoError(t, root.WriteFile("config.yaml", []byte(yaml), 0600))
 	return fixture{f, filepath.Join(dir, "config.yaml")}
+}
+
+func (f fixture) playerConfig(t *testing.T) fixture {
+	t.Helper()
+	source, ok := strings.CutPrefix(f.URI, "mongodb://")
+	require.True(t, ok)
+	f.URI = source
+	return configFixture(t, f.Fixture)
 }
 
 func (f fixture) call(t *testing.T, op, req string, out any) {
@@ -91,7 +102,18 @@ func TestRunMatchPostgres(t *testing.T) {
 
 func TestKillAfterSeal(t *testing.T) {
 	t.Parallel()
-	f := setup(t)
+	t.Run("uri", func(t *testing.T) {
+		t.Parallel()
+		testKillAfterSeal(t, setup(t))
+	})
+	t.Run("player", func(t *testing.T) {
+		t.Parallel()
+		testKillAfterSeal(t, setup(t).playerConfig(t))
+	})
+}
+
+func testKillAfterSeal(t *testing.T, f fixture) {
+	t.Helper()
 	ctx := t.Context()
 	dir := filepath.Dir(f.path)
 	work, err := exec.CommandContext(ctx, "go", "env", "GOWORK").Output()
@@ -280,6 +302,96 @@ func TestSettleDuringRevocation(t *testing.T) {
 	require.ErrorIs(t, err, settlement.ErrCancelled)
 	require.Equal(t, "cancelled", report(err))
 	require.Empty(t, out.Bytes())
+}
+
+func TestTombstoneRequiresCancellationReceipt(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, cmd string
+		confirmed bool
+	}{
+		{"register/revoking", "insert", false},
+		{"register/cancelled", "insert", true},
+		{"settle/revoking", "update", false},
+		{"settle/cancelled", "update", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			f := setup(t)
+			var m settlement.Match
+			f.call(t, "register", registration, &m)
+			require.Equal(t, settlement.Pending, m.State)
+			if !tc.confirmed {
+				_, err := f.DB.ExecContext(ctx, "ALTER TABLE pvp_settlements ADD CONSTRAINT block_cancel CHECK (state <> 'cancelled')")
+				require.NoError(t, err)
+			}
+
+			// Run cancellation on a separate connection after the pending read,
+			// just before the retry sends its Mongo write.
+			var cancelErr error
+			monitor := &event.CommandMonitor{Started: func(_ context.Context, e *event.CommandStartedEvent) {
+				if e.CommandName == tc.cmd {
+					cancelErr = run("cancel", f.path, "", strings.NewReader(`{"match_id":7,"generation":2}`), &bytes.Buffer{})
+				}
+			}}
+			client, err := mongo.Connect(options.Client().ApplyURI(f.URI).SetRetryWrites(false).SetMonitor(monitor))
+			require.NoError(t, err)
+			defer func() { require.NoError(t, client.Disconnect(context.Background())) }()
+			var scope string
+			require.NoError(t, f.DB.QueryRowContext(ctx, "SELECT scope FROM settlement_scope").Scan(&scope))
+			svc, err := settlement.Open(ctx, f.DB, scope, settlement.NewEvidence(client.Database(f.Name)))
+			require.NoError(t, err)
+			if tc.cmd == "insert" {
+				_, err = svc.Register(ctx, m.Terms)
+			} else {
+				_, err = svc.Settle(ctx, settlement.Agreement{Terms: m.Terms, Winner: m.PlayerA})
+			}
+			f.call(t, "match", `{"match_id":7}`, &m)
+			if tc.confirmed {
+				require.NoError(t, cancelErr)
+				require.Equal(t, settlement.Cancelled, m.State)
+				require.ErrorIs(t, err, settlement.ErrCancelled)
+				require.Equal(t, "cancelled", report(err))
+				return
+			}
+			var failure *pgconn.PgError
+			require.ErrorAs(t, cancelErr, &failure)
+			require.Equal(t, "block_cancel", failure.ConstraintName)
+			require.NoError(t, f.Mongo.Collection("pvp_evidence").FindOne(ctx, bson.M{"_id": m.Key, "closed": true, "revoked": true}).Err())
+			require.Equal(t, settlement.Revoking, m.State)
+			require.Equal(t, "pending", report(err))
+			require.ErrorIs(t, err, settlement.ErrPending)
+			require.NotErrorIs(t, err, settlement.ErrCancelled)
+
+			_, err = f.DB.ExecContext(ctx, "ALTER TABLE pvp_settlements DROP CONSTRAINT block_cancel")
+			require.NoError(t, err)
+			f.call(t, "recover", "{}", nil)
+			f.call(t, "register", registration, &m)
+			require.Equal(t, settlement.Cancelled, m.State)
+			err = run("settle", f.path, "", strings.NewReader(resultRequest), &bytes.Buffer{})
+			require.ErrorIs(t, err, settlement.ErrCancelled)
+			var count int
+			require.NoError(t, f.DB.QueryRowContext(ctx, "SELECT count(*) FROM settlement_outbox").Scan(&count))
+			require.Zero(t, count)
+		})
+	}
+}
+
+func TestPlayerMongoSource(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	bare := f.playerConfig(t)
+	bare.call(t, "init", "{}", nil)
+	f.call(t, "register", registration, nil)
+	_, err := f.DB.ExecContext(t.Context(), "UPDATE pvp_settlements SET state='revoking' WHERE match_id=7")
+	require.NoError(t, err)
+	bare.call(t, "recover", "{}", nil)
+	var m settlement.Match
+	f.call(t, "match", `{"match_id":7}`, &m)
+	require.Equal(t, settlement.Cancelled, m.State)
+	require.NoError(t, f.Mongo.Collection("pvp_evidence").FindOne(t.Context(), bson.M{"_id": m.Key, "revoked": true}).Err())
+	f.call(t, "recover", "{}", nil)
 }
 
 func TestRecoverDuringMongoOutage(t *testing.T) {

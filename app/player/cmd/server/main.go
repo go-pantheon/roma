@@ -5,6 +5,7 @@ import (
 	"flag"
 	"log/slog"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/go-kratos/kratos/v3"
@@ -54,6 +55,19 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 
 	profile.SetGRPCEndpoint(url)
 
+	// Kratos replaces the BeforeStop error during deregistration. Keep the
+	// first drain result across deregistration retries and return it from Run.
+	var once sync.Once
+	var drainErr error
+	drain := func(ctx context.Context) error {
+		once.Do(func() {
+			stop, cancel := context.WithTimeout(ctx, constants.ManagerStopTimeout)
+			defer cancel()
+			drainErr = mgr.Stop(stop)
+		})
+		return drainErr
+	}
+
 	var app *kratos.App
 	app = kratos.New(
 		kratos.Name(label.Service),
@@ -68,11 +82,8 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 			}
 			return nil
 		}),
-		kratos.BeforeStop(func(ctx context.Context) error {
-			drain, cancel := context.WithTimeout(ctx, constants.ManagerStopTimeout)
-			defer cancel()
-			return mgr.Stop(drain)
-		}),
+		kratos.BeforeStop(drain),
+		kratos.AfterStop(drain),
 		kratos.AfterStart(func(ctx context.Context) error {
 			go stopOnRetirement(ctx, node.Valid, app.Stop)
 			return nil

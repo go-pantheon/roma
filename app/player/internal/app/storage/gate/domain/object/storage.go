@@ -1,6 +1,7 @@
 package object
 
 import (
+	"strconv"
 	"time"
 
 	"github.com/go-pantheon/fabrica-util/errors"
@@ -10,6 +11,7 @@ import (
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/go-pantheon/roma/pkg/zerrors"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -64,6 +66,37 @@ func (o *Storage) EncodeServer() proto.Message {
 	return p
 }
 
+// ValidateItemBalances requires an integer in the original BSON for every
+// decoded balance. The driver also accepts case aliases and coerces null and false to zero.
+func ValidateItemBalances(items bson.RawValue, decoded map[int64]uint64) error {
+	if items.Type == 0 && len(decoded) == 0 {
+		return nil
+	}
+	doc, ok := items.DocumentOK()
+	if !ok {
+		return errors.New("invalid storage items")
+	}
+	entries, err := doc.Elements()
+	if err != nil {
+		return err
+	}
+	if len(entries) != len(decoded) {
+		return errors.New("storage item count mismatch")
+	}
+	for _, entry := range entries {
+		v := entry.Value()
+		if v.Type != bson.TypeInt32 && v.Type != bson.TypeInt64 {
+			return errors.Errorf("invalid storage balance for item %q", entry.Key())
+		}
+		id, err := strconv.ParseInt(entry.Key(), 10, 64)
+		count, exists := decoded[id]
+		if err != nil || !exists || v.AsInt64() < 0 || uint64(v.AsInt64()) != count {
+			return errors.Errorf("invalid storage balance for item %q", entry.Key())
+		}
+	}
+	return nil
+}
+
 func (o *Storage) DecodeServer(p proto.Message) error {
 	if p == nil {
 		return errors.New("storage decode server nil")
@@ -74,12 +107,13 @@ func (o *Storage) DecodeServer(p proto.Message) error {
 		return errors.Errorf("storage decode server invalid type: %T", p)
 	}
 
+	// A depleted balance can still own a recovery timer.
 	for id, count := range op.Items {
-		if prize, err := gamedata.TryNewItemPrize(id, count); err != nil {
-			return errors.Wrap(err, "decode item info")
-		} else {
-			o.Items[prize.Data().Id()] = NewItemInfo(prize.Data(), count)
+		data := gamedata.GetResourceItemData(id)
+		if data == nil {
+			return errors.Wrapf(zerrors.ErrGameDataNotFound, "decode item info: itemID=%d", id)
 		}
+		o.Items[id] = NewItemInfo(data, count)
 	}
 
 	for id, count := range op.Packs {

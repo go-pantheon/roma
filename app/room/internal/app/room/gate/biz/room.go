@@ -21,6 +21,7 @@ type RoomUseCase struct {
 	stopped   atomic.Bool
 	done      chan struct{}
 	drain     func()
+	drainErr  error
 }
 
 func NewRoomUseCase(repo domain.Directory, node ownership.Node) (*RoomUseCase, func()) {
@@ -36,8 +37,9 @@ func NewRoomUseCase(repo domain.Directory, node ownership.Node) (*RoomUseCase, f
 		cancel()
 		<-uc.done
 		ctx := context.Background()
-		if err := runtime.Stop(ctx); err != nil {
-			slog.ErrorContext(ctx, "room drain incomplete", "error", err)
+		uc.drainErr = runtime.Stop(ctx)
+		if uc.drainErr != nil {
+			slog.ErrorContext(ctx, "room drain incomplete", "error", uc.drainErr)
 		}
 	})
 	return uc, uc.drain
@@ -48,6 +50,12 @@ func (uc *RoomUseCase) Done() <-chan struct{} { return uc.done }
 
 // Drain closes admission before deregistration. Wire also calls it on startup failure.
 func (uc *RoomUseCase) Drain() { uc.drain() }
+
+// DrainResult waits for the same drain used by the shutdown hook and Wire cleanup.
+func (uc *RoomUseCase) DrainResult() error {
+	uc.Drain()
+	return uc.drainErr
+}
 
 func (uc *RoomUseCase) identity(ctx context.Context, body int64) (int64, int64, error) {
 	uid, oid := xcontext.UIDOrZero(ctx), xcontext.OIDOrZero(ctx)

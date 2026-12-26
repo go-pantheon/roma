@@ -83,16 +83,25 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 		cleanup()
 		return nil, nil, err
 	}
-	userRepo, err := data2.NewUserMongoRepo(database, node)
+	db, cleanup4, err := data.NewPostgreSQLClient(confData)
 	if err != nil {
 		cleanup3()
 		cleanup2()
 		cleanup()
 		return nil, nil, err
 	}
-	userDomain := domain.NewUserDomain(userRepo)
-	universalClient, cleanup4, err := data.NewRedisClient(confData)
+	userRepo, err := data2.NewUserMongoRepo(database, node, db)
 	if err != nil {
+		cleanup4()
+		cleanup3()
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
+	userDomain := domain.NewUserDomain(userRepo)
+	universalClient, cleanup5, err := data.NewRedisClient(confData)
+	if err != nil {
+		cleanup4()
 		cleanup3()
 		cleanup2()
 		cleanup()
@@ -102,6 +111,7 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 	discovery := client.NewDiscovery(clientv3Client)
 	conn, err := broadcaster.NewConn(logger, gateRouteTable, discovery)
 	if err != nil {
+		cleanup5()
 		cleanup4()
 		cleanup3()
 		cleanup2()
@@ -110,7 +120,7 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 	}
 	publisher := broadcaster.NewPublisher(conn)
 	pushRepo := data3.NewPushRepo(publisher, logger)
-	manager, cleanup5 := core.NewManager(logger, node, userDomain, pushRepo)
+	manager, cleanup6 := core.NewManager(logger, node, userDomain, pushRepo)
 	httpFilter := filter.NewHttpFilter(manager)
 	servicelessUseCase := registry.NewServicelessUseCase()
 	devUseCase := biz.NewDevUseCase(manager, logger)
@@ -146,7 +156,7 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 	storageRegistrar := registry6.NewStorageRegistrar(storageServiceServer)
 	heroRegistrar := registry7.NewHeroRegistrar(heroServiceServer)
 	gateRegistrars := registry.NewGateRegistrars(userRegistrar, devRegistrar, systemRegistrar, storageRegistrar, heroRegistrar)
-	domainUserRepo := data4.NewUserMongoRepo(database, logger)
+	domainUserRepo := data4.NewUserMongoRepo(database, logger, db)
 	domainUserDomain := domain5.NewUserDomain(domainUserRepo, logger)
 	bizUserUseCase := biz6.NewUserUseCase(manager, domainUserDomain, logger)
 	userAdminServer := service8.NewUserAdmin(logger, bizUserUseCase)
@@ -157,15 +167,6 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 	bizStorageUseCase := biz8.NewStorageUseCase(logger, storageDomain)
 	storageAdminServer := service10.NewStorageAdmin(logger, manager, bizStorageUseCase)
 	registryStorageRegistrar := registry10.NewStorageRegistrar(storageAdminServer)
-	db, cleanup6, err := data.NewPostgreSQLClient(confData)
-	if err != nil {
-		cleanup5()
-		cleanup4()
-		cleanup3()
-		cleanup2()
-		cleanup()
-		return nil, nil, err
-	}
 	orderRepo, err := data5.NewOrderPgRepo(db, logger)
 	if err != nil {
 		cleanup6()

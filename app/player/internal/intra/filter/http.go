@@ -5,9 +5,7 @@ import (
 
 	"github.com/go-kratos/kratos/v3/middleware"
 	"github.com/go-pantheon/fabrica-kit/profile"
-	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/roma/app/player/internal/core"
-	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/go-pantheon/roma/pkg/zerrors"
 )
 
@@ -25,22 +23,14 @@ func NewHttpFilter(mgr *core.Manager) *HttpFilter {
 
 func (md *HttpFilter) Server() middleware.Middleware {
 	return func(handler middleware.Handler) middleware.Handler {
-		return func(ctx context.Context, req any) (reply any, err error) {
+		next := withUserReads(handler, func(ctx context.Context, req any) (any, error) {
+			return executeEvent(ctx, md.mgr, handler, req)
+		})
+		return func(ctx context.Context, req any) (any, error) {
 			if !profile.IsDev() {
 				return nil, zerrors.ErrProfileIllegal
 			}
-
-			oid, err := xcontext.OID(ctx)
-			if err != nil {
-				return nil, err
-			}
-
-			err = md.mgr.ExecuteEvent(ctx, oid, func(wctx life.Context) (err error) {
-				reply, err = handler(wctx, req)
-				return
-			})
-
-			return reply, err
+			return next(ctx, req)
 		}
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-pantheon/fabrica-util/data/db/pg"
 	admindata "github.com/go-pantheon/roma/app/player/internal/app/user/admin/data"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/biz"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/data"
@@ -37,12 +38,15 @@ import (
 
 type playerLab struct {
 	db              *mongo.Database
+	index           *pg.DB
 	etcd            *clientv3.Client
 	id              string
 	pause           atomic.Bool
 	started, resume chan struct{}
 	resumeOnce      sync.Once
 	updates         atomic.Int32
+	scans           atomic.Int32
+	reads           atomic.Int32
 	lateID          atomic.Int64
 	rejected        atomic.Bool
 }
@@ -50,6 +54,12 @@ type playerLab struct {
 func (l *playerLab) unblock() { l.resumeOnce.Do(func() { close(l.resume) }) }
 
 func (l *playerLab) monitor(ctx context.Context, e *event.CommandStartedEvent) {
+	if e.CommandName == "find" {
+		l.reads.Add(1)
+	}
+	if e.CommandName == "aggregate" || e.CommandName == "find" && e.Command.Lookup("filter", "id").Type != bson.TypeInt64 {
+		l.scans.Add(1)
+	}
 	if e.CommandName != "update" {
 		return
 	}
@@ -95,6 +105,7 @@ func newLab(t *testing.T) *playerLab {
 		require.NoError(t, client.Disconnect(ctx))
 	})
 	l.db = client.Database("player_" + l.id)
+	l.index = labDirectory(t)
 	l.etcd, err = clientv3.New(clientv3.Config{Endpoints: []string{endpoint}, DialTimeout: 5 * time.Second})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, l.etcd.Close()) })
@@ -112,7 +123,7 @@ func (l *playerLab) start(t *testing.T) *labPlayer {
 	node, retire, err := ownership.Start(l.etcd, l.id, "player", "blue")
 	require.NoError(t, err)
 	t.Cleanup(retire)
-	repo, err := data.NewUserMongoRepo(l.db, node)
+	repo, err := data.NewUserMongoRepo(l.db, node, l.index)
 	require.NoError(t, err)
 	do := domain.NewUserDomain(repo)
 	log := slog.Default()
@@ -212,7 +223,7 @@ func TestPlayerOwnershipLab(t *testing.T) {
 	require.NoError(t, b.change(ctx, "saved", 11, false))
 	require.NoError(t, b.mgr.Stop(ctx))
 	l.check(t, 2, 3, 11, "", "saved")
-	admin := admindata.NewUserMongoRepo(l.db, slog.Default())
+	admin := admindata.NewUserMongoRepo(l.db, slog.Default(), l.index)
 	record := &dbv1.UserProto{Id: 17}
 	require.NoError(t, admin.GetByID(ctx, record, []life.ModuleKey{"basic"}))
 	require.Equal(t, int64(3), record.Version)
@@ -222,6 +233,7 @@ func TestPlayerOwnershipLab(t *testing.T) {
 	require.Equal(t, int64(1), total)
 	require.Len(t, matches, 1)
 	require.Equal(t, int64(17), matches[0].Id)
+	require.Zero(t, l.scans.Load(), "Mongo reads must target a single player")
 	c := l.start(t)
 	c.login(t, "C", false, "saved")
 	l.check(t, 3, 3, 11, c.node.BootID(), "saved")

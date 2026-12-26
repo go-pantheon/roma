@@ -1,0 +1,116 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/url"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/go-kratos/kratos/v3/registry"
+	"github.com/go-kratos/kratos/v3/transport/grpc"
+	"github.com/go-kratos/kratos/v3/transport/http"
+	"github.com/go-pantheon/fabrica-kit/xcontext"
+	"github.com/go-pantheon/fabrica-net/http/health"
+	"github.com/go-pantheon/roma/app/player/internal/conf"
+	"github.com/go-pantheon/roma/app/player/internal/core"
+	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/universe/life"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/test/bufconn"
+)
+
+type shutdownNode struct{ retired atomic.Bool }
+
+func (n *shutdownNode) Valid() bool                                 { return !n.retired.Load() }
+func (n *shutdownNode) Retire()                                     { n.retired.Store(true) }
+func (*shutdownNode) BootID() string                                { return "test" }
+func (n *shutdownNode) Alive(context.Context, string) (bool, error) { return n.Valid(), nil }
+
+type shutdownRegistry struct {
+	ready    chan struct{}
+	retry    bool
+	attempts atomic.Int32
+	drains   *atomic.Int32
+}
+
+func (r *shutdownRegistry) Register(context.Context, *registry.ServiceInstance) error {
+	close(r.ready)
+	return nil
+}
+func (r *shutdownRegistry) Deregister(context.Context, *registry.ServiceInstance) error {
+	if r.drains.Load() != 1 {
+		return errors.New("expected one drain before deregistration")
+	}
+	if r.attempts.Add(1) == 1 && r.retry {
+		return errors.New("registry unavailable")
+	}
+	return nil
+}
+
+type shutdownPlayer struct {
+	failure error
+	saves   atomic.Int32
+}
+
+func (*shutdownPlayer) ID() int64   { return 17 }
+func (*shutdownPlayer) Valid() bool { return true }
+func (*shutdownPlayer) Token() ownership.Token {
+	return ownership.Token{Epoch: 1, BootID: "test", ActivationID: "a"}
+}
+func (*shutdownPlayer) UnsafeObject() any             { return nil }
+func (p *shutdownPlayer) Save(context.Context) error  { p.saves.Add(1); return p.failure }
+func (*shutdownPlayer) Release(context.Context) error { return nil }
+
+func TestKratosShutdown(t *testing.T) {
+	t.Parallel()
+	failure := errors.New("final player save failed")
+	checkShutdown(t, failure, false)
+	checkShutdown(t, failure, true)
+	checkShutdown(t, nil, false)
+}
+
+func checkShutdown(t *testing.T, want error, retire bool) {
+	t.Helper()
+	node := new(shutdownNode)
+	store := &shutdownPlayer{failure: want}
+	manager, cleanup := life.NewManager(slog.Default(), node, nil, life.NewContext, func(context.Context, int64, bool) (life.Persistent, bool, error) { return store, false, nil })
+	defer func() { require.ErrorIs(t, cleanup(), want) }()
+	ctx := xcontext.AppendToServerContext(t.Context(), xcontext.CtxStatus, "1", xcontext.CtxUID, "17", xcontext.CtxOID, "17", xcontext.CtxSID, "5")
+	session, err := manager.Connect(ctx, 17, nil)
+	require.NoError(t, err)
+	defer session.Close()
+	require.NoError(t, session.Call(func(c life.Context, _ *ownership.Window) error { c.Changed(); return nil }))
+	reg := &shutdownRegistry{ready: make(chan struct{}), retry: retire, drains: &store.saves}
+	web := func() *http.Server {
+		return http.NewServer(http.Listener(bufconn.Listen(1024)), http.Endpoint(&url.URL{Scheme: "http", Host: "localhost"}))
+	}
+	rpc := grpc.NewServer(grpc.Listener(bufconn.Listen(1024)), grpc.Endpoint(&url.URL{Scheme: "grpc", Host: "localhost"}))
+	app := newApp(web(), rpc, &health.Server{Server: web()}, &conf.Label{Service: "player"}, reg, node, &core.Manager{Manager: manager})
+	result := make(chan error, 1)
+	go func() { result <- app.Run() }()
+	select {
+	case <-reg.ready:
+	case err := <-result:
+		t.Fatalf("Run ended before registration: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("registration timed out")
+	}
+	attempts := int32(1)
+	if retire {
+		attempts = 2
+		node.Retire()
+	} else {
+		require.NoError(t, app.Stop())
+	}
+	select {
+	case err := <-result:
+		require.Equal(t, attempts, reg.attempts.Load())
+		require.EqualValues(t, 1, store.saves.Load())
+		require.ErrorIs(t, err, want)
+	case <-time.After(6 * time.Second):
+		t.Fatal("shutdown timed out")
+	}
+}
