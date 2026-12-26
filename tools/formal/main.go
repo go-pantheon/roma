@@ -156,7 +156,18 @@ func isHold(argv []string) bool {
 
 func execute(ctx context.Context, argv []string, input io.ReadCloser, output io.Writer) int {
 	if isHold(argv) {
-		timer := time.NewTimer(10 * time.Minute)
+		duration := 10 * time.Minute
+		if mode, present := os.LookupEnv("PANTHEON_BENCH_HOLD"); present {
+			switch mode {
+			case "round":
+				duration = 30 * time.Minute
+			case "soak":
+				duration = 25 * time.Hour
+			default:
+				return 3
+			}
+		}
+		timer := time.NewTimer(duration)
 		defer timer.Stop()
 		select {
 		case <-ctx.Done():

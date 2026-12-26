@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"os"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -20,19 +22,56 @@ func TestHold(t *testing.T) {
 			t.Fatal("hold requires exactly /server hold")
 		}
 	}
-	for _, duration := range []time.Duration{time.Second, 10 * time.Minute} {
+}
+
+func TestHoldDuration(t *testing.T) {
+	const key = "PANTHEON_BENCH_HOLD"
+	t.Setenv(key, "")
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatal("cannot isolate default hold")
+	}
+	for _, tc := range []struct {
+		mode     string
+		duration time.Duration
+	}{{"unset", 10 * time.Minute}, {"round", 30 * time.Minute}, {"soak", 25 * time.Hour}} {
+		if tc.mode != "unset" {
+			t.Setenv(key, tc.mode)
+		}
+		for _, elapsed := range []time.Duration{time.Second, tc.duration} {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if elapsed < tc.duration {
+					time.AfterFunc(elapsed, cancel)
+				}
+				var output bytes.Buffer
+				start := time.Now()
+				code := execute(ctx, []string{"/server", "hold"}, nil, &output)
+				if code != 0 || output.Len() != 0 || time.Since(start) != elapsed {
+					t.Errorf("%s hold: exit %d after %s, want silent exit 0 after %s", tc.mode, code, time.Since(start), elapsed)
+				}
+			})
+		}
+	}
+}
+
+func TestHoldRejectsInvalidMode(t *testing.T) {
+	for _, mode := range []string{"", "ROUND", "round ", " soak", "soak\n", "30m", "25h", "default"} {
+		t.Setenv("PANTHEON_BENCH_HOLD", mode)
 		synctest.Test(t, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			if duration < 10*time.Minute {
-				time.AfterFunc(duration, cancel)
-			}
 			var output bytes.Buffer
 			start := time.Now()
-			if code := execute(ctx, []string{"/server", "hold"}, nil, &output); code != 0 || output.Len() != 0 || time.Since(start) != duration {
-				t.Fatal("hold must be silent and exit normally on cancellation or timeout")
+			code := execute(t.Context(), []string{"/server", "hold"}, nil, &output)
+			if code != 3 || output.Len() != 0 || time.Since(start) != 0 {
+				t.Errorf("invalid hold: exit %d after %s", code, time.Since(start))
 			}
 		})
+	}
+	t.Setenv("PANTHEON_BENCH_HOLD", "invalid")
+	var out bytes.Buffer
+	code := execute(t.Context(), []string{"/server", "seed"}, io.NopCloser(strings.NewReader("")), &out)
+	if code != 3 || out.String() != "{\"result\":\"not_run\"}\n" {
+		t.Fatal("hold mode affected seed dispatch")
 	}
 }
 
