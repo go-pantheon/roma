@@ -1,5 +1,4 @@
-// Command formal runs one two-gateway smoke job. The controller consumes
-// the synthetic UID pair in memory before recording checkpoint receipts.
+// Command formal seeds a control room or runs one two-gateway smoke job.
 package main
 
 import (
@@ -163,6 +162,9 @@ func execute(ctx context.Context, argv []string, input io.ReadCloser, output io.
 		case <-timer.C:
 		}
 		return 0
+	}
+	if len(argv) > 1 && argv[1] == "seed" {
+		return executeSeed(ctx, argv[2:], output, openSeed)
 	}
 	start := time.Now()
 	var r report

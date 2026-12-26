@@ -23,12 +23,15 @@ import (
 	binding "github.com/go-pantheon/roma/gen/api/server/binding/v1"
 	intra "github.com/go-pantheon/roma/gen/api/server/player/intra/v1"
 	services "github.com/go-pantheon/roma/gen/app/player/service"
+	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 )
@@ -86,20 +89,20 @@ func (l *loginServer) Login(ctx context.Context, in *msg.CSLogin) (*msg.SCLogin,
 	return l.UserServiceServer.Login(ctx, in)
 }
 
-func playerClient(t *testing.T, g *gateStore) (intra.TunnelServiceClient, *loginServer) {
+func playerClient(t *testing.T, g *gateStore, opts ...grpc.ServerOption) (intra.TunnelServiceClient, *loginServer) {
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	do := domain.NewUserDomain(userStore{g})
 	m, stop := core.NewManager(log, g, do, nil)
 	t.Cleanup(stop)
 	login := &loginServer{UserServiceServer: usersvc.NewUserService(log, biz.NewUserUseCase(m, do, nil, log))}
-	return servePlayer(t, m, login), login
+	return servePlayer(t, m, login, opts...), login
 }
 
-func servePlayer(t *testing.T, m *core.Manager, user msg.UserServiceServer) intra.TunnelServiceClient {
+func servePlayer(t *testing.T, m *core.Manager, user msg.UserServiceServer, opts ...grpc.ServerOption) intra.TunnelServiceClient {
 	t.Helper()
 	listener := bufconn.Listen(1 << 20)
-	server := grpc.NewServer()
+	server := grpc.NewServer(opts...)
 	intra.RegisterTunnelServiceServer(server, NewTunnelService(slog.Default(), m, services.NewPlayerServices(nil, nil, nil, nil, user)))
 	go func() {
 		if err := server.Serve(listener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
@@ -219,4 +222,28 @@ func TestPushSequenceStopsBeforeWrap(t *testing.T) {
 	require.NoError(t, last.number(push))
 	require.Equal(t, int32(math.MaxInt32), push.Index)
 	require.ErrorIs(t, last.number(push), ownership.ErrEnvelope)
+}
+
+func TestPlayerPreDrain(t *testing.T) {
+	t.Parallel()
+	store := new(gateStore)
+	gate := admission.New(store)
+	client, login := playerClient(t, store, grpc.ChainStreamInterceptor(ownership.ProbeContext(store), gate.Stream))
+	_, err := open(t, client).Recv()
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.Zero(t, store.acquired.Load())
+	gate.Refresh(t.Context(), func(context.Context) error { return nil })
+	stream := open(t, client)
+	b := bind(t, stream, "live")
+	require.Equal(t, "draining", gate.BeginDrain().State)
+	require.Equal(t, 1, gate.Status().Connections)
+	require.NoError(t, stream.Send(command(t, b, "late")))
+	_, err = stream.Recv()
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.Zero(t, login.calls.Load())
+	require.Equal(t, "drained", gate.Status().State)
+	_, err = open(t, client).Recv()
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.EqualValues(t, 1, store.acquired.Load())
+	require.True(t, store.Valid())
 }

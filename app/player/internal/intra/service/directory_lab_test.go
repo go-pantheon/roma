@@ -37,6 +37,9 @@ func labDirectory(t *testing.T) *pg.DB {
 		t.Fatal("cannot open D2 PostgreSQL")
 	}
 	t.Cleanup(pool.Close)
+	_, err = pool.Exec(t.Context(), `SELECT pg_advisory_xact_lock(hashtext('player_directory'));
+	DO $$ BEGIN IF to_regclass('public.player_directory') IS NULL THEN `+directory.Schema+` END IF; END; $$;`)
+	require.NoError(t, err)
 	return pg.NewDB(pool)
 }
 

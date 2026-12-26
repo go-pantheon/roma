@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"sync"
 	"time"
@@ -23,7 +24,9 @@ import (
 	"github.com/go-pantheon/fabrica-util/xtime"
 	"github.com/go-pantheon/roma/app/player/internal/conf"
 	"github.com/go-pantheon/roma/app/player/internal/core"
+	"github.com/go-pantheon/roma/app/player/internal/schema"
 	"github.com/go-pantheon/roma/gamedata"
+	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/universe/constants"
 )
@@ -38,7 +41,8 @@ func init() {
 	flag.StringVar(&flagGameDataDir, "gamedata", "gen/gamedata/json", "gamedata path, eg: -gamedata json")
 }
 
-func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, node ownership.Node, mgr *core.Manager) *kratos.App {
+func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, node ownership.Node, mgr *core.Manager, gate *admission.Gate) (*kratos.App, error) {
+	health.HandleFunc("/readyz", gate.ReadyHTTP)
 	md := map[string]string{
 		profile.ServiceKey: label.Service,
 		profile.ProfileKey: label.Profile,
@@ -50,7 +54,7 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 
 	url, err := gs.Endpoint()
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
 
 	profile.SetGRPCEndpoint(url)
@@ -58,18 +62,19 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 	// Kratos replaces the BeforeStop error during deregistration. Keep the
 	// first drain result across deregistration retries and return it from Run.
 	var once sync.Once
-	var drainErr error
 	drain := func(ctx context.Context) error {
 		once.Do(func() {
+			gate.BeginDrain()
 			stop, cancel := context.WithTimeout(ctx, constants.ManagerStopTimeout)
 			defer cancel()
-			drainErr = mgr.Stop(stop)
+			gate.RecordStop(mgr.Stop(stop))
 		})
-		return drainErr
+		return gate.Err()
 	}
 
 	var app *kratos.App
 	app = kratos.New(
+		kratos.ID(node.BootID()),
 		kratos.Name(label.Service),
 		kratos.Version(label.Version),
 		kratos.Metadata(md),
@@ -89,7 +94,7 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 			return nil
 		}),
 	)
-	return app
+	return app, nil
 }
 
 func stopOnRetirement(ctx context.Context, valid func() bool, stop func() error) {
@@ -118,7 +123,20 @@ func stopOnRetirement(ctx context.Context, valid func() bool, stop func() error)
 }
 
 func main() {
+	if handled, err := admission.Command(os.Args[1:], os.Stdout); handled {
+		if err != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	flag.Parse()
+	if flag.NArg() != 0 {
+		os.Exit(2)
+	}
+	initialize, err := admission.SchemaMode(true)
+	if err != nil {
+		panic(err)
+	}
 
 	flagConf, err := filepath.Abs(flagConf)
 	if err != nil {
@@ -151,6 +169,20 @@ func main() {
 		panic(err)
 	}
 
+	if initialize {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		if err := schema.Init(ctx, bc.Data); err != nil {
+			panic("player schema initialization failed")
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	err = schema.Verify(ctx, bc.Data)
+	cancel()
+	if err != nil {
+		panic("player schema verification failed")
+	}
 	profile.Init(bc.Label.Service, bc.Label.Profile, bc.Label.Color, bc.Label.Zone, bc.Label.Version, bc.Label.Node)
 
 	if err := xtime.InitSimple(bc.Label.Language); err != nil {

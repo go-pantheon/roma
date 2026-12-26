@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -23,7 +24,9 @@ import (
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/biz"
 	"github.com/go-pantheon/roma/app/room/internal/conf"
 	"github.com/go-pantheon/roma/app/room/internal/placement"
+	"github.com/go-pantheon/roma/app/room/internal/schema"
 	"github.com/go-pantheon/roma/gamedata"
+	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/ownership"
 )
 
@@ -37,7 +40,8 @@ func init() {
 	flag.StringVar(&gameDataDir, "gamedata", "gen/gamedata/json", "config path, eg: -gamedata json")
 }
 
-func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, shard placement.Shard, node ownership.Node, rooms *biz.RoomUseCase) *kratos.App {
+func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, shard placement.Shard, node ownership.Node, rooms *biz.RoomUseCase, gate *admission.Gate) (*kratos.App, error) {
+	health.HandleFunc("/readyz", gate.ReadyHTTP)
 	md := map[string]string{
 		profile.ServiceKey: label.Service,
 		profile.ProfileKey: label.Profile,
@@ -49,13 +53,19 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 	shard.Advertise(md, node)
 	url, err := gs.Endpoint()
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
 
 	profile.SetGRPCEndpoint(url)
 
+	drain := func(context.Context) error {
+		gate.BeginDrain()
+		gate.RecordStop(rooms.DrainResult())
+		return gate.Err()
+	}
 	var app *kratos.App
 	app = kratos.New(
+		kratos.ID(node.BootID()),
 		kratos.Name(label.Service),
 		kratos.Version(label.Version),
 		kratos.Metadata(md),
@@ -69,14 +79,14 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 			go stopOnRetirement(ctx, rooms.Done(), node, app.Stop)
 			return nil
 		}),
-		kratos.BeforeStop(func(context.Context) error { rooms.Drain(); return nil }),
-		// Deregistration overwrites BeforeStop errors. Run returns AfterStop's result.
-		kratos.AfterStop(func(context.Context) error { return rooms.DrainResult() }),
+		// AfterStop surfaces the original drain result even after deregistration.
+		kratos.BeforeStop(drain),
+		kratos.AfterStop(drain),
 		kratos.StopTimeout(3*time.Second),
 		kratos.Server(health, hs, gs),
 		kratos.Registrar(rr),
 	)
-	return app
+	return app, nil
 }
 
 // Stop deregisters before cancelling transports. Retry if discovery was
@@ -105,7 +115,20 @@ func stopOnRetirement(ctx context.Context, done <-chan struct{}, node ownership.
 }
 
 func main() {
+	if handled, err := admission.Command(os.Args[1:], os.Stdout); handled {
+		if err != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	flag.Parse()
+	if flag.NArg() != 0 {
+		os.Exit(2)
+	}
+	_, err := admission.SchemaMode(false)
+	if err != nil {
+		panic(err)
+	}
 
 	flagConf, err := filepath.Abs(flagConf)
 	if err != nil {
@@ -138,6 +161,12 @@ func main() {
 		panic(err)
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	err = schema.Verify(ctx, bc.Data)
+	cancel()
+	if err != nil {
+		panic("room schema verification failed")
+	}
 	profile.Init(bc.Label.Service, bc.Label.Profile, bc.Label.Color, bc.Label.Zone, bc.Label.Version, bc.Label.Node)
 
 	if err := xtime.Init(xtime.Config{

@@ -17,18 +17,14 @@ func New(db *pg.DB, scope string) *Index {
 	return &Index{db: db, scope: scope}
 }
 
-// Serialize concurrent startup DDL in one implicit transaction.
-func (d *Index) Init(ctx context.Context) error {
-	_, err := d.db.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('player_directory'));
-CREATE TABLE IF NOT EXISTS player_directory (
+// Schema is installed only by the explicit bootstrap and isolated test fixtures.
+const Schema = `CREATE TABLE public.player_directory (
  scope text NOT NULL, id bigint NOT NULL CHECK (id > 0),
  version bigint NOT NULL DEFAULT 0 CHECK (version >= 0),
  name bytea,
  PRIMARY KEY(scope,id), CHECK ((version=0) = (name IS NULL))
 );
-CREATE INDEX IF NOT EXISTS player_directory_name ON player_directory(scope,name,id) WHERE version>0`)
-	return err
-}
+CREATE INDEX player_directory_name ON public.player_directory(scope,name,id) WHERE version>0;`
 
 // Register before the first checkpoint so a crash after the Mongo commit cannot hide the ID.
 func (d *Index) Register(ctx context.Context, id int64) error {

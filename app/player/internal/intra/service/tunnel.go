@@ -100,16 +100,22 @@ type frame struct {
 
 // Recv may block until gRPC cancels the stream on handler return. Only this
 // reader touches Recv and only the handler writes to the stream.
-func receive(stream intrav1.TunnelService_TunnelServer, session *life.Session, frames chan<- frame) {
+func receive(stream intrav1.TunnelService_TunnelServer, session *life.Session, frames chan<- frame, next <-chan struct{}) {
 	for {
 		in, err := stream.Recv()
 		select {
 		case <-session.Done():
 			return
 		case frames <- frame{in, err}:
-			if err != nil {
-				return
-			}
+		}
+		if err != nil {
+			return
+		}
+		// Keep the admitted frame in flight through dispatch and reply flushing.
+		select {
+		case <-session.Done():
+			return
+		case <-next:
 		}
 	}
 }
@@ -117,7 +123,8 @@ func receive(stream intrav1.TunnelService_TunnelServer, session *life.Session, f
 func (s *TunnelService) run(stream intrav1.TunnelService_TunnelServer, session *life.Session, binding *bindingv1.Envelope, out <-chan xnet.TunnelMessage) error {
 	var pushes pushSequence
 	frames := make(chan frame)
-	go receive(stream, session, frames)
+	next := make(chan struct{}, 1)
+	go receive(stream, session, frames, next)
 	for {
 		select {
 		case <-session.Done():
@@ -144,6 +151,7 @@ func (s *TunnelService) run(stream intrav1.TunnelService_TunnelServer, session *
 					return err
 				}
 			}
+			next <- struct{}{}
 		}
 	}
 }

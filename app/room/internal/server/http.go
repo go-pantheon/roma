@@ -14,15 +14,17 @@ import (
 	"github.com/go-pantheon/roma/app/room/internal/conf"
 	"github.com/go-pantheon/roma/app/room/internal/intra/filter"
 	"github.com/go-pantheon/roma/app/room/internal/server/registry"
+	"github.com/go-pantheon/roma/pkg/admission"
 	devmd "github.com/go-pantheon/roma/pkg/universe/middleware/dev"
 )
 
 func NewHTTPServer(
 	c *conf.Server, logger *slog.Logger, filter *filter.HttpFilter,
-	svcRg *registry.ServiceRegistrars, gateRg *registry.GateRegistrars, adminRg *registry.AdminRegistrars,
+	svcRg *registry.ServiceRegistrars, gateRg *registry.GateRegistrars, adminRg *registry.AdminRegistrars, gate *admission.Gate,
 ) *http.Server {
 	var opts = []http.ServerOption{
 		protohttp.JSON,
+		http.Filter(gate.HTTP),
 		http.Middleware(
 			middleware.Chain(
 				recovery.Recovery(recovery.WithLogger(logger)),

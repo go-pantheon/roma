@@ -18,9 +18,6 @@ import (
 type orderPgRepo struct{ data *pg.DB }
 
 func NewOrderPgRepo(db *pg.DB, _ *slog.Logger) (domain.OrderRepo, error) {
-	if err := pkg.EnsureOrders(db); err != nil {
-		return nil, err
-	}
 	return OpenOrders(db), nil
 }
 

@@ -25,6 +25,7 @@ import (
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
 	storagev1 "github.com/go-pantheon/roma/gen/api/server/player/admin/storage/v1"
 	adminv1 "github.com/go-pantheon/roma/gen/api/server/player/admin/user/v1"
+	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/go-pantheon/roma/pkg/zerrors"
@@ -76,8 +77,9 @@ func TestUserAdminRouting(t *testing.T) {
 	uc := biz.NewUserUseCase(mgr, domain.NewUserDomain(db, slog.Default()), slog.Default())
 	admin := userregistry.NewUserRegistrar(service.NewUserAdmin(slog.Default(), uc))
 	reg := &registry.AdminRegistrars{Rgs: []registry.Registrar{admin}}
-	checkHTTP(t, mgr, reg)
-	checkGRPC(t, mgr, reg)
+	gate := admission.New(localNode{})
+	checkHTTP(t, mgr, reg, gate)
+	checkGRPC(t, mgr, reg, gate)
 	require.EqualValues(t, 4, db.reads.Load())
 	require.Zero(t, loads.Load())
 
@@ -103,9 +105,9 @@ func TestUserAdminRouting(t *testing.T) {
 	require.EqualValues(t, 2, loads.Load())
 }
 
-func checkGRPC(t *testing.T, mgr *core.Manager, reg *registry.AdminRegistrars) {
+func checkGRPC(t *testing.T, mgr *core.Manager, reg *registry.AdminRegistrars, gate *admission.Gate) {
 	t.Helper()
-	s := server.NewGRPCServer(&conf.Server{Grpc: &conf.Server_GRPC{}}, slog.Default(), filter.NewGrpcFilter(mgr), &registry.ServiceRegistrars{}, reg, localNode{})
+	s := server.NewGRPCServer(&conf.Server{Grpc: &conf.Server_GRPC{}}, slog.Default(), filter.NewGrpcFilter(mgr), &registry.ServiceRegistrars{}, reg, localNode{}, gate)
 	l := bufconn.Listen(1 << 20)
 	go func() {
 		if err := s.Serve(l); err != nil {
@@ -139,11 +141,14 @@ func checkGRPC(t *testing.T, mgr *core.Manager, reg *registry.AdminRegistrars) {
 		_, err = client.UserList(caller, list)
 		require.Equal(t, codes.PermissionDenied, status.Code(err))
 	}
+	gate.BeginDrain()
+	_, err = client.GetById(metadata.AppendToOutgoingContext(ctx, xcontext.CtxStatus, "3", xcontext.CtxOID, "17"), byID)
+	require.Equal(t, codes.Unavailable, status.Code(err))
 }
 
-func checkHTTP(t *testing.T, mgr *core.Manager, reg *registry.AdminRegistrars) {
+func checkHTTP(t *testing.T, mgr *core.Manager, reg *registry.AdminRegistrars, gate *admission.Gate) {
 	t.Helper()
-	s := server.NewHTTPServer(&conf.Server{Http: &conf.Server_HTTP{}}, slog.Default(), filter.NewHttpFilter(mgr), &registry.ServiceRegistrars{}, &registry.GateRegistrars{}, reg)
+	s := server.NewHTTPServer(&conf.Server{Http: &conf.Server_HTTP{}}, slog.Default(), filter.NewHttpFilter(mgr), &registry.ServiceRegistrars{}, &registry.GateRegistrars{}, reg, gate)
 	get := func(path, role string, want int) []byte {
 		t.Helper()
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
@@ -155,6 +160,8 @@ func checkHTTP(t *testing.T, mgr *core.Manager, reg *registry.AdminRegistrars) {
 		return w.Body.Bytes()
 	}
 	const detail, list = "/admin/users/17", "/admin/users/list?cond.name=alice"
+	get(detail, "4", http.StatusServiceUnavailable)
+	gate.Refresh(t.Context(), func(context.Context) error { return nil })
 	user := new(adminv1.GetByIdResponse)
 	require.NoError(t, protojson.Unmarshal(get(detail, "4", http.StatusOK), user))
 	require.EqualValues(t, 17, user.GetUser().GetId())

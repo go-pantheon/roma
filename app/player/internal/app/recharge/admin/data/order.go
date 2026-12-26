@@ -29,9 +29,6 @@ type orderPgRepo struct {
 }
 
 func NewOrderPgRepo(data *pg.DB, logger *slog.Logger) (domain.OrderRepo, error) {
-	if err := pkg.EnsureOrders(data); err != nil {
-		return nil, err
-	}
 	r := &orderPgRepo{
 		data: data,
 		log:  logger.With("module", "player/recharge/admin/data/order"),

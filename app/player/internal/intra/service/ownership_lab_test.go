@@ -24,6 +24,7 @@ import (
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
 	binding "github.com/go-pantheon/roma/gen/api/server/binding/v1"
 	intra "github.com/go-pantheon/roma/gen/api/server/player/intra/v1"
+	"github.com/go-pantheon/roma/pkg/data/mongoschema"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/stretchr/testify/require"
@@ -120,6 +121,8 @@ type labPlayer struct {
 
 func (l *playerLab) start(t *testing.T) *labPlayer {
 	t.Helper()
+	_, err := l.db.Collection("user").Indexes().CreateMany(t.Context(), mongoschema.UserIndexes())
+	require.NoError(t, err)
 	node, retire, err := ownership.Start(l.etcd, l.id, "player", "blue")
 	require.NoError(t, err)
 	t.Cleanup(retire)

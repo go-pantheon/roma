@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
 	"net/url"
 	"sync/atomic"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/domain"
 	"github.com/go-pantheon/roma/app/room/internal/conf"
 	"github.com/go-pantheon/roma/app/room/internal/placement"
+	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/space"
 	"github.com/stretchr/testify/require"
@@ -89,7 +91,19 @@ func checkShutdown(t *testing.T, want error, retire bool) {
 		return http.NewServer(http.Listener(bufconn.Listen(1024)), http.Endpoint(&url.URL{Scheme: "http", Host: "localhost"}))
 	}
 	rpc := grpc.NewServer(grpc.Listener(bufconn.Listen(1024)), grpc.Endpoint(&url.URL{Scheme: "grpc", Host: "localhost"}))
-	app := newApp(web(), rpc, &health.Server{Server: web()}, &conf.Label{Service: "room"}, reg, placement.Shard{Count: 1}, node, rooms)
+	gate := admission.New(node)
+	healthServer := &health.Server{Server: web()}
+	app, err := newApp(web(), rpc, healthServer, &conf.Label{Service: "room"}, reg, placement.Shard{Count: 1}, node, rooms, gate)
+	require.NoError(t, err)
+	require.Equal(t, node.BootID(), app.ID())
+	checkReady := func(want int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		healthServer.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), "GET", "/readyz", nil))
+		require.Equal(t, want, w.Code)
+		require.Empty(t, w.Body.String())
+	}
+	checkReady(503)
 	result := make(chan error, 1)
 	go func() { result <- app.Run() }()
 	select {
@@ -99,6 +113,12 @@ func checkShutdown(t *testing.T, want error, retire bool) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("registration timed out")
 	}
+	gate.Refresh(t.Context(), func(context.Context) error { return nil })
+	checkReady(200)
+	require.Equal(t, "drained", gate.BeginDrain().State)
+	checkReady(503)
+	require.Zero(t, reg.drains.Load())
+	require.True(t, node.Valid())
 	attempts := int32(1)
 	if retire {
 		attempts = 2

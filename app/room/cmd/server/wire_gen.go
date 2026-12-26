@@ -27,6 +27,7 @@ import (
 	"github.com/go-pantheon/roma/app/room/internal/server"
 	"github.com/go-pantheon/roma/app/room/internal/server/registry"
 	service2 "github.com/go-pantheon/roma/gen/app/room/service"
+	"github.com/go-pantheon/roma/pkg/admission"
 	"log/slog"
 )
 
@@ -51,7 +52,21 @@ func initApp(confServer *conf.Server, label *conf.Label, confRegistry *conf.Regi
 		cleanup()
 		return nil, nil, err
 	}
-	node, cleanup4, err := placement.Start(client, label)
+	shard, err := placement.Preference()
+	if err != nil {
+		cleanup3()
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
+	probe, err := server.NewDependencies(database, universalClient)
+	if err != nil {
+		cleanup3()
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
+	node, cleanup4, err := server.NewNode(client, label, shard, probe)
 	if err != nil {
 		cleanup3()
 		cleanup2()
@@ -73,11 +88,11 @@ func initApp(confServer *conf.Server, label *conf.Label, confRegistry *conf.Regi
 	roomAdminServer := service4.NewRoomAdmin(logger, bizRoomUseCase)
 	registryRoomRegistrar := registry4.NewRoomRegistrar(roomAdminServer)
 	adminRegistrars := registry.NewAdminRegistrars(registryRoomRegistrar)
-	httpServer := server.NewHTTPServer(confServer, logger, httpFilter, serviceRegistrars, gateRegistrars, adminRegistrars)
+	gate := admission.New(node)
+	httpServer := server.NewHTTPServer(confServer, logger, httpFilter, serviceRegistrars, gateRegistrars, adminRegistrars, gate)
 	grpcFilter := filter.NewGrpcFilter()
-	grpcServer := server.NewGRPCServer(confServer, logger, grpcFilter, serviceRegistrars, adminRegistrars, node)
-	registrar := server.NewRegistrar(client)
-	shard, err := placement.Preference()
+	grpcServer := server.NewGRPCServer(confServer, logger, grpcFilter, serviceRegistrars, adminRegistrars, node, gate)
+	registrar, cleanup6, err := admission.NewRegistrar(client, gate, probe)
 	if err != nil {
 		cleanup5()
 		cleanup4()
@@ -86,8 +101,18 @@ func initApp(confServer *conf.Server, label *conf.Label, confRegistry *conf.Regi
 		cleanup()
 		return nil, nil, err
 	}
-	app := newApp(httpServer, grpcServer, healthServer, label, registrar, shard, node, roomUseCase)
+	app, err := newApp(httpServer, grpcServer, healthServer, label, registrar, shard, node, roomUseCase, gate)
+	if err != nil {
+		cleanup6()
+		cleanup5()
+		cleanup4()
+		cleanup3()
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
 	return app, func() {
+		cleanup6()
 		cleanup5()
 		cleanup4()
 		cleanup3()

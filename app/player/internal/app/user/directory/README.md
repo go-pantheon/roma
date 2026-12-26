@@ -5,7 +5,7 @@
 Player 复用现有 PostgreSQL 连接池。Gate 和 Admin 的 `NewUserMongoRepo` 末参都是 `*pg.DB`。更新两个构造器后，在 Roma 根目录由生成文件负责人运行 `make wire WIRE_TARGET=./app/player/cmd/server`。
 
 - 每个环境、颜色使用独立的 Mongo 和 PostgreSQL 数据库。目录另以 Mongo 数据库名作为 `scope`。禁止两个同名 Mongo 库共用同一套 PG 目录。
-- Mongo 的 `user.id` 必须唯一并能定向到单个分片，使用支持多数确认的副本集。PG 需要支持 `NOT MATERIALIZED` 的版本（12+）。启动时 Gate 在默认 schema 创建 `player_directory` 及索引。运行账号需要 schema 使用和建表权限、表及索引维护权限，以及表的 SELECT、INSERT、UPDATE 权限。建表和索引失败会中止启动。
+- Mongo 的 `user.id` 必须唯一并能定向到单个分片，使用支持多数确认的副本集。PG 需要支持 `NOT MATERIALIZED` 的版本（12+）。新卷由 Account 先建账号表，再用独立身份运行 Player 的 `PANTHEON_SCHEMA_MODE=init` 作业，预建目录、订单和 Mongo 集合及索引。运行账号需要 public 的 USAGE 和目录表的 SELECT、INSERT、UPDATE 权限，禁止授予 DDL 权限。正常启动只核验，缺表或索引不符即拒启。初始化结果不明时保留现场，按原批次核对。
 - 升级前隔离旧写入者，备份原数据并完成 D2 格式转换。保留玩家时，在开放管理列表前按下节导入历史 ID。已有玩家重登不会自动登记。回退前先停新写入者，禁止混写。
 
 ## 查询与故障恢复

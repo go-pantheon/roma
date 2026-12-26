@@ -14,6 +14,7 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/conf"
 	"github.com/go-pantheon/roma/app/player/internal/intra/filter"
 	"github.com/go-pantheon/roma/app/player/internal/server/registry"
+	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"google.golang.org/grpc"
 )
@@ -21,11 +22,12 @@ import (
 // NewGRPCServer new a gRPC server.
 func NewGRPCServer(
 	c *conf.Server, logger *slog.Logger, filter *filter.GrpcFilter,
-	svcRg *registry.ServiceRegistrars, adminRg *registry.AdminRegistrars, node ownership.Node,
+	svcRg *registry.ServiceRegistrars, adminRg *registry.AdminRegistrars, node ownership.Node, gate *admission.Gate,
 ) *kgrpc.Server {
 	var opts = []kgrpc.ServerOption{
-		kgrpc.StreamInterceptor(ownership.ProbeContext(node)),
+		kgrpc.StreamInterceptor(ownership.ProbeContext(node), gate.Stream),
 		kgrpc.Middleware(
+			gate.Unary,
 			middleware.Chain(
 				recovery.Recovery(recovery.WithLogger(logger)),
 				metadata.Server(),

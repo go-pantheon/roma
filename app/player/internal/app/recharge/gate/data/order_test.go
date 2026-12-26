@@ -33,6 +33,7 @@ func TestPostgresOrder(t *testing.T) {
 	require.NoError(t, err)
 	defer pool.Close()
 	db := pg.NewDB(pool)
+	require.NoError(t, pkg.EnsureOrders(db))
 	repo, err := data.NewOrderPgRepo(db, slog.Default())
 	require.NoError(t, err)
 	id := fmt.Sprint(time.Now().UnixNano())

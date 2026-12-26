@@ -3,10 +3,13 @@ package server
 import (
 	"log/slog"
 
-	"github.com/go-kratos/kratos/contrib/registry/etcd/v3"
-	"github.com/go-kratos/kratos/v3/registry"
 	"github.com/go-pantheon/roma/app/room/internal/conf"
+	"github.com/go-pantheon/roma/app/room/internal/placement"
+	"github.com/go-pantheon/roma/pkg/admission"
+	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/redis/go-redis/v9"
 	etcdclient "go.etcd.io/etcd/client/v3"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 )
 
 func NewEtcd(conf *conf.Registry) (*etcdclient.Client, func(), error) {
@@ -25,4 +28,10 @@ func NewEtcd(conf *conf.Registry) (*etcdclient.Client, func(), error) {
 	}, nil
 }
 
-func NewRegistrar(client *etcdclient.Client) registry.Registrar { return etcd.New(client) }
+func NewNode(client *etcdclient.Client, label *conf.Label, _ placement.Shard, _ admission.Probe) (ownership.Node, func(), error) {
+	return placement.Start(client, label)
+}
+
+func NewDependencies(db *mongo.Database, cache redis.UniversalClient) (admission.Probe, error) {
+	return admission.Dependencies(db, "spaces", cache, nil)
+}
