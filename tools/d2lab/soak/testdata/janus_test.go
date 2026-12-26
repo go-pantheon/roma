@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"runtime"
 	"slices"
 	"strconv"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	msg "github.com/go-pantheon/janus/gen/api/client/message"
@@ -78,19 +81,35 @@ func expand(t *testing.T, gates [2]entry, readers []reader, n int) []reader {
 	return readers
 }
 
-func cold(t *testing.T, g gateway, n int) time.Duration {
+type rotation struct {
+	elapsed time.Duration
+	ok      bool
+}
+
+func (r rotation) valid() bool {
+	return r.ok && r.elapsed > 0 && r.elapsed <= 2*time.Second
+}
+
+func cold(t *testing.T, g gateway, n int) rotation {
 	t.Helper()
 	start := time.Now()
+	var login, createRoom, detail, closeRoom time.Duration
 	id := int64(1000 + n)
 	ok := t.Run("rotate", func(t *testing.T) {
 		p := g.login(t, id, int32(id))
+		login = time.Since(start)
 		r := reader{p: p, want: create(p, id, id)}
+		createRoom = time.Since(start) - login
 		r.send()
-		r.receive()
+		detail = r.receive()
 		p.call(id, seq.RoomSeq_CloseRoom, &msg.CSCloseRoom{RoomId: id}, new(msg.SCCloseRoom))
+		closeRoom = time.Since(start) - login - createRoom - detail
 	})
-	require.True(t, ok)
-	return time.Since(start)
+	elapsed := time.Since(start)
+	fmt.Printf("SOAK rotation=%d ok=%t total_us=%d login_us=%d create_us=%d detail_us=%d close_us=%d cleanup_us=%d\n",
+		n, ok, elapsed.Microseconds(), login.Microseconds(), createRoom.Microseconds(), detail.Microseconds(),
+		closeRoom.Microseconds(), (elapsed - login - createRoom - detail - closeRoom).Microseconds())
+	return rotation{elapsed, ok}
 }
 
 func healthy(n, target int, elapsed, p99, worst time.Duration) bool {
@@ -119,20 +138,15 @@ func batch(readers []reader, samples *[2][]time.Duration) {
 	}
 }
 
-func exerciseWindow(t *testing.T, gates [2]entry, readers []reader, w, seconds int) {
-	t.Helper()
-	defer func() {
-		if t.Failed() {
-			fmt.Printf("SOAK aborted_window=%d errors_at_least=1\n", w)
-		}
-	}()
+// A new login must not pause the unrelated readers. Join all subtests even
+// if a hot request fails and ends the calling test via FailNow.
+func pace(seconds int, rotate func(int), read func()) time.Duration {
+	var rotations sync.WaitGroup
+	defer rotations.Wait()
 	start := time.Now()
-	var samples [2][]time.Duration
-	var coldMax time.Duration
 	for sec := range seconds {
 		if sec%10 == 0 {
-			n := (w*seconds + sec) / 10
-			coldMax = max(coldMax, cold(t, gates[n%2].gateway, n))
+			rotations.Go(func() { rotate(sec / 10) })
 		}
 		end := start.Add(time.Duration(sec+1) * time.Second)
 		for next := end.Add(-time.Second); next.Before(end); next = next.Add(tick) {
@@ -140,13 +154,32 @@ func exerciseWindow(t *testing.T, gates [2]entry, readers []reader, w, seconds i
 				continue
 			}
 			time.Sleep(time.Until(next))
-			batch(readers, &samples)
+			read()
 		}
 	}
 	time.Sleep(time.Until(start.Add(time.Duration(seconds) * time.Second)))
-	elapsed := time.Since(start)
+	return time.Since(start)
+}
+
+func exerciseWindow(t *testing.T, gates [2]entry, readers []reader, w, seconds int) {
+	t.Helper()
+	defer func() {
+		if t.Failed() {
+			fmt.Printf("SOAK aborted_window=%d errors_at_least=1\n", w)
+		}
+	}()
+	var samples [2][]time.Duration
+	results := make([]rotation, seconds/10)
+	elapsed := pace(seconds, func(i int) {
+		n := w*len(results) + i
+		results[i] = cold(t, gates[n%2].gateway, n)
+	}, func() { batch(readers, &samples) })
+	var coldMax time.Duration
+	for i, result := range results {
+		require.True(t, result.valid(), "window=%d rotation=%d result=%+v", w, i, result)
+		coldMax = max(coldMax, result.elapsed)
+	}
 	fmt.Printf("SOAK window=%d cold_rooms=%d logins=%d cold_max_us=%d errors=0\n", w, seconds/10, seconds/10, coldMax.Microseconds())
-	require.LessOrEqual(t, coldMax, 2*time.Second)
 	report(t, w, "tcp", samples[0], elapsed)
 	report(t, w, "ws", samples[1], elapsed)
 	// The short pair's interceptor remembers every ID. Bound this test-only history at drained window boundaries.
@@ -198,6 +231,34 @@ func TestSoakJanus(t *testing.T) {
 
 func TestSoakRejects(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		// Reproduce the observed cold-path stall without delaying the test.
+		var batches int
+		var completed bool
+		elapsed := pace(10, func(int) {
+			time.Sleep(1917471 * time.Microsecond)
+			completed = true
+		}, func() { batches++ })
+		require.True(t, completed)
+		require.Equal(t, 250, batches)
+		require.Equal(t, 10*time.Second, elapsed)
+		// FailNow ends the hot goroutine with Goexit. The parent must
+		// still wait for the independent connection to finish cleanup.
+		done := make(chan struct{})
+		completed = false
+		go func() {
+			defer close(done)
+			pace(10, func(int) {
+				time.Sleep(time.Second)
+				completed = true
+			}, runtime.Goexit)
+		}()
+		<-done
+		require.True(t, completed)
+	})
+	require.True(t, rotation{2 * time.Second, true}.valid())
+	require.False(t, rotation{2*time.Second + 1, true}.valid())
+	require.False(t, rotation{time.Second, false}.valid())
 	require.True(t, healthy(500, 50, 10*time.Second, time.Millisecond, time.Second))
 	require.False(t, healthy(474, 50, 10*time.Second, time.Millisecond, time.Second))
 	require.False(t, healthy(500, 50, 10*time.Second, 51*time.Millisecond, time.Second))
