@@ -31,6 +31,7 @@ type Manager struct {
 	stopOnce     sync.Once
 	closed       chan struct{}
 	done         chan struct{}
+	stopErrMu    sync.Mutex
 	stopErr      error
 }
 
@@ -125,7 +126,7 @@ func (m *Manager) worker(ctx context.Context, id int64, r Responsive, create boo
 		defer cancel()
 		w, err := m.load(activate, id, r, create)
 		if errors.Is(err, ownership.ErrUnknown) {
-			m.node.Retire()
+			m.retire(err)
 		}
 		return w, err
 	})
@@ -194,6 +195,16 @@ func (m *Manager) accepting() bool {
 	}
 }
 
+// Record the first failure before retirement can trigger a snapshot without this worker.
+func (m *Manager) retire(err error) {
+	m.stopErrMu.Lock()
+	if m.stopErr == nil {
+		m.stopErr = err
+	}
+	m.stopErrMu.Unlock()
+	m.node.Retire()
+}
+
 func (m *Manager) shutdown() {
 	m.stopOnce.Do(func() {
 		close(m.closed)
@@ -208,7 +219,6 @@ func (m *Manager) shutdown() {
 			}
 			for _, w := range workers {
 				<-w.done
-				m.stopErr = errors.Join(m.stopErr, w.err)
 			}
 			close(m.done)
 		}()
@@ -219,6 +229,8 @@ func (m *Manager) Stop(ctx context.Context) error {
 	m.shutdown()
 	select {
 	case <-m.done:
+		m.stopErrMu.Lock()
+		defer m.stopErrMu.Unlock()
 		return m.stopErr
 	case <-ctx.Done():
 		m.node.Retire()

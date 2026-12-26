@@ -15,6 +15,7 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/app/user/admin/domain"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/directory"
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
+	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -44,22 +45,31 @@ func (r *userMongoRepo) GetByID(ctx context.Context, user *dbv1.UserProto, mods 
 	if user == nil || user.Id <= 0 {
 		return errors.New("positive user id is required")
 	}
-	filter := bson.M{"id": user.Id, "initializing": bson.M{"$ne": true}, "version": bson.M{"$gt": 0}}
+	filter := bson.M{"id": user.Id, "initializing": false, "version": bson.M{"$gt": 0}}
 	projection := bson.M{"_id": 0}
 	if len(mods) > 0 {
-		projection["id"], projection["sid"], projection["version"], projection["server_version"] = 1, 1, 1, 1
+		projection = bson.M{
+			"_id": 0, "id": 1, "sid": 1, "version": 1, "server_version": 1,
+			"ownership": 1, "initializing": 1, "closed": 1,
+		}
 		for _, mod := range mods {
 			projection["modules."+string(mod)] = 1
 		}
 	}
-	err := r.coll.FindOne(ctx, filter, options.FindOne().SetProjection(projection)).Decode(user)
+	result := r.coll.FindOne(ctx, filter, options.FindOne().SetProjection(projection))
+	raw, err := result.Raw()
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return xerrors.ErrDBRecordNotFound
 	}
 	if err != nil {
 		return fmt.Errorf("querying user %d: %w", user.Id, err)
 	}
-	return nil
+	// Mongo equality can also match arrays containing false.
+	initializing, ok := raw.Lookup("initializing").BooleanOK()
+	if !ok || initializing || !ownership.ValidSavedSnapshot(raw, "id", user.Id) {
+		return fmt.Errorf("invalid player snapshot for user %d", user.Id)
+	}
+	return result.Decode(user)
 }
 
 func listFilter(start, limit int64, conds map[life.ModuleKey]*dbv1.UserModuleProto) (*string, error) {

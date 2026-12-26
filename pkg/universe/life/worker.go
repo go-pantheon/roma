@@ -195,7 +195,7 @@ func (w *Worker) run() {
 	if w.err != nil {
 		w.mgr.log.Warn("player stopped", "uid", w.ID(), "error", w.err)
 		if !errors.Is(w.err, ownership.ErrFenced) && !errors.Is(w.err, ownership.ErrClosed) {
-			w.mgr.node.Retire()
+			w.mgr.retire(w.err)
 		}
 	}
 	w.mgr.workers.removeWorker(w)

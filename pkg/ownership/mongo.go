@@ -101,6 +101,21 @@ func decode(raw bson.Raw, key string, id int64) (record, error) {
 	return r, nil
 }
 
+// ValidSavedSnapshot checks metadata on a projected read of an open entity
+// that has completed Save. It neither acquires ownership nor requires a live boot.
+func ValidSavedSnapshot(raw bson.Raw, key string, id int64) bool {
+	r, err := decode(raw, key, id)
+	if err != nil || r.closed || r.version == 0 || r.commit == "" || len(r.digest) != sha256.Size*2 {
+		return false
+	}
+	if r.token.BootID != "" && r.change != r.token.ActivationID {
+		return false
+	}
+	var digest [sha256.Size]byte
+	_, err = hex.Decode(digest[:], []byte(r.digest))
+	return err == nil
+}
+
 func validFields(m bson.M, create bool) bool {
 	for k := range m {
 		if k == "" || strings.HasPrefix(k, "$") || strings.ContainsAny(k, ".\x00") {

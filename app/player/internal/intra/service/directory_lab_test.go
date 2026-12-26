@@ -126,3 +126,73 @@ func TestPlayerDirectoryLab(t *testing.T) {
 	require.LessOrEqual(t, l.reads.Load()-before, 8*batches)
 	require.Zero(t, l.scans.Load())
 }
+
+func TestPlayerDirectoryMigrationLab(t *testing.T) {
+	t.Parallel()
+	l := newLab(t)
+	l.db = l.db.Client().Database("migration_" + l.id)
+	ctx := t.Context()
+	player := l.start(t)
+	repo, err := data.NewUserMongoRepo(l.db, player.node, l.index)
+	require.NoError(t, err)
+	admin := admindata.NewUserMongoRepo(l.db, slog.Default(), l.index)
+	idx := directory.New(l.index, l.db.Name())
+	coll := l.db.Collection("user")
+	const active = int64(17)
+	token, _, err := repo.Acquire(ctx, active, bson.M{"version": int64(0), "initializing": true, "sid": int64(5), "server_version": "test"})
+	require.NoError(t, err)
+	set := bson.M{"initializing": false, "modules": bson.M{"basic": bson.M{"basic": &dbv1.UserBasicProto{Name: "live"}}}}
+	require.NoError(t, repo.Save(ctx, active, token, 0, set))
+
+	// Copy a real committed record so every rejected neighbor has decodable modules.
+	mutations := []func(bson.M){
+		func(doc bson.M) { delete(doc, "ownership") },
+		func(doc bson.M) { delete(doc["ownership"].(bson.M), "activation") },
+		func(doc bson.M) { doc["ownership"].(bson.M)["boot"] = "" },
+		func(doc bson.M) { delete(doc["ownership"].(bson.M), "change") },
+		func(doc bson.M) { delete(doc, "initializing") },
+		func(doc bson.M) { doc["initializing"] = "false" },
+		func(doc bson.M) { doc["initializing"] = bson.A{false} },
+	}
+	raw, err := coll.FindOne(ctx, bson.M{"id": active}).Raw()
+	require.NoError(t, err)
+	for i, mutate := range mutations {
+		id := int64(i + 1)
+		var doc, meta bson.M
+		require.NoError(t, bson.Unmarshal(raw, &doc))
+		require.NoError(t, bson.Unmarshal(raw.Lookup("ownership").Document(), &meta))
+		doc["ownership"] = meta
+		delete(doc, "_id")
+		doc["id"] = id
+		mutate(doc)
+		_, err = coll.InsertOne(ctx, doc)
+		require.NoError(t, err)
+		require.NoError(t, idx.Register(ctx, id))
+		for _, mods := range [][]life.ModuleKey{nil, {"basic"}} {
+			u := &dbv1.UserProto{Id: id}
+			if admin.GetByID(ctx, u, mods) == nil || len(u.Modules) != 0 {
+				t.Errorf("unmigrated id %d exposed with mods %v", id, mods)
+			}
+		}
+	}
+	_, err = l.index.ExecContext(ctx, "UPDATE player_directory SET version=0,name=NULL WHERE scope=$1 AND id=$2", l.db.Name(), active)
+	require.NoError(t, err)
+	before := l.updates.Load()
+	rows, total, err := admin.GetList(ctx, 0, 8, nil, []life.ModuleKey{"basic"})
+	require.NoError(t, err)
+	ids, n, err := idx.Page(ctx, 0, 8, nil)
+	require.NoError(t, err)
+	require.Equal(t, []int64{active}, ids, "only the live committed neighbor can be repaired")
+	require.Equal(t, int64(1), n)
+	require.Equal(t, n, total)
+	require.Len(t, rows, 1)
+	require.Equal(t, "live", rows[0].Modules["basic"].GetBasic().Name)
+	require.Equal(t, before, l.updates.Load())
+	require.True(t, repo.Valid(token))
+	require.NoError(t, repo.Save(ctx, active, token, 1, set))
+	require.NoError(t, repo.Release(ctx, active, token, 2))
+	u := &dbv1.UserProto{Id: active}
+	require.NoError(t, admin.GetByID(ctx, u, nil))
+	require.Equal(t, int64(2), u.Version)
+	require.Zero(t, l.scans.Load())
+}

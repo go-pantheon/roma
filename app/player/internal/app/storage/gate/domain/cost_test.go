@@ -68,7 +68,7 @@ func (r *playerRow) Release(_ context.Context, _ int64, token ownership.Token, v
 func storageManager(t *testing.T, storage bson.M) (*core.Manager, *playerRow) {
 	t.Helper()
 	loadCatalog()
-	raw, err := bson.Marshal(bson.M{"id": int64(17), "sid": int64(5), "server_version": "", "version": int64(1),
+	raw, err := bson.Marshal(bson.M{"id": int64(17), "sid": int64(5), "server_version": "", "version": int64(1), "initializing": false,
 		"modules": bson.M{"storage": bson.M{"storage": storage}}})
 	require.NoError(t, err)
 	row := &playerRow{raw: raw}

@@ -1,0 +1,98 @@
+package biz
+
+import (
+	"context"
+	"log/slog"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/go-pantheon/fabrica-kit/xcontext"
+	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
+	"github.com/go-pantheon/roma/app/player/internal/core"
+	climsg "github.com/go-pantheon/roma/gen/api/client/message"
+	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/universe/life"
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+type loginNode struct{ retired atomic.Bool }
+
+func (*loginNode) BootID() string                                { return "login" }
+func (n *loginNode) Valid() bool                                 { return !n.retired.Load() }
+func (n *loginNode) Retire()                                     { n.retired.Store(true) }
+func (n *loginNode) Alive(context.Context, string) (bool, error) { return n.Valid(), nil }
+
+type loginRow struct {
+	token    ownership.Token
+	ip       string
+	version  int64
+	released bool
+}
+
+func (r *loginRow) Acquire(_ context.Context, id int64, _ bson.M) (ownership.Token, bson.Raw, error) {
+	status := bson.M{"online_ip": r.ip, "next_daily_reset_at": time.Now().Add(time.Hour).Unix()}
+	raw, err := bson.Marshal(bson.M{"id": id, "sid": int64(5), "version": r.version, "initializing": false, "server_version": "",
+		"modules": bson.M{"status": bson.M{"status": status}}})
+	return r.token, raw, err
+}
+
+func (r *loginRow) Valid(token ownership.Token) bool { return !r.released && r.token == token }
+func (r *loginRow) Save(_ context.Context, _ int64, token ownership.Token, version int64, set bson.M) error {
+	if !r.Valid(token) || version != r.version {
+		return ownership.ErrFenced
+	}
+	raw, err := bson.Marshal(set)
+	if err != nil {
+		return err
+	}
+	r.ip = bson.Raw(raw).Lookup("modules", "status", "status", "online_ip").StringValue()
+	r.version++
+	return nil
+}
+func (r *loginRow) Release(_ context.Context, _ int64, token ownership.Token, version int64) error {
+	if !r.Valid(token) || version != r.version {
+		return ownership.ErrFenced
+	}
+	r.released = true
+	return nil
+}
+
+func TestColdLoginBeforeFirstTick(t *testing.T) {
+	t.Parallel()
+	const stored = "192.0.2.1"
+	for _, tc := range []struct {
+		name, ip string
+		version  int64
+	}{
+		{"changed", "192.0.2.2", 8}, {"unchanged", stored, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				node := new(loginNode)
+				row := &loginRow{token: ownership.Token{Epoch: 1, BootID: node.BootID(), ActivationID: "active"}, ip: stored, version: 7}
+				users := domain.NewUserDomain(row)
+				mgr, stop := core.NewManager(slog.Default(), node, users, nil)
+				defer stop()
+				uc := NewUserUseCase(mgr, users, nil, slog.Default())
+				ctx := xcontext.AppendToServerContext(t.Context(), xcontext.CtxStatus, "1", xcontext.CtxUID, "17", xcontext.CtxOID, "17", xcontext.CtxSID, "5", xcontext.CtxClientIP, tc.ip)
+				start := time.Now()
+				session, err := mgr.Connect(ctx, 17, nil)
+				require.NoError(t, err)
+				require.NoError(t, session.Call(func(c life.Context, _ *ownership.Window) error {
+					_, err := uc.Login(c.(core.Context), &climsg.CSLogin{})
+					return err
+				}))
+				session.Close()
+				require.Less(t, time.Since(start), time.Second)
+				require.NoError(t, mgr.Stop(t.Context()))
+				require.True(t, row.released)
+				require.Equal(t, tc.ip, row.ip)
+				require.Equal(t, tc.version, row.version)
+			})
+		})
+	}
+}

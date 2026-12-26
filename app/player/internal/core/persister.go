@@ -54,11 +54,17 @@ func (s *UserPersister) restore(raw bson.Raw, allowCreate bool) (bool, error) {
 	if err := bson.Unmarshal(raw, p); err != nil {
 		return false, err
 	}
-	if p.Id != s.uid || p.Modules == nil || raw.Lookup("server_version").Type != bson.TypeString || raw.Lookup("sid").Type == 0 {
+	if p.Id != s.uid || p.Modules == nil || raw.Lookup("server_version").Type != bson.TypeString {
 		return false, errors.New("invalid player document")
 	}
+	for _, field := range []string{"id", "sid", "version"} {
+		kind := raw.Lookup(field).Type
+		if kind != bson.TypeInt32 && kind != bson.TypeInt64 {
+			return false, fmt.Errorf("invalid player %s", field)
+		}
+	}
 	born, ok := raw.Lookup("initializing").BooleanOK()
-	if (!ok && raw.Lookup("initializing").Type != 0) || (born && (p.Version != 0 || len(p.Modules) != 0)) {
+	if !ok || p.Version < 0 || born != (p.Version == 0) || (born && (p.Sid != 0 || len(p.Modules) != 0)) {
 		return false, errors.New("invalid player initialization state")
 	}
 	if born && !allowCreate {

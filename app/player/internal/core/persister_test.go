@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -91,7 +92,7 @@ func gate(ctx context.Context) context.Context {
 func TestStopAfterTakeover(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		r := &pausedUser{started: make(chan struct{}), resume: make(chan struct{}), doc: bson.M{"id": int64(17), "sid": int64(1), "version": int64(100), "server_version": "", "modules": bson.M{}}}
+		r := &pausedUser{started: make(chan struct{}), resume: make(chan struct{}), doc: bson.M{"id": int64(17), "sid": int64(1), "version": int64(100), "initializing": false, "server_version": "", "modules": bson.M{}}}
 		m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r), nil)
 		defer stop()
 		var ran atomic.Int32
@@ -176,7 +177,7 @@ func TestPlayerCheckpointAndReload(t *testing.T) {
 
 func TestPlayerUnknownFreezesQueue(t *testing.T) {
 	t.Parallel()
-	r := &pausedUser{failure: ownership.ErrUnknown, doc: bson.M{"id": int64(17), "sid": int64(1), "version": int64(100), "server_version": "", "modules": bson.M{}}}
+	r := &pausedUser{failure: ownership.ErrUnknown, doc: bson.M{"id": int64(17), "sid": int64(1), "version": int64(100), "initializing": false, "server_version": "", "modules": bson.M{}}}
 	m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r), nil)
 	defer stop()
 	s, err := m.Connect(gate(t.Context()), 17, NewResponser(mockSendFunc))
@@ -292,4 +293,42 @@ func TestPlayerReservationRequiresAuthorizedCreation(t *testing.T) {
 	require.Equal(t, int32(1), created.Load())
 	require.Equal(t, []int64{0}, r.writes)
 	require.Equal(t, false, r.doc["initializing"])
+}
+
+func TestPlayerRejectsInvalidInitialization(t *testing.T) {
+	t.Parallel()
+	for name, state := range map[string]bson.M{
+		"missing reservation marker": {"version": int64(0)},
+		"missing committed marker":   {"version": int64(1)},
+		"missing version":            {"initializing": true},
+		"null version":               {"version": nil, "initializing": true},
+		"boolean version":            {"version": true, "initializing": false},
+		"negative version":           {"version": int64(-1), "initializing": false},
+		"zero committed":             {"version": int64(0), "initializing": false},
+		"positive reservation":       {"version": int64(1), "initializing": true},
+		"invalid marker":             {"version": int64(1), "initializing": 0},
+		"reservation with modules":   {"version": int64(0), "initializing": true, "modules": bson.M{"status": bson.M{"status": bson.M{}}}},
+		"reservation with sid":       {"version": int64(0), "initializing": true, "sid": int64(5)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			doc := bson.M{"id": int64(17), "sid": int64(0), "server_version": "", "modules": bson.M{}}
+			maps.Copy(doc, state)
+			r := &pausedUser{doc: doc}
+			m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r), nil)
+			defer stop()
+			var callback atomic.Bool
+			m.RegisterOnCreatedEvent(func(Context) error { callback.Store(true); return nil })
+			m.RegisterOnLoadEvent(func(Context) error { callback.Store(true); return nil })
+			err := m.ExecuteEvent(t.Context(), 17, func(life.Context) error { callback.Store(true); return nil })
+			require.Error(t, err)
+			require.NotErrorIs(t, err, ownership.ErrMissing)
+			session, err := m.Connect(gate(t.Context()), 17, NewResponser(mockSendFunc))
+			require.Error(t, err)
+			require.Nil(t, session)
+			require.False(t, callback.Load())
+			require.Empty(t, r.writes)
+			require.Len(t, r.releases, 2)
+		})
+	}
 }

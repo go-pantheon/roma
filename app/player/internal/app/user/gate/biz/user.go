@@ -37,7 +37,6 @@ func NewUserUseCase(mgr *core.Manager, do *domain.UserDomain, storageDo *storage
 	}
 
 	mgr.RegisterOnCreatedEvent(uc.onCreated)
-	mgr.RegisterOnLoadEvent(uc.onLoad)
 	mgr.RegisterSecondTick(uc.secondTick)
 
 	return uc
@@ -51,16 +50,11 @@ func (uc *UserUseCase) onCreated(ctx core.Context) error {
 	user.SID = ctx.SID()
 
 	user.Basic().CreatedAt = ctime
+	user.Status().ClientIP = ctx.ClientIP()
 	user.Status().LoginAt = ctime
 	user.Status().LatestOnlineAt = ctime
 
 	ctx.Changed(object.ModuleKey, statusobj.ModuleKey)
-
-	return nil
-}
-
-func (uc *UserUseCase) onLoad(ctx core.Context) error {
-	ctx.User().Status().ClientIP = ctx.ClientIP()
 
 	return nil
 }
