@@ -320,7 +320,7 @@ func (r *registrar) verify(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if tx == nil || !tx.Succeeded || tx.Header.GetClusterId() != r.boot.Cluster || tx.Header.GetRevision() < r.revision {
+	if tx == nil || !tx.Succeeded || len(tx.Responses) != 0 || tx.Header.GetClusterId() != r.boot.Cluster || tx.Header.GetRevision() < r.revision {
 		return ownership.ErrFenced
 	}
 	if renewed.TTL <= int64(freshness/time.Second) {

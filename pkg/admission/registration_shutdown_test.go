@@ -127,3 +127,67 @@ func TestBootLostDuringRelease(t *testing.T) {
 		require.Contains(t, store.rows, r.boot.PendingKey)
 	})
 }
+
+// A compare-only monitor transaction must never contain operation results.
+type unexpectedOperation struct {
+	pb.KVClient
+	header       *pb.ResponseHeader
+	waitForClose bool
+	checks       int
+}
+
+func (c *unexpectedOperation) Txn(ctx context.Context, req *pb.TxnRequest, opts ...grpc.CallOption) (*pb.TxnResponse, error) {
+	res, err := c.KVClient.Txn(ctx, req, opts...)
+	if err != nil || len(req.Success) != 0 || !res.Succeeded {
+		return res, err
+	}
+	c.checks++
+	if c.checks == 2 {
+		if c.waitForClose {
+			<-ctx.Done()
+		}
+		res.Responses = []*pb.ResponseOp{{Response: &pb.ResponseOp_ResponsePut{
+			ResponsePut: &pb.PutResponse{Header: c.header},
+		}}}
+	}
+	return res, nil
+}
+
+func TestUnexpectedMonitorOperation(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		header       *pb.ResponseHeader
+		waitForClose bool
+	}{
+		{"extra", nil, false},
+		{"cluster", &pb.ResponseHeader{ClusterId: 999}, false},
+		{"revision", &pb.ResponseHeader{Revision: 999}, false},
+		{"during-close", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				store := newRegistryStore(t)
+				injected := &unexpectedOperation{KVClient: store, header: tc.header, waitForClose: tc.waitForClose}
+				store.client.KV = clientv3.NewKVFromKVClient(injected, store.client)
+				r, s := store.start(t, "player")
+				require.NoError(t, r.Register(t.Context(), s))
+				synctest.Wait()
+				require.True(t, r.gate.Ready())
+				if tc.waitForClose {
+					require.Equal(t, "drained", r.gate.BeginDrain().State)
+				}
+				tickRegistration()
+				require.Equal(t, 2, injected.checks)
+				require.False(t, r.gate.Ready())
+				require.ErrorIs(t, r.Deregister(t.Context(), s), ownership.ErrFenced)
+				synctest.Wait()
+				require.ErrorIs(t, r.gate.Err(), ownership.ErrFenced)
+				require.Zero(t, store.removals)
+				require.Empty(t, store.revokes)
+				require.Equal(t, s.ID, string(store.rows["/pantheon-local/pending/player"].Value))
+			})
+		})
+	}
+}
