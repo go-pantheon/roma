@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/go-pantheon/roma/tools/formal/client"
+	"github.com/go-pantheon/roma/tools/formal/loadcmd"
 )
 
 type config struct {
@@ -162,6 +163,9 @@ func execute(ctx context.Context, argv []string, input io.ReadCloser, output io.
 		case <-timer.C:
 		}
 		return 0
+	}
+	if len(argv) > 1 && (argv[1] == "-prepare" || argv[1] == "-load") {
+		return loadcmd.Execute(ctx, argv[1:], input, output)
 	}
 	if len(argv) > 1 && argv[1] == "seed" {
 		return executeSeed(ctx, argv[2:], output, openSeed)

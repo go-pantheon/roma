@@ -22,6 +22,8 @@ import (
 // ErrOutcomeUnknown means the server replied but did not confirm execution or rejection.
 var ErrOutcomeUnknown = errors.New("operation outcome unknown")
 
+var ErrDuplicate = errors.Join(ErrMismatch, errors.New("duplicate reply"))
+
 type confirmedRejection string
 
 // Only these correlated refusals leave the session usable. All match
@@ -127,13 +129,22 @@ func (s *Session) exchange(ctx context.Context, module mod.ModuleID, op int32, r
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
-	stop := context.AfterFunc(ctx, func() { _ = s.Close() })
+	// Socket deadlines already bound reads and writes. Only explicit
+	// cancellation needs an asynchronous close. A decoded reply can still
+	// finish validation at the inclusive deadline.
+	stop := context.AfterFunc(ctx, func() {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			_ = s.Close()
+		}
+	})
 	defer func() {
 		stop()
-		if ctx.Err() != nil {
-			err = ctx.Err()
-		} else if !time.Now().Before(deadline) {
-			err = context.DeadlineExceeded
+		if errors.Is(err, ErrTransport) {
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			} else if !time.Now().Before(deadline) {
+				err = context.DeadlineExceeded
+			}
 		}
 		if _, rejected := errors.AsType[confirmedRejection](err); err != nil && !rejected {
 			err = s.fail(err)
@@ -183,6 +194,9 @@ func decodeReply(q, r *pkt.Packet, out proto.Message) error {
 	obj := q.RouteId
 	if q.Mod == int32(mod.ModuleID_Room) && q.Seq == int32(seq.RoomSeq_RoomList) {
 		obj = 1
+	}
+	if r.Index > 0 && r.Index < q.Index && r.ConnId == q.ConnId && r.Obj == obj && r.Mod == q.Mod && r.Seq == q.Seq && r.RouteId == q.RouteId {
+		return ErrDuplicate
 	}
 	if r.Index != q.Index || r.ConnId != q.ConnId || r.Obj != obj {
 		return ErrMismatch

@@ -612,3 +612,47 @@ func TestRoomDeadline(t *testing.T) {
 		p.checkClosed(t, s)
 	})
 }
+
+type delayedDecode struct{ xnet.Codec }
+
+func (d delayedDecode) Decode() (xnet.Pack, func(), error) {
+	frame, free, err := d.Codec.Decode()
+	time.Sleep(time.Second + time.Millisecond)
+	return frame, free, err
+}
+
+func TestIdleLossAndLateDecode(t *testing.T) {
+	t.Parallel()
+	for _, gate := range []Gate{GateA, GateB} {
+		for _, mode := range []string{"idle", "correct", "wrong", "duplicate"} {
+			synctest.Test(t, func(t *testing.T) {
+				s, p := handshake(t, gate, "")
+				checkHeartbeat(t, s, p, s.next)
+				if mode == "idle" {
+					check(t, p.server.Close())
+					if s.Heartbeat(t.Context()) == nil {
+						t.Fatal("dead idle connection confirmed")
+					}
+					return
+				}
+				s.frames = delayedDecode{s.frames}
+				done := async(func() error { return s.Heartbeat(t.Context()) })
+				h := p.read(t, new(msg.CSHeartbeat))
+				h.Obj = largeUID
+				var want error
+				switch mode {
+				case "wrong":
+					h.Obj++
+					want = ErrMismatch
+				case "duplicate":
+					h.Index--
+					want = ErrDuplicate
+				}
+				p.send(t, h, &msg.SCHeartbeat{Code: msg.SCHeartbeat_Succeeded, ServerTime: time.Now().Unix()})
+				if got := <-done; !errors.Is(got, want) {
+					t.Fatalf("late %s masked: %v", mode, got)
+				}
+			})
+		}
+	}
+}
