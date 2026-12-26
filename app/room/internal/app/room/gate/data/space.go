@@ -25,15 +25,92 @@ func (r *roomMongoRepo) Acquire(ctx context.Context, id int64, create bool) (own
 	if err != nil && !errors.Is(err, ownership.ErrClosed) {
 		return t, space.State{}, err
 	}
-	var s space.State
-	if decodeErr := bson.Unmarshal(raw, &s); decodeErr != nil {
-		// A malformed acquired snapshot must never leave a live unreachable owner.
-		if err == nil {
-			r.node.Retire()
-		}
-		return ownership.Token{}, space.State{}, decodeErr
+	// Store validates the key, version and ownership on both paths. Decode
+	// only the returned image, which may include a final old-owner save.
+	version := raw.Lookup("version").AsInt64()
+	s, ok := decodeRoom(raw, id, version, errors.Is(err, ownership.ErrClosed))
+	if ok {
+		return t, s, err
 	}
-	return t, s, err
+	invalid := fmt.Errorf("invalid room snapshot for id %d", id)
+	if err == nil {
+		// The acquisition outlives its caller. Store bounds release and recovery.
+		if releaseErr := r.owner.Release(context.WithoutCancel(ctx), id, t, version); releaseErr != nil {
+			r.node.Retire()
+			return ownership.Token{}, space.State{}, errors.Join(invalid, releaseErr)
+		}
+	}
+	return ownership.Token{}, space.State{}, invalid
+}
+
+func decodeRoom(raw bson.Raw, id, version int64, tombstone bool) (space.State, bool) {
+	closed, ok := raw.Lookup("closed").BooleanOK()
+	if !ok || closed != tombstone {
+		return space.State{}, false
+	}
+	s := space.State{ID: id, Version: version, Closed: closed}
+	if version == 0 {
+		// Only an uncommitted reservation may omit the business snapshot.
+		for _, field := range []string{"kind", "owner", "createdat", "members", "requests", "invitees"} {
+			if raw.Lookup(field).Type != 0 {
+				return space.State{}, false
+			}
+		}
+		return s, !closed && raw.Lookup("ownership", "commit").Type == 0 && raw.Lookup("ownership", "digest").Type == 0
+	}
+	s.Kind, _ = raw.Lookup("kind").Int64OK()
+	s.Owner, _ = raw.Lookup("owner").Int64OK()
+	s.CreatedAt, ok = raw.Lookup("createdat").Int64OK()
+	if !ok || s.Kind <= 0 || s.Owner <= 0 {
+		return space.State{}, false
+	}
+	if s.Members, ok = roomList(raw.Lookup("members"), roomMember); !ok {
+		return space.State{}, false
+	}
+	if s.Requests, ok = roomList(raw.Lookup("requests"), roomUID); !ok {
+		return space.State{}, false
+	}
+	if s.Invitees, ok = roomList(raw.Lookup("invitees"), roomUID); !ok {
+		return space.State{}, false
+	}
+	return s, !closed || len(s.Members)+len(s.Requests)+len(s.Invitees) == 0
+}
+
+func roomList[T any](v bson.RawValue, decode func(bson.RawValue) (T, bool)) ([]T, bool) {
+	// Save encodes nil slices as explicit BSON null. Missing keys are invalid.
+	if v.Type == bson.TypeNull {
+		return nil, true
+	}
+	array, ok := v.ArrayOK()
+	if !ok {
+		return nil, false
+	}
+	values, err := array.Values()
+	if err != nil {
+		return nil, false
+	}
+	out := make([]T, len(values))
+	for i, value := range values {
+		if out[i], ok = decode(value); !ok {
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+func roomUID(v bson.RawValue) (int64, bool) {
+	uid, ok := v.Int64OK()
+	return uid, ok && uid > 0
+}
+
+func roomMember(v bson.RawValue) (space.Member, bool) {
+	doc, ok := v.DocumentOK()
+	if !ok {
+		return space.Member{}, false
+	}
+	uid, valid := roomUID(doc.Lookup("uid"))
+	joinedAt, present := doc.Lookup("joinedat").Int64OK()
+	return space.Member{UID: uid, JoinedAt: joinedAt}, valid && present
 }
 
 func (r *roomMongoRepo) Valid(t ownership.Token) bool { return r.owner.Valid(t) }

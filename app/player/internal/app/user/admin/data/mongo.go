@@ -14,6 +14,8 @@ import (
 	"github.com/go-pantheon/fabrica-util/data/db/pg"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/admin/domain"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/directory"
+	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain/userregister"
+	"github.com/go-pantheon/roma/app/player/internal/core"
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/universe/life"
@@ -42,15 +44,28 @@ func NewUserMongoRepo(data *mongo.Database, logger *slog.Logger, db *pg.DB) doma
 }
 
 func (r *userMongoRepo) GetByID(ctx context.Context, user *dbv1.UserProto, mods []life.ModuleKey) error {
+	return r.readPlayer(ctx, user, mods, nil)
+}
+
+func (r *userMongoRepo) readPlayer(ctx context.Context, user *dbv1.UserProto, mods []life.ModuleKey, knownName []byte) error {
 	if user == nil || user.Id <= 0 {
 		return errors.New("positive user id is required")
 	}
 	filter := bson.M{"id": user.Id, "initializing": false, "version": bson.M{"$gt": 0}}
+	if knownName != nil {
+		filter["modules.basic.basic.name"] = bson.M{"$ne": string(knownName)}
+	}
 	projection := bson.M{"_id": 0}
 	if len(mods) > 0 {
 		projection = bson.M{
 			"_id": 0, "id": 1, "sid": 1, "version": 1, "server_version": 1,
 			"ownership": 1, "initializing": 1, "closed": 1,
+		}
+		// Check the presence of omitted modules without returning their payload.
+		for _, key := range userregister.AllModuleKeys() {
+			if !slices.Contains(mods, key) {
+				filter["modules."+string(key)] = bson.M{"$type": "object"}
+			}
 		}
 		for _, mod := range mods {
 			projection["modules."+string(mod)] = 1
@@ -66,6 +81,9 @@ func (r *userMongoRepo) GetByID(ctx context.Context, user *dbv1.UserProto, mods 
 	}
 	if !validPlayerSnapshot(raw, user.Id) {
 		return fmt.Errorf("invalid player snapshot for user %d", user.Id)
+	}
+	if err := core.ValidatePlayerModules(raw, mods); err != nil {
+		return err
 	}
 	return result.Decode(user)
 }
@@ -169,7 +187,9 @@ func (r *userMongoRepo) repair(ctx context.Context) {
 
 func (r *userMongoRepo) refresh(ctx context.Context, entry directory.Candidate) error {
 	u := &dbv1.UserProto{Id: entry.ID}
-	err := r.GetByID(ctx, u, []life.ModuleKey{"basic"})
+	// Mongo skips unchanged names. Only a candidate for publication needs
+	// the full snapshot, in the same single targeted read.
+	err := r.readPlayer(ctx, u, nil, entry.Name)
 	if errors.Is(err, xerrors.ErrDBRecordNotFound) {
 		return nil
 	}

@@ -3,6 +3,7 @@
 package service
 
 import (
+	"bytes"
 	"log/slog"
 	"os"
 	"testing"
@@ -12,11 +13,17 @@ import (
 	admindata "github.com/go-pantheon/roma/app/player/internal/app/user/admin/data"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/directory"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/data"
+	userobj "github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain/object"
+	"github.com/go-pantheon/roma/app/player/internal/core"
+	msg "github.com/go-pantheon/roma/gen/api/client/message"
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
+	intra "github.com/go-pantheon/roma/gen/api/server/player/intra/v1"
+	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"google.golang.org/protobuf/proto"
 )
 
 func labDirectory(t *testing.T) *pg.DB {
@@ -37,6 +44,15 @@ func directoryReservation() bson.M {
 	return bson.M{"version": int64(0), "initializing": true, "sid": int64(0), "server_version": "test", "modules": bson.M{}}
 }
 
+func directorySnapshot(t *testing.T, name string) bson.M {
+	t.Helper()
+	u := userobj.NewUser(17)
+	u.Basic().Name = name
+	doc, err := core.EncodePlayerSnapshot(u, new(dbv1.UserProto))
+	require.NoError(t, err)
+	return doc
+}
+
 func TestPlayerDirectoryLab(t *testing.T) {
 	t.Parallel()
 	l := newLab(t)
@@ -48,7 +64,9 @@ func TestPlayerDirectoryLab(t *testing.T) {
 	admin := admindata.NewUserMongoRepo(l.db, slog.Default(), l.index)
 	idx := directory.New(l.index, l.db.Name())
 	set := func(name string) bson.M {
-		return bson.M{"initializing": false, "sid": int32(5), "server_version": "", "modules": bson.M{"basic": bson.M{"basic": &dbv1.UserBasicProto{Name: name}}}}
+		doc := directorySnapshot(t, name)
+		doc["sid"], doc["server_version"] = int32(5), ""
+		return doc
 	}
 	for _, id := range []int64{72, 17, 53, 9} {
 		tok, _, e := repo.Acquire(ctx, id, directoryReservation())
@@ -118,6 +136,8 @@ func TestPlayerDirectoryLab(t *testing.T) {
 	require.Equal(t, int64(1), total)
 	require.Len(t, rows, 1)
 	require.NotContains(t, rows[0].Modules, "basic")
+	require.Len(t, rows[0].Modules, 1)
+	require.NotNil(t, rows[0].Modules["status"].GetStatus())
 	for id := int64(101); id <= 111; id++ {
 		require.NoError(t, idx.Register(ctx, id))
 	}
@@ -148,6 +168,15 @@ func TestPlayerDirectoryMigrationLab(t *testing.T) {
 			func(doc bson.M) { doc["initializing"] = bson.A{false} },
 		})
 	})
+	t.Run("modules", func(t *testing.T) {
+		t.Parallel()
+		checkMigration(t, "modules", []func(bson.M){
+			func(doc bson.M) { delete(doc["modules"].(bson.M), "basic") },
+			func(doc bson.M) { delete(doc["modules"].(bson.M), "storage") },
+			func(doc bson.M) { delete(doc["modules"].(bson.M)["basic"].(bson.M)["basic"].(bson.M), "name") },
+			func(doc bson.M) { doc["modules"].(bson.M)["basic"].(bson.M)["room"] = bson.M{} },
+		})
+	})
 	t.Run("fields", func(t *testing.T) {
 		t.Parallel()
 		checkMigration(t, "fields", []func(bson.M){
@@ -176,17 +205,18 @@ func checkMigration(t *testing.T, group string, mutations []func(bson.M)) {
 	const active = int64(17)
 	token, _, err := repo.Acquire(ctx, active, directoryReservation())
 	require.NoError(t, err)
-	set := bson.M{"initializing": false, "sid": int64(5), "server_version": "test", "modules": bson.M{"basic": bson.M{"basic": &dbv1.UserBasicProto{Name: "live"}}}}
+	set := directorySnapshot(t, "live")
+	set["sid"], set["server_version"] = int64(5), "test"
 	require.NoError(t, repo.Save(ctx, active, token, 0, set))
 
 	raw, err := coll.FindOne(ctx, bson.M{"id": active}).Raw()
 	require.NoError(t, err)
 	for i, mutate := range mutations {
 		id := int64(i + 1)
-		var doc, meta bson.M
-		require.NoError(t, bson.Unmarshal(raw, &doc))
-		require.NoError(t, bson.Unmarshal(raw.Lookup("ownership").Document(), &meta))
-		doc["ownership"] = meta
+		var doc bson.M
+		decoder := bson.NewDecoder(bson.NewDocumentReader(bytes.NewReader(raw)))
+		decoder.DefaultDocumentM()
+		require.NoError(t, decoder.Decode(&doc))
 		delete(doc, "_id")
 		doc["id"] = id
 		mutate(doc)
@@ -221,5 +251,75 @@ func checkMigration(t *testing.T, group string, mutations []func(bson.M)) {
 	u := &dbv1.UserProto{Id: active}
 	require.NoError(t, admin.GetByID(ctx, u, nil))
 	require.Equal(t, int64(2), u.Version)
+	require.Zero(t, l.scans.Load())
+}
+
+func TestPlayerMissingModuleLab(t *testing.T) {
+	t.Parallel()
+	l := newLab(t)
+	l.db = l.db.Client().Database("missing_" + l.id)
+	ctx := t.Context()
+	a := l.start(t)
+	a.login(t, "first", true, "test")
+	require.NoError(t, a.change(ctx, "confirmed", 8, true))
+	require.NoError(t, a.mgr.Stop(ctx))
+	l.check(t, 1, 2, 8, "", "confirmed")
+
+	coll := l.db.Collection("user")
+	find := func(id int64) bson.Raw {
+		t.Helper()
+		raw, err := coll.FindOne(ctx, bson.M{"id": id}).Raw()
+		require.NoError(t, err)
+		return raw
+	}
+	before := find(17)
+	var neighbor bson.M
+	require.NoError(t, bson.Unmarshal(before, &neighbor))
+	delete(neighbor, "_id")
+	neighbor["id"] = int64(18)
+	_, err := coll.InsertOne(ctx, neighbor)
+	require.NoError(t, err)
+	_, err = coll.UpdateOne(ctx, bson.M{"id": int64(17)}, bson.M{"$unset": bson.M{"modules.basic": ""}})
+	require.NoError(t, err)
+
+	b := l.start(t)
+	stream := open(t, b.client)
+	require.NoError(t, stream.Send(&intra.TunnelRequest{Obj: 17, Envelope: ownership.Binding(17, "reload", ownership.Token{})}))
+	if ack, err := stream.Recv(); err == nil {
+		require.NoError(t, stream.Send(command(t, ack.Envelope, "login")))
+		out, err := stream.Recv()
+		require.NoError(t, err)
+		reply := new(msg.SCLogin)
+		require.NoError(t, proto.Unmarshal(out.Data, reply))
+		t.Errorf("incomplete snapshot bound and logged in as %q", reply.GetUser().GetBasic().GetName())
+		require.NoError(t, b.mgr.ExecuteEvent(ctx, 17, func(c life.Context) error {
+			c.ChangedImmediately()
+			return nil
+		}))
+	}
+	require.NoError(t, b.mgr.ExecuteEvent(ctx, 18, func(c life.Context) error {
+		u := c.(core.Context).User()
+		u.SID = 9
+		c.ChangedImmediately()
+		return nil
+	}))
+	require.NoError(t, b.mgr.Stop(ctx))
+	other := find(18)
+	require.Equal(t, "confirmed", other.Lookup("modules", "basic", "basic", "name").StringValue())
+	require.Equal(t, int64(9), other.Lookup("sid").Int64())
+	require.Equal(t, int64(3), other.Lookup("version").Int64())
+	after := find(17)
+	require.Equal(t, int64(2), after.Lookup("version").Int64(), "unexpected name %s", after.Lookup("modules", "basic", "basic", "name"))
+	require.Equal(t, int64(2), after.Lookup("ownership", "epoch").Int64())
+	require.Equal(t, before.Lookup("ownership", "commit"), after.Lookup("ownership", "commit"))
+	var name []byte
+	require.NoError(t, l.index.QueryRowContext(ctx, "SELECT name FROM player_directory WHERE scope=$1 AND id=17", l.db.Name()).Scan(&name))
+	require.Equal(t, "confirmed", string(name))
+	require.Empty(t, after.Lookup("ownership", "boot").StringValue())
+	require.Zero(t, after.Lookup("modules", "basic").Type)
+	admin := admindata.NewUserMongoRepo(l.db, slog.Default(), l.index)
+	for _, mods := range [][]life.ModuleKey{nil, {"basic"}} {
+		require.Error(t, admin.GetByID(ctx, &dbv1.UserProto{Id: 17}, mods))
+	}
 	require.Zero(t, l.scans.Load())
 }

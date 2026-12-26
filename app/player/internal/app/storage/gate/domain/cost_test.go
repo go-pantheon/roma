@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-pantheon/roma/app/player/internal/app/storage/gate/domain/object"
 	userdomain "github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
+	userobj "github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain/object"
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	"github.com/go-pantheon/roma/gamedata"
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
@@ -68,8 +69,13 @@ func (r *playerRow) Release(_ context.Context, _ int64, token ownership.Token, v
 func storageManager(t *testing.T, storage bson.M) (*core.Manager, *playerRow) {
 	t.Helper()
 	loadCatalog()
-	raw, err := bson.Marshal(bson.M{"id": int64(17), "sid": int64(5), "server_version": "", "version": int64(1), "initializing": false,
-		"modules": bson.M{"storage": bson.M{"storage": storage}}})
+	doc, err := core.EncodePlayerSnapshot(userobj.NewUser(17), new(dbv1.UserProto))
+	require.NoError(t, err)
+	doc["id"], doc["sid"], doc["version"] = int64(17), int64(5), int64(1)
+	fields := bson.M{"items": bson.M{}, "packs": bson.M{}, "recovery_infos": bson.M{}}
+	maps.Copy(fields, storage)
+	doc["modules"].(bson.M)["storage"] = bson.M{"storage": fields}
+	raw, err := bson.Marshal(doc)
 	require.NoError(t, err)
 	row := &playerRow{raw: raw}
 	m, stop := core.NewManager(slog.Default(), &storageNode{}, userdomain.NewUserDomain(row), nil)

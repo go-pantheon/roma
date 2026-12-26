@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
+	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain/userregister"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/stretchr/testify/require"
@@ -71,7 +73,9 @@ func (r *pausedUser) Save(_ context.Context, id int64, token ownership.Token, ve
 	if err != nil {
 		return err
 	}
-	if err = bson.Unmarshal(raw, &r.doc); err != nil {
+	decoder := bson.NewDecoder(bson.NewDocumentReader(bytes.NewReader(raw)))
+	decoder.DefaultDocumentM()
+	if err = decoder.Decode(&r.doc); err != nil {
 		return err
 	}
 	r.doc["version"] = version + 1
@@ -92,7 +96,7 @@ func gate(ctx context.Context) context.Context {
 func TestStopAfterTakeover(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		r := &pausedUser{started: make(chan struct{}), resume: make(chan struct{}), doc: bson.M{"id": int64(17), "sid": int64(1), "version": int64(100), "initializing": false, "server_version": "", "modules": bson.M{}}}
+		r := &pausedUser{started: make(chan struct{}), resume: make(chan struct{}), doc: committedPlayer(t)}
 		m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r), nil)
 		defer stop()
 		var ran atomic.Int32
@@ -177,7 +181,7 @@ func TestPlayerCheckpointAndReload(t *testing.T) {
 
 func TestPlayerUnknownFreezesQueue(t *testing.T) {
 	t.Parallel()
-	r := &pausedUser{failure: ownership.ErrUnknown, doc: bson.M{"id": int64(17), "sid": int64(1), "version": int64(100), "initializing": false, "server_version": "", "modules": bson.M{}}}
+	r := &pausedUser{failure: ownership.ErrUnknown, doc: committedPlayer(t)}
 	m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r), nil)
 	defer stop()
 	s, err := m.Connect(gate(t.Context()), 17, NewResponser(mockSendFunc))
@@ -330,5 +334,98 @@ func TestPlayerRejectsInvalidInitialization(t *testing.T) {
 			require.Empty(t, r.writes)
 			require.Len(t, r.releases, 2)
 		})
+	}
+}
+
+func committedPlayer(t testing.TB) bson.M {
+	t.Helper()
+	r := new(pausedUser)
+	p, born, err := newUserPersister(t.Context(), domain.NewUserDomain(r), 17, true)
+	require.NoError(t, err)
+	require.True(t, born)
+	require.NoError(t, p.Save(t.Context()))
+	require.NoError(t, p.Release(t.Context()))
+	r.doc["sid"], r.doc["version"] = int64(1), int64(100)
+	return r.doc
+}
+
+func TestRejectIncompletePlayer(t *testing.T) {
+	t.Parallel()
+	check := func(t *testing.T, doc bson.M) {
+		t.Helper()
+		r := &pausedUser{doc: doc}
+		m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r), nil)
+		defer stop()
+		var called atomic.Bool
+		m.RegisterOnLoadEvent(func(Context) error { called.Store(true); return nil })
+		m.RegisterOnCreatedEvent(func(Context) error { called.Store(true); return nil })
+		session, err := m.Connect(gate(t.Context()), 17, nil)
+		require.Error(t, err)
+		require.Nil(t, session)
+		require.Error(t, m.ExecuteEvent(t.Context(), 17, func(life.Context) error { called.Store(true); return nil }))
+		require.NoError(t, m.Stop(t.Context()))
+		require.False(t, called.Load())
+		require.Empty(t, r.writes)
+		require.Equal(t, []int64{100, 100}, r.releases)
+	}
+	for _, key := range userregister.AllModuleKeys() {
+		t.Run("missing "+string(key), func(t *testing.T) {
+			t.Parallel()
+			doc := committedPlayer(t)
+			delete(doc["modules"].(bson.M), string(key))
+			check(t, doc)
+		})
+	}
+	for name, mutate := range map[string]func(bson.M){
+		"unknown":         func(m bson.M) { m["extra"] = m["basic"] },
+		"wrong oneof":     func(m bson.M) { m["basic"] = m["status"] },
+		"multiple oneofs": func(m bson.M) { m["basic"].(bson.M)["room"] = bson.M{} },
+		"missing name":    func(m bson.M) { delete(m["basic"].(bson.M)["basic"].(bson.M), "name") },
+		"null name":       func(m bson.M) { m["basic"].(bson.M)["basic"].(bson.M)["name"] = nil },
+		"gender":          func(m bson.M) { m["basic"].(bson.M)["basic"].(bson.M)["gender"] = 1.0 },
+		"missing room id": func(m bson.M) { delete(m["room"].(bson.M)["room"].(bson.M), "id") },
+		"null login":      func(m bson.M) { m["status"].(bson.M)["status"].(bson.M)["login_at"] = nil },
+		"missing items":   func(m bson.M) { delete(m["storage"].(bson.M)["storage"].(bson.M), "items") },
+		"null pack":       func(m bson.M) { m["storage"].(bson.M)["storage"].(bson.M)["packs"] = bson.M{"1": nil} },
+		"null plunder":    func(m bson.M) { m["plunder"].(bson.M)["plunder_list"].(bson.M)["plunder_list"] = bson.M{"1": nil} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			doc := committedPlayer(t)
+			mutate(doc["modules"].(bson.M))
+			check(t, doc)
+		})
+	}
+}
+
+func TestPlayerModuleRoundTrip(t *testing.T) {
+	t.Parallel()
+	for _, empty := range []bool{false, true} {
+		doc := committedPlayer(t)
+		modules := doc["modules"].(bson.M)
+		basic := modules["basic"].(bson.M)["basic"].(bson.M)
+		basic["name"], basic["gender"] = "", int64(0)
+		if empty {
+			modules["system"].(bson.M)["system"].(bson.M)["events"] = bson.A{}
+		}
+		r := &pausedUser{doc: doc}
+		p, born, err := newUserPersister(t.Context(), domain.NewUserDomain(r), 17, false)
+		require.NoError(t, err)
+		require.False(t, born)
+		require.NoError(t, p.Save(t.Context()))
+		require.NoError(t, p.Release(t.Context()))
+		require.Equal(t, "", r.doc["modules"].(bson.M)["basic"].(bson.M)["basic"].(bson.M)["name"])
+		require.Equal(t, []int64{100}, r.writes)
+	}
+}
+
+func BenchmarkPlayerModuleValidation(b *testing.B) {
+	raw, err := bson.Marshal(committedPlayer(b))
+	require.NoError(b, err)
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := ValidatePlayerModules(raw, nil); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

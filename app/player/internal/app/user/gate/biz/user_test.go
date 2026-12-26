@@ -10,8 +10,10 @@ import (
 
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
+	userobj "github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain/object"
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
+	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/stretchr/testify/require"
@@ -33,9 +35,16 @@ type loginRow struct {
 }
 
 func (r *loginRow) Acquire(_ context.Context, id int64, _ bson.M) (ownership.Token, bson.Raw, error) {
-	status := bson.M{"online_ip": r.ip, "next_daily_reset_at": time.Now().Add(time.Hour).Unix()}
-	raw, err := bson.Marshal(bson.M{"id": id, "sid": int64(5), "version": r.version, "initializing": false, "server_version": "",
-		"modules": bson.M{"status": bson.M{"status": status}}})
+	user := userobj.NewUser(id)
+	user.SID = 5
+	user.Status().ClientIP = r.ip
+	user.Status().NextDailyResetAt = time.Now().Add(time.Hour)
+	doc, err := core.EncodePlayerSnapshot(user, new(dbv1.UserProto))
+	if err != nil {
+		return ownership.Token{}, nil, err
+	}
+	doc["id"], doc["version"] = id, r.version
+	raw, err := bson.Marshal(doc)
 	return r.token, raw, err
 }
 

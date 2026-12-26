@@ -16,7 +16,7 @@ PG 每个玩家一行。首建或继续未完成的初始化时，先取得 Mong
 
 列表用一次 PG 查询取得总数和按 ID 升序的分页键，每页 1 至 200 条。按 ID 从 Mongo 主节点多数读回所需模块，筛选时再次核对用户名。名字不符则本次查询报错，可在目录修复后刷新。详情始终只查 Mongo 的精确 ID。列表总数和新名字的可见性可能滞后，不能用来判定权限或玩家状态。
 
-列表请求总预算 5 秒。每个 Player 实例最多每秒启动一次修复，单批限 8 个已登记 ID 和 500 毫秒，并发请求跳过正在运行的修复。每轮固定最高 ID，按序回读 Mongo，只补首次确认或变化的名字。没有列表请求时暂停，进程重启从头开始。PG 不可用时列表报错，禁止回退到 Mongo 扫描。
+列表请求总预算 5 秒。每个 Player 实例最多每秒启动一次修复，单批限 8 个已登记 ID 和 500 毫秒，并发请求跳过正在运行的修复。每轮固定最高 ID，按序回读 Mongo。已知名字未变化时跳过，首次确认或名字变化时读取完整记录，校验模块后再发布。没有列表请求时暂停，进程重启从头开始。PG 不可用时列表报错，禁止回退到 Mongo 扫描。
 
 ## 重建
 
@@ -46,5 +46,5 @@ FROM player_directory WHERE scope=:'scope';
 ```sh
 go -C roma test -race -count=3 ./app/player/internal/app/user/... ./app/player/internal/core ./app/player/internal/intra/service
 go -C roma test -run '^$' -bench 'Benchmark(UnchangedCheckpoint|ResidentPlayer)$' -benchmem ./app/player/internal/app/user/gate/data ./app/player/internal/core
-python3 -B verification/ownership/lab/run.py -- go -C roma test -race -tags=d2lab -count=1 -timeout=90s -run '^TestPlayer(OwnershipLab|DirectoryLab)$' ./app/player/internal/intra/service
+python3 -B verification/ownership/lab/run.py -- go -C roma test -race -tags=d2lab -count=1 -timeout=90s -run '^TestPlayer.*Lab$' ./app/player/internal/intra/service
 ```
