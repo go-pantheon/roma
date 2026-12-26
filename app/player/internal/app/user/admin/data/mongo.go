@@ -64,12 +64,21 @@ func (r *userMongoRepo) GetByID(ctx context.Context, user *dbv1.UserProto, mods 
 	if err != nil {
 		return fmt.Errorf("querying user %d: %w", user.Id, err)
 	}
-	// Mongo equality can also match arrays containing false.
-	initializing, ok := raw.Lookup("initializing").BooleanOK()
-	if !ok || initializing || !ownership.ValidSavedSnapshot(raw, "id", user.Id) {
+	if !validPlayerSnapshot(raw, user.Id) {
 		return fmt.Errorf("invalid player snapshot for user %d", user.Id)
 	}
 	return result.Decode(user)
+}
+
+// Check projected fields before decoding can turn missing or null values into Go zero values.
+func validPlayerSnapshot(raw bson.Raw, id int64) bool {
+	initializing, ok := raw.Lookup("initializing").BooleanOK()
+	sid := raw.Lookup("sid").Type
+	return ok && !initializing &&
+		(sid == bson.TypeInt32 || sid == bson.TypeInt64) &&
+		raw.Lookup("server_version").Type == bson.TypeString &&
+		raw.Lookup("modules").Type == bson.TypeEmbeddedDocument &&
+		ownership.ValidSavedSnapshot(raw, "id", id)
 }
 
 func listFilter(start, limit int64, conds map[life.ModuleKey]*dbv1.UserModuleProto) (*string, error) {

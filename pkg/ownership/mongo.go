@@ -95,8 +95,17 @@ func decode(raw bson.Raw, key string, id int64) (record, error) {
 	r.change, _ = meta.Lookup("change").StringValueOK()
 	r.commit, _ = meta.Lookup("commit").StringValueOK()
 	r.digest, _ = meta.Lookup("digest").StringValueOK()
-	if r.change == "" {
+	if r.change == "" || (bootID != "" && r.change != activation) {
 		return r, errInvalid
+	}
+	if r.version > 0 {
+		var digest [sha256.Size]byte
+		if r.commit == "" || len(r.digest) != hex.EncodedLen(len(digest)) {
+			return r, errInvalid
+		}
+		if _, err := hex.Decode(digest[:], []byte(r.digest)); err != nil {
+			return r, errInvalid
+		}
 	}
 	return r, nil
 }
@@ -105,15 +114,7 @@ func decode(raw bson.Raw, key string, id int64) (record, error) {
 // that has completed Save. It neither acquires ownership nor requires a live boot.
 func ValidSavedSnapshot(raw bson.Raw, key string, id int64) bool {
 	r, err := decode(raw, key, id)
-	if err != nil || r.closed || r.version == 0 || r.commit == "" || len(r.digest) != sha256.Size*2 {
-		return false
-	}
-	if r.token.BootID != "" && r.change != r.token.ActivationID {
-		return false
-	}
-	var digest [sha256.Size]byte
-	_, err = hex.Decode(digest[:], []byte(r.digest))
-	return err == nil
+	return err == nil && !r.closed && r.version > 0
 }
 
 func validFields(m bson.M, create bool) bool {
@@ -151,7 +152,22 @@ func (o *operation) insert(key string, create bson.M) error {
 		}
 		doc["_id"] = bson.NewObjectID()
 	}
-	doc["ownership"] = bson.M{"epoch": o.after.Epoch, "boot": o.after.BootID, "activation": o.after.ActivationID, "change": o.receipt}
+	meta := bson.M{"epoch": o.after.Epoch, "boot": o.after.BootID, "activation": o.after.ActivationID, "change": o.receipt}
+	// Version zero is an uncommitted reservation. An imported positive
+	// version must have a receipt from its very first write.
+	encoded, err := bson.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	version, ok := number(bson.Raw(encoded).Lookup("version"))
+	if !ok || version < 0 {
+		return errInvalid
+	}
+	if version > 0 {
+		hash := sha256.Sum256(encoded)
+		meta["commit"], meta["digest"] = o.receipt, hex.EncodeToString(hash[:])
+	}
+	doc["ownership"] = meta
 	raw, err := bson.Marshal(doc)
 	if err != nil {
 		return err

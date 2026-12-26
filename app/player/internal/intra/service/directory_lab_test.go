@@ -33,6 +33,10 @@ func labDirectory(t *testing.T) *pg.DB {
 	return pg.NewDB(pool)
 }
 
+func directoryReservation() bson.M {
+	return bson.M{"version": int64(0), "initializing": true, "sid": int64(0), "server_version": "test", "modules": bson.M{}}
+}
+
 func TestPlayerDirectoryLab(t *testing.T) {
 	t.Parallel()
 	l := newLab(t)
@@ -44,10 +48,10 @@ func TestPlayerDirectoryLab(t *testing.T) {
 	admin := admindata.NewUserMongoRepo(l.db, slog.Default(), l.index)
 	idx := directory.New(l.index, l.db.Name())
 	set := func(name string) bson.M {
-		return bson.M{"initializing": false, "modules": bson.M{"basic": bson.M{"basic": &dbv1.UserBasicProto{Name: name}}}}
+		return bson.M{"initializing": false, "sid": int32(5), "server_version": "", "modules": bson.M{"basic": bson.M{"basic": &dbv1.UserBasicProto{Name: name}}}}
 	}
 	for _, id := range []int64{72, 17, 53, 9} {
-		tok, _, e := repo.Acquire(ctx, id, bson.M{"version": int64(0), "initializing": true})
+		tok, _, e := repo.Acquire(ctx, id, directoryReservation())
 		require.NoError(t, e)
 		if id == 9 {
 			require.NoError(t, repo.Release(ctx, id, tok, 0))
@@ -82,6 +86,8 @@ func TestPlayerDirectoryLab(t *testing.T) {
 		require.Len(t, got, len(want))
 		for i, u := range got {
 			require.Equal(t, want[i], u.Id)
+			require.Equal(t, int64(5), u.Sid)
+			require.Empty(t, u.ServerVersion)
 			if name != "" {
 				require.Equal(t, name, u.Modules["basic"].GetBasic().Name)
 			}
@@ -129,8 +135,37 @@ func TestPlayerDirectoryLab(t *testing.T) {
 
 func TestPlayerDirectoryMigrationLab(t *testing.T) {
 	t.Parallel()
+	// Each batch leaves one of the eight repair slots for the live player.
+	t.Run("ownership", func(t *testing.T) {
+		t.Parallel()
+		checkMigration(t, "ownership", []func(bson.M){
+			func(doc bson.M) { delete(doc, "ownership") },
+			func(doc bson.M) { delete(doc["ownership"].(bson.M), "activation") },
+			func(doc bson.M) { doc["ownership"].(bson.M)["boot"] = "" },
+			func(doc bson.M) { delete(doc["ownership"].(bson.M), "change") },
+			func(doc bson.M) { delete(doc, "initializing") },
+			func(doc bson.M) { doc["initializing"] = "false" },
+			func(doc bson.M) { doc["initializing"] = bson.A{false} },
+		})
+	})
+	t.Run("fields", func(t *testing.T) {
+		t.Parallel()
+		checkMigration(t, "fields", []func(bson.M){
+			func(doc bson.M) { delete(doc, "sid") },
+			func(doc bson.M) { delete(doc, "server_version") },
+			func(doc bson.M) { doc["sid"] = nil },
+			func(doc bson.M) { doc["sid"] = 5.0 },
+			func(doc bson.M) { doc["sid"] = true },
+			func(doc bson.M) { doc["server_version"] = nil },
+			func(doc bson.M) { delete(doc, "modules") },
+		})
+	})
+}
+
+func checkMigration(t *testing.T, group string, mutations []func(bson.M)) {
+	t.Helper()
 	l := newLab(t)
-	l.db = l.db.Client().Database("migration_" + l.id)
+	l.db = l.db.Client().Database("migration_" + group + "_" + l.id)
 	ctx := t.Context()
 	player := l.start(t)
 	repo, err := data.NewUserMongoRepo(l.db, player.node, l.index)
@@ -139,21 +174,11 @@ func TestPlayerDirectoryMigrationLab(t *testing.T) {
 	idx := directory.New(l.index, l.db.Name())
 	coll := l.db.Collection("user")
 	const active = int64(17)
-	token, _, err := repo.Acquire(ctx, active, bson.M{"version": int64(0), "initializing": true, "sid": int64(5), "server_version": "test"})
+	token, _, err := repo.Acquire(ctx, active, directoryReservation())
 	require.NoError(t, err)
-	set := bson.M{"initializing": false, "modules": bson.M{"basic": bson.M{"basic": &dbv1.UserBasicProto{Name: "live"}}}}
+	set := bson.M{"initializing": false, "sid": int64(5), "server_version": "test", "modules": bson.M{"basic": bson.M{"basic": &dbv1.UserBasicProto{Name: "live"}}}}
 	require.NoError(t, repo.Save(ctx, active, token, 0, set))
 
-	// Copy a real committed record so every rejected neighbor has decodable modules.
-	mutations := []func(bson.M){
-		func(doc bson.M) { delete(doc, "ownership") },
-		func(doc bson.M) { delete(doc["ownership"].(bson.M), "activation") },
-		func(doc bson.M) { doc["ownership"].(bson.M)["boot"] = "" },
-		func(doc bson.M) { delete(doc["ownership"].(bson.M), "change") },
-		func(doc bson.M) { delete(doc, "initializing") },
-		func(doc bson.M) { doc["initializing"] = "false" },
-		func(doc bson.M) { doc["initializing"] = bson.A{false} },
-	}
 	raw, err := coll.FindOne(ctx, bson.M{"id": active}).Raw()
 	require.NoError(t, err)
 	for i, mutate := range mutations {
@@ -186,6 +211,8 @@ func TestPlayerDirectoryMigrationLab(t *testing.T) {
 	require.Equal(t, int64(1), n)
 	require.Equal(t, n, total)
 	require.Len(t, rows, 1)
+	require.Equal(t, int64(5), rows[0].Sid)
+	require.Equal(t, "test", rows[0].ServerVersion)
 	require.Equal(t, "live", rows[0].Modules["basic"].GetBasic().Name)
 	require.Equal(t, before, l.updates.Load())
 	require.True(t, repo.Valid(token))

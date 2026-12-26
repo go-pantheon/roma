@@ -41,6 +41,8 @@ type newPersisterFunc func(context.Context, int64, bool) (Persistent, bool, erro
 func NewManager(logger *slog.Logger, node ownership.Node, pusher *data.PushRepo, newContext newContextFunc, newPersister newPersisterFunc) (*Manager, func() error) {
 	m := &Manager{BuiltinEventFuncs: newBuiltinEventFuncs(), log: logger, node: node, pusher: pusher, newContext: newContext, newPersister: newPersister,
 		workers: NewWorkerMap(), cold: make(chan struct{}, 64), closed: make(chan struct{}), done: make(chan struct{})}
+	// Arm before the first cold load can block the initial idle tick.
+	ownership.Progress(node)
 	go m.watch()
 	return m, func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), constants.ManagerStopTimeout)

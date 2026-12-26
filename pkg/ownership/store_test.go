@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -68,7 +69,7 @@ func TestActivationGuards(t *testing.T) {
 			t.Parallel()
 			r := record{token: Token{Epoch: 3, BootID: tc.owner}, change: "change"}
 			if tc.owner != "" {
-				r.token.ActivationID = "activation"
+				r.token.ActivationID = r.change
 			}
 			r.closed = tc.closed
 			s := fixture(script{load: func(id int64) (bson.Raw, error) {
@@ -167,7 +168,7 @@ func TestUnknownFreezesOnlyPendingKey(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a := Token{1, "local", "a"}
 		b := Token{1, "local", "b"}
-		old := document(t, 17, record{token: a, version: 7, change: "a"})
+		old := document(t, 17, record{token: a, version: 7, change: "a", commit: "save", digest: strings.Repeat("a", 64)})
 		var writes atomic.Int32
 		s := fixture(script{load: func(_ int64) (bson.Raw, error) { return old, nil }, apply: func(o *operation) (bson.Raw, error) {
 			writes.Add(1)
@@ -350,7 +351,7 @@ func checkCanceledTakeover(t *testing.T, lost bool) {
 	defer cancel()
 	n := &checkingNode{}
 	neighbor := Token{1, "local", "neighbor"}
-	row := record{token: Token{4, "gone", "prior"}, version: 7, change: "prior"}
+	row := record{token: Token{4, "gone", "prior"}, version: 7, change: "prior", commit: "previous", digest: strings.Repeat("a", 64)}
 	var winner Token
 	var writes int
 	s := fixture(script{
@@ -364,7 +365,7 @@ func checkCanceledTakeover(t *testing.T, lost bool) {
 			case 1:
 				winner = o.after
 				// The old owner committed once between the cold read and takeover.
-				row = record{token: winner, version: 8, change: o.receipt}
+				row = record{token: winner, version: 8, change: o.receipt, commit: "latest", digest: strings.Repeat("b", 64)}
 				cancel()
 			case 2:
 				if o.id != 17 || o.before != winner || o.version != 8 || o.after != (Token{Epoch: 5}) || o.receipt == row.change {

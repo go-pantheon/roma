@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	dbmongo "github.com/go-pantheon/fabrica-util/data/db/mongo"
+	admindata "github.com/go-pantheon/roma/app/room/internal/app/room/admin/data"
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/biz"
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/data"
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/domain"
@@ -26,7 +27,7 @@ import (
 	"google.golang.org/grpc/metadata"
 )
 
-func newRoomDB(t *testing.T) *mongo.Database {
+func newRoomDB(t testing.TB) *mongo.Database {
 	t.Helper()
 	addr := os.Getenv("ROMA_ROOM_MONGO_ADDR")
 	if addr == "" {
@@ -53,7 +54,7 @@ func newDirectory(t *testing.T) domain.Directory {
 	db, index := fixture(t)
 	return data.NewRoomMongoRepo(db, index, new(localNode))
 }
-func fixture(t *testing.T) (*mongo.Database, *redis.Client) {
+func fixture(t testing.TB) (*mongo.Database, *redis.Client) {
 	t.Helper()
 	db := newRoomDB(t)
 	addr := os.Getenv("ROMA_ROOM_REDIS_ADDR")
@@ -81,7 +82,7 @@ func (n *localNode) Valid() bool                                 { return !n.ret
 func (n *localNode) Retire()                                     { n.retired.Store(true) }
 func (n *localNode) Alive(context.Context, string) (bool, error) { return n.Valid(), nil }
 
-func execute(t *testing.T, repo space.Store, c space.Command, now int64) (space.State, error) {
+func execute(t testing.TB, repo space.Store, c space.Command, now int64) (space.State, error) {
 	t.Helper()
 	rt := space.NewRuntime(repo, func(_ int64, err error) { t.Error(err) })
 	defer func() { require.NoError(t, rt.Stop(t.Context())) }()
@@ -103,7 +104,7 @@ func stored(t *testing.T, db *mongo.Database, id int64) space.State {
 	return s
 }
 
-func createSpace(t *testing.T, repo space.Store, id int64) space.State {
+func createSpace(t testing.TB, repo space.Store, id int64) space.State {
 	t.Helper()
 	cmd := space.Command{ID: id, Actor: 100 + id, Kind: 2, Action: space.Create}
 	created, err := execute(t, repo, cmd, 1700000000+id)
@@ -145,6 +146,67 @@ func TestSpaceCreateAndCAS(t *testing.T) {
 	require.ErrorIs(t, repo.Save(ctx, token, stale), ownership.ErrUnknown)
 	require.False(t, repo.Valid(token))
 	require.Equal(t, next, stored(t, db, 1))
+}
+
+func TestRoomReadsRequireSavedSnapshot(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db, index := fixture(t)
+	repo := data.NewRoomMongoRepo(db, index, new(localNode))
+	admin := admindata.NewRoomMongoRepo(db)
+	created := createSpace(t, repo, 42)
+	coll := primary(db)
+	filter := bson.M{"_id": created.ID}
+	saved, err := coll.FindOne(ctx, filter).Raw()
+	require.NoError(t, err)
+	room, err := admin.GetByID(ctx, created.ID)
+	require.NoError(t, err)
+	require.Equal(t, created.CreatedAt, room.CreatedAt)
+
+	for _, field := range []string{
+		"ownership", "ownership.epoch", "ownership.boot", "ownership.activation",
+		"ownership.change", "ownership.commit", "ownership.digest", "owner", "kind", "createdat", "version", "closed",
+	} {
+		result, err := coll.UpdateOne(ctx, filter, bson.M{"$unset": bson.M{field: ""}})
+		require.NoError(t, err)
+		require.EqualValues(t, 1, result.ModifiedCount, field)
+		page, err := repo.List(ctx, 0, 1)
+		require.ErrorContains(t, err, "invalid room snapshot", field)
+		require.Empty(t, page, field)
+		room, err := admin.GetByID(ctx, created.ID)
+		require.ErrorContains(t, err, "invalid room snapshot", field)
+		require.Nil(t, room, field)
+		_, err = coll.ReplaceOne(ctx, filter, saved)
+		require.NoError(t, err)
+	}
+	// Invalid metadata must not cause the directory to prune an open room.
+	page, err := repo.List(ctx, 0, 1)
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+	require.Equal(t, created.ID, page[0].ID)
+}
+
+func BenchmarkRoomReads(b *testing.B) {
+	db, index := fixture(b)
+	repo := data.NewRoomMongoRepo(db, index, new(localNode))
+	admin := admindata.NewRoomMongoRepo(db)
+	created := createSpace(b, repo, 42)
+	b.Run("admin", func(b *testing.B) {
+		for b.Loop() {
+			room, err := admin.GetByID(b.Context(), created.ID)
+			if err != nil || room == nil || room.Id != created.ID || room.CreatedAt != created.CreatedAt {
+				b.Fatalf("admin read failed: %v, %v", room, err)
+			}
+		}
+	})
+	b.Run("list", func(b *testing.B) {
+		for b.Loop() {
+			page, err := repo.List(b.Context(), 0, 1)
+			if err != nil || len(page) != 1 || page[0].ID != created.ID || page[0].Owner != created.Owner {
+				b.Fatalf("list read failed: %v, %v", page, err)
+			}
+		}
+	})
 }
 
 func TestSpaceListAndClose(t *testing.T) {

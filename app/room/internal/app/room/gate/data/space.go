@@ -13,6 +13,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 func (r *roomMongoRepo) Acquire(ctx context.Context, id int64, create bool) (ownership.Token, space.State, error) {
@@ -53,12 +54,26 @@ func (r *roomMongoRepo) Save(ctx context.Context, t ownership.Token, s space.Sta
 
 // read does not modify the directory during pagination.
 func (r *roomMongoRepo) read(ctx context.Context, id int64) (space.State, error) {
-	var s space.State
-	err := r.spaces.FindOne(ctx, bson.M{"_id": id}).Decode(&s)
-	if errors.Is(err, mongo.ErrNoDocuments) || err == nil && s.Version == 0 {
+	projection := bson.M{"_id": 1, "version": 1, "closed": 1, "ownership": 1, "kind": 1, "owner": 1, "createdat": 1}
+	raw, err := r.spaces.FindOne(ctx, bson.M{"_id": id}, options.FindOne().SetProjection(projection)).Raw()
+	if errors.Is(err, mongo.ErrNoDocuments) {
 		return space.State{}, space.ErrMissing
 	}
-	return s, err
+	if err != nil {
+		return space.State{}, err
+	}
+	closed, hasClosed := raw.Lookup("closed").BooleanOK()
+	version := raw.Lookup("version")
+	if closed || (version.Type == bson.TypeInt64 || version.Type == bson.TypeInt32) && version.AsInt64() == 0 {
+		return space.State{}, space.ErrMissing
+	}
+	owner, _ := raw.Lookup("owner").Int64OK()
+	kind, _ := raw.Lookup("kind").Int64OK()
+	createdAt, hasCreatedAt := raw.Lookup("createdat").Int64OK()
+	if !hasClosed || owner <= 0 || kind <= 0 || !hasCreatedAt || !ownership.ValidSavedSnapshot(raw, "_id", id) {
+		return space.State{}, fmt.Errorf("invalid room snapshot for id %d", id)
+	}
+	return space.State{ID: id, Owner: owner, Kind: kind, CreatedAt: createdAt}, nil
 }
 
 // Equal scores and padded decimal members preserve every bit of an int64 ID.
@@ -115,7 +130,7 @@ func (r *roomMongoRepo) List(ctx context.Context, offset, limit int64) ([]space.
 				offset--
 				continue
 			}
-			out = append(out, space.State{ID: s.ID, Owner: s.Owner, Kind: s.Kind, CreatedAt: s.CreatedAt})
+			out = append(out, s)
 		}
 	}
 	return out, nil
@@ -127,7 +142,7 @@ func (r *roomMongoRepo) candidate(ctx context.Context, id string) (space.State, 
 		return space.State{}, err
 	}
 	s, err := r.read(ctx, n)
-	if errors.Is(err, space.ErrMissing) || err == nil && s.Closed {
+	if errors.Is(err, space.ErrMissing) {
 		if !r.node.Valid() {
 			return space.State{}, ownership.ErrFenced
 		}

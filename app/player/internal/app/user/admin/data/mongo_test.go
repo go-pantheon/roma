@@ -6,7 +6,6 @@ import (
 
 	"github.com/go-pantheon/fabrica-kit/profile"
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
-	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -39,40 +38,65 @@ func savedMetadata() bson.M {
 	}
 }
 
-func projectedSnapshot(t testing.TB, meta bson.M, version any, closed bool) bson.Raw {
-	t.Helper()
-	raw, err := bson.Marshal(bson.M{
+func projectedPlayer(meta bson.M, version any, closed bool) bson.M {
+	return bson.M{
 		"id": int64(17), "version": version, "closed": closed, "initializing": false, "ownership": meta,
-	})
+		"sid": int64(5), "server_version": "test", "modules": bson.M{},
+	}
+}
+
+func snapshotBSON(t testing.TB, doc bson.M) bson.Raw {
+	t.Helper()
+	raw, err := bson.Marshal(doc)
 	require.NoError(t, err)
 	return raw
+}
+
+func TestProjectedPlayerFields(t *testing.T) {
+	t.Parallel()
+	doc := projectedPlayer(savedMetadata(), int32(3), false)
+	doc["sid"], doc["server_version"] = int32(0), ""
+	require.True(t, validPlayerSnapshot(snapshotBSON(t, doc), 17))
+	for key, invalid := range map[string][]any{
+		"sid":            {nil, 5.0, true, "5"},
+		"server_version": {nil, 1, bson.Binary{Data: []byte("test")}},
+		"modules":        {nil, bson.A{}, "basic"},
+	} {
+		doc := projectedPlayer(savedMetadata(), int64(3), false)
+		delete(doc, key)
+		require.False(t, validPlayerSnapshot(snapshotBSON(t, doc), 17), "missing %s", key)
+		for _, value := range invalid {
+			doc[key] = value
+			require.False(t, validPlayerSnapshot(snapshotBSON(t, doc), 17), "%s = %T", key, value)
+		}
+	}
 }
 
 func TestProjectedPlayerMetadata(t *testing.T) {
 	t.Parallel()
 	meta := savedMetadata()
-	raw := projectedSnapshot(t, meta, int64(3), false)
-	require.True(t, ownership.ValidSavedSnapshot(raw, "id", 17))
-	require.False(t, ownership.ValidSavedSnapshot(raw, "id", 18))
-	require.False(t, ownership.ValidSavedSnapshot(projectedSnapshot(t, meta, 0, false), "id", 17))
-	require.False(t, ownership.ValidSavedSnapshot(projectedSnapshot(t, meta, 3.0, false), "id", 17))
-	require.False(t, ownership.ValidSavedSnapshot(projectedSnapshot(t, meta, 3, true), "id", 17))
+	raw := snapshotBSON(t, projectedPlayer(meta, int64(3), false))
+	require.True(t, validPlayerSnapshot(raw, 17))
+	require.False(t, validPlayerSnapshot(raw, 18))
+	require.False(t, validPlayerSnapshot(snapshotBSON(t, projectedPlayer(meta, 0, false)), 17))
+	require.False(t, validPlayerSnapshot(snapshotBSON(t, projectedPlayer(meta, 3.0, false)), 17))
+	require.False(t, validPlayerSnapshot(snapshotBSON(t, projectedPlayer(meta, 3, true)), 17))
 	for key, bad := range map[string]any{
 		"epoch": int64(0), "change": "other", "commit": "", "digest": strings.Repeat("g", 64),
 	} {
 		invalid := savedMetadata()
 		invalid[key] = bad
-		require.False(t, ownership.ValidSavedSnapshot(projectedSnapshot(t, invalid, 3, false), "id", 17), key)
+		require.False(t, validPlayerSnapshot(snapshotBSON(t, projectedPlayer(invalid, 3, false)), 17), key)
 	}
 	meta["boot"], meta["activation"], meta["change"] = "", "", "release"
-	require.True(t, ownership.ValidSavedSnapshot(projectedSnapshot(t, meta, int32(3), false), "id", 17))
+	require.True(t, validPlayerSnapshot(snapshotBSON(t, projectedPlayer(meta, int32(3), false)), 17))
 }
 
 func BenchmarkPlayerSnapshotCheck(b *testing.B) {
-	raw := projectedSnapshot(b, savedMetadata(), int64(3), false)
+	raw := snapshotBSON(b, projectedPlayer(savedMetadata(), int64(3), false))
 	b.ReportAllocs()
 	for b.Loop() {
-		if !ownership.ValidSavedSnapshot(raw, "id", 17) {
+		if !validPlayerSnapshot(raw, 17) {
 			b.Fatal("valid player rejected")
 		}
 	}
