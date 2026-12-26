@@ -57,8 +57,11 @@ def build(tmp, race):
     binaries = {}
     for role, src in ROLES.items():
         work = tmp / (role + ".work")
-        modules = [src, *DEPS(src, role)]
-        work.write_text("go 1.27.5\n" + "".join(f"use {json.dumps(str(p), ensure_ascii=False)}\n" for p in modules))
+        # A detached review copy has no deps tree. Relative replacements in
+        # the main module and the three original submodules then disagree.
+        replacements = "".join(f"replace github.com/go-pantheon/{dep.name} => {json.dumps(str(dep), ensure_ascii=False)}\n"
+                               for dep in DEPS(src, role))
+        work.write_text(f"go 1.27.5\nuse {json.dumps(str(src), ensure_ascii=False)}\n" + replacements)
         env = dict(os.environ, GOWORK=str(work))
         if role == "roma":
             for name, pkg in [("load", "cmd/load"), ("pressure", "pressure/cmd")]:
@@ -159,6 +162,14 @@ def timing(events, clients, burst):
     return result
 
 
+def check_runtime(rows, seconds):
+    ticks = rows[:-1]
+    require(len(ticks) >= seconds + 1 and rows[-1]["final"] is True
+            and all(not r["final"] and r["elapsed_ns"] // 10**9 == i for i, r in enumerate(ticks))
+            and ticks[-1]["elapsed_ns"] < rows[-1]["elapsed_ns"] < len(ticks) * 10**9
+            and all(r["goroutines"] > 0 for r in rows), "invalid runtime sample series")
+
+
 def exercise(tmp, args):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("D2_", "PAIR_"))}
     env.update(PAIR_MODE="memory", PANTHEON_SHARDS="2", CAPACITY_CLIENTS=str(args.clients))
@@ -184,9 +195,7 @@ def exercise(tmp, args):
     result["runtimes"] = {role: [json.loads(s) for s in (tmp / (role + ".ndjson")).read_text().splitlines()]
                           for role in ROLES}
     for rows in result["runtimes"].values():
-        require(len(rows) >= max(2, args.seconds) and all(r["goroutines"] > 0 for r in rows)
-                and all(0 < b["elapsed_ns"] - a["elapsed_ns"] <= 2 * 10**9 for a, b in zip(rows, rows[1:])),
-                "invalid runtime sample series")
+        check_runtime(rows, args.seconds)
     result.update(timing(result["events"], args.clients, args.burst))
     ok = sum(r["OK"] for r in result["reports"] or [])
     result["passed"] = (load.returncode == 0 and result["passed"] is True and
