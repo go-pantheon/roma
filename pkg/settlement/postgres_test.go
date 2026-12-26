@@ -4,8 +4,10 @@ package settlement
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-pantheon/roma/pkg/settlement/settletest"
 	"github.com/stretchr/testify/require"
@@ -130,8 +132,14 @@ func TestCancellationRace(t *testing.T) {
 		if row.State == Cancelled {
 			require.Zero(t, n)
 			for _, err := range errs {
+				if id != 1 && errors.Is(err, ErrPending) {
+					require.NotErrorIs(t, err, ErrCancelled)
+					_, err = s.Settle(ctx, Agreement{a, 3})
+				}
 				require.ErrorIs(t, err, ErrCancelled)
 			}
+			_, err = s.Settle(ctx, Agreement{a, 3})
+			require.ErrorIs(t, err, ErrCancelled)
 		} else {
 			require.Equal(t, Settled, row.State)
 			require.Equal(t, 2, n)
@@ -300,4 +308,63 @@ func TestRollbackAndDuplicateDelivery(t *testing.T) {
  FROM settlement_projection WHERE uid=3`).Scan(&score, &n))
 	require.Equal(t, -10, score)
 	require.Equal(t, 1, n)
+}
+
+// One blocked cancellation must not keep a sealed neighbor from reaching the
+// outbox and projection in the same recovery round.
+func TestRecoverySlowRevocation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := testService(t)
+	_, err := s.Register(ctx, terms(1))
+	require.NoError(t, err)
+	_, err = s.db.ExecContext(ctx, `UPDATE pvp_settlements SET state='revoking' WHERE match_id=1;
+ CREATE FUNCTION slow_cancel() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN PERFORM pg_sleep(10); RETURN NEW; END $$;
+ CREATE TRIGGER slow_cancel BEFORE UPDATE OF state ON pvp_settlements
+ FOR EACH ROW WHEN (NEW.match_id=1 AND NEW.state='cancelled') EXECUTE FUNCTION slow_cancel()`)
+	require.NoError(t, err)
+	m, err := s.Register(ctx, terms(2))
+	require.NoError(t, err)
+	require.NoError(t, s.evidence.seal(ctx, m, 4))
+	round, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	batch, err := s.Recover(round)
+	require.Error(t, err)
+	require.NoError(t, round.Err())
+	require.Equal(t, Batch{Examined: 2, Delivered: 2}, batch)
+	blocked, err := s.Get(ctx, 1)
+	require.NoError(t, err)
+	require.Equal(t, Revoking, blocked.State)
+	_, err = s.Settle(ctx, Agreement{blocked.Terms, 3})
+	require.ErrorIs(t, err, ErrPending)
+	neighbor, err := s.Get(ctx, 2)
+	require.NoError(t, err)
+	require.Equal(t, Settled, neighbor.State)
+	require.EqualValues(t, 4, neighbor.Result.Winner)
+	_, err = s.db.ExecContext(ctx, "DROP TRIGGER slow_cancel ON pvp_settlements")
+	require.NoError(t, err)
+	batch, err = s.Recover(ctx)
+	require.NoError(t, err)
+	require.Equal(t, Batch{Examined: 1}, batch)
+	completed, err := s.Get(ctx, 1)
+	require.NoError(t, err)
+	require.Equal(t, Cancelled, completed.State)
+}
+
+func BenchmarkRecoveryPage(b *testing.B) {
+	s := testService(b)
+	ctx := b.Context()
+	for id := int64(1); id <= 16; id++ {
+		if _, err := s.Register(ctx, terms(id)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		batch, err := s.Recover(ctx)
+		if err != nil || batch.Examined != 16 || batch.Delivered != 0 {
+			b.Fatalf("recover: batch=%+v err=%v", batch, err)
+		}
+	}
 }

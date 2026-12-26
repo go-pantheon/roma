@@ -1,31 +1,37 @@
 """Run the original Stop regression against Roma a7c1dea without changing the checkout."""
-import json
+import io
+import os
 from pathlib import Path
+import shutil
 import subprocess
+import tarfile
 import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[4]
 BASE = "a7c1deaade5a3fb14bd69d8c38e693eaf8b9fa38"
 CORE = "app/player/internal/core"
-FILES = [CORE, "app/player/internal/client/self", "app/player/internal/app/user/gate/domain/user.go", "pkg/universe"]
 
 
-def git(*args):
-    return subprocess.check_output(["git", *args], cwd=ROOT)
+def extract(repo, revision, destination):
+    archive = subprocess.check_output(["git", "archive", "--format=tar", revision], cwd=repo)
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tree:
+        tree.extractall(destination, filter="data")
 
 
 with tempfile.TemporaryDirectory() as tmp:
-    overlay = {}
-    for name in git("ls-tree", "-r", "--name-only", BASE, "--", *FILES).decode().splitlines():
-        if name.endswith(".go"):
-            path = Path(tmp) / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(git("show", f"{BASE}:{name}"))
-            overlay[str(ROOT / name)] = str(path)
-    overlay[str(ROOT / CORE / "persister_test.go")] = str(HERE / "stop_before_d2_test.go")
-    manifest = Path(tmp) / "overlay.json"
-    manifest.write_text(json.dumps({"Replace": overlay}))
-    result = subprocess.run(["go", "test", "-count=1", "-v", f"-overlay={manifest}",
-                             "-run=^TestStopAfterTakeover$", f"./{CORE}"], cwd=ROOT)
+    tree = Path(tmp)
+    extract(ROOT, BASE, tree)
+    for module in ("fabrica-kit", "fabrica-net", "fabrica-util"):
+        path = Path("deps") / module
+        revision = subprocess.check_output(
+            ["git", "rev-parse", f"{BASE}:{path}"], cwd=ROOT, text=True
+        ).strip()
+        extract(ROOT / path, revision, tree / path)
+
+    shutil.copyfile(HERE / "stop_before_d2_test.go", tree / CORE / "stop_before_d2_test.go")
+    result = subprocess.run(
+        ["go", "test", "-count=1", "-v", "-run=^TestStopAfterTakeover$", f"./{CORE}"],
+        cwd=tree, env={**os.environ, "GOWORK": "off"},
+    )
     raise SystemExit(result.returncode)

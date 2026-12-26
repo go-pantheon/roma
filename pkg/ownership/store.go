@@ -80,11 +80,29 @@ func (s *Store) Acquire(ctx context.Context, id int64, create bson.M) (Token, bs
 	if err != nil {
 		return Token{}, raw, err
 	}
-	alive, err = s.node.Alive(ctx, o.after.BootID)
-	if err != nil || !alive || ctx.Err() != nil || !s.node.Valid() {
-		// An unpublishable win cannot be abandoned under a live boot.
+	// The durable win outlives the requesting tunnel.
+	independent := context.WithoutCancel(ctx)
+	check, cancel := context.WithTimeout(independent, s.budget)
+	alive, err = s.node.Alive(check, o.after.BootID)
+	cancel()
+	if err != nil || !alive || !s.node.Valid() {
 		s.node.Retire()
 		return Token{}, nil, ErrFenced
+	}
+	if canceled := ctx.Err(); canceled != nil {
+		// Keep the key reserved until release is proven. A final old-owner
+		// save may have advanced the version since the initial read.
+		version, ok := number(raw.Lookup("version"))
+		if !ok {
+			s.node.Retire()
+			return Token{}, nil, ErrFenced
+		}
+		release := releaseOperation(id, o.after, version)
+		s.pending.Store(id, release)
+		if _, err = s.submit(independent, release); err != nil {
+			return Token{}, nil, err
+		}
+		return Token{}, nil, canceled
 	}
 	s.active.Store(o.after, id)
 	return o.after, raw, nil
@@ -131,7 +149,11 @@ func (s *Store) Save(ctx context.Context, id int64, t Token, version int64, set 
 }
 
 func (s *Store) Release(ctx context.Context, id int64, t Token, version int64) error {
-	return s.commit(ctx, &operation{id: id, before: t, after: Token{Epoch: t.Epoch}, version: version, receipt: rand.Text()})
+	return s.commit(ctx, releaseOperation(id, t, version))
+}
+
+func releaseOperation(id int64, t Token, version int64) *operation {
+	return &operation{id: id, before: t, after: Token{Epoch: t.Epoch}, version: version, receipt: rand.Text()}
 }
 
 func (s *Store) commit(ctx context.Context, o *operation) error {

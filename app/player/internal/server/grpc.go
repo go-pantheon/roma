@@ -24,7 +24,7 @@ func NewGRPCServer(
 	svcRg *registry.ServiceRegistrars, adminRg *registry.AdminRegistrars, node ownership.Node,
 ) *kgrpc.Server {
 	var opts = []kgrpc.ServerOption{
-		kgrpc.UnaryInterceptor(ownership.ProbeInterceptor(node)),
+		kgrpc.StreamInterceptor(ownership.ProbeContext(node)),
 		kgrpc.Middleware(
 			middleware.Chain(
 				recovery.Recovery(recovery.WithLogger(logger)),

@@ -204,7 +204,8 @@ func (r *Runtime) retire(a *Activation, err error) error {
 		a.idle = nil
 	}
 	// Keep unconfirmed operations pinned. Only the owner store can resolve them.
-	if (err == nil || errors.Is(err, ownership.ErrFenced)) && r.active[a.id] == a {
+	resolved := err == nil || errors.Is(err, ownership.ErrFenced) || errors.Is(err, ownership.ErrClosed)
+	if resolved && r.active[a.id] == a {
 		delete(r.active, a.id)
 	}
 	return err

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/biz"
 	msg "github.com/go-pantheon/roma/gen/api/client/message"
@@ -30,6 +31,11 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestMain(m *testing.M) {
+	profile.Init("roma.room.service", "dev", "green", 0, "", "")
+	m.Run()
+}
 
 type detailServer struct {
 	msg.UnimplementedRoomServiceServer
@@ -115,7 +121,7 @@ func TestTunnelFragmentStreams(t *testing.T) {
 	var bindings [2]*bindingv1.Envelope
 	var first [2]string
 	for i, oid := range []string{"172", "173"} {
-		streams[i], err = client.Tunnel(metadata.AppendToOutgoingContext(ctx, xcontext.CtxUID, "2", xcontext.CtxOID, oid, xcontext.CtxStatus, "1"))
+		streams[i], err = client.Tunnel(metadata.NewOutgoingContext(ctx, gateMetadata(oid)))
 		require.NoError(t, err)
 		require.NoError(t, streams[i].Send(hello(172+int64(i))))
 		ack, err := streams[i].Recv()
@@ -156,15 +162,19 @@ type fragmentStream struct {
 	parts []*intra.TunnelRequest
 	sent  int
 	ack   *bindingv1.Envelope
-	oid   string
+	md    metadata.MD
+}
+
+func gateMetadata(oid string) metadata.MD {
+	return metadata.Pairs(xcontext.CtxUID, "2", xcontext.CtxOID, oid, xcontext.CtxStatus, "1", xcontext.CtxColor, "green")
 }
 
 func (s *fragmentStream) Context() context.Context {
-	oid := s.oid
-	if oid == "" {
-		oid = "72"
+	md := s.md
+	if md == nil {
+		md = gateMetadata("72")
 	}
-	return xcontext.AppendToServerContext(context.Background(), xcontext.CtxUID, "2", xcontext.CtxOID, oid, xcontext.CtxStatus, "1")
+	return metadata.NewIncomingContext(context.Background(), md)
 }
 func (s *fragmentStream) Recv() (*intra.TunnelRequest, error) {
 	if len(s.parts) == 0 {
@@ -257,6 +267,27 @@ func TestTunnelResumesAfterLastFragment(t *testing.T) {
 	require.Equal(t, 2, s.sent)
 }
 
+func TestRoomTunnelRejectsInvalidColorBeforeBind(t *testing.T) {
+	t.Parallel()
+	svc := testTunnel(t, nil)
+	for name, change := range map[string]func(metadata.MD){
+		"cross-color": func(md metadata.MD) { md.Set(xcontext.CtxColor, "blue") },
+		"empty":       func(md metadata.MD) { md.Set(xcontext.CtxColor, "") },
+		"missing":     func(md metadata.MD) { md.Delete(xcontext.CtxColor) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			md := gateMetadata("72")
+			change(md)
+			stream := &fragmentStream{md: md, parts: []*intra.TunnelRequest{hello(72)}}
+			require.Equal(t, codes.PermissionDenied, status.Code(svc.Tunnel(stream)))
+			require.Len(t, stream.parts, 1)
+			require.Nil(t, stream.ack)
+			require.Zero(t, stream.sent)
+		})
+	}
+}
+
 func TestRoomBindAndRedirect(t *testing.T) {
 	t.Parallel()
 	svc := testTunnel(t, &ownership.OwnedError{BootID: "winner"})
@@ -316,7 +347,7 @@ func TestListBindingCannotMutateRoomOne(t *testing.T) {
 	h.Seq = int32(seq.RoomSeq_RoomList)
 	cmd := &intra.TunnelRequest{Mod: h.Mod, Obj: 1, Seq: int32(seq.RoomSeq_CreateRoom)}
 	signFrame(t, cmd, h.Envelope)
-	s := &fragmentStream{parts: []*intra.TunnelRequest{h, cmd}, oid: "1"}
+	s := &fragmentStream{parts: []*intra.TunnelRequest{h, cmd}, md: gateMetadata("1")}
 	require.Equal(t, codes.InvalidArgument, status.Code(svc.Tunnel(s)))
 	require.NotNil(t, s.ack)
 	require.Zero(t, ownership.TokenOf(s.ack))

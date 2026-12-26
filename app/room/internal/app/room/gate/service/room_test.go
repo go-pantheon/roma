@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/biz"
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/service"
@@ -34,6 +35,11 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestMain(m *testing.M) {
+	profile.Init("roma.room.service", "dev", "blue", 0, "", "")
+	m.Run()
+}
 
 type directory struct {
 	mu    sync.Mutex
@@ -157,7 +163,7 @@ func TestLobbyOverRoomProtocol(t *testing.T) {
 		key := route{uid, oid}
 		p := &intra.TunnelRequest{Mod: int32(mod.ModuleID_Room), Seq: int32(op), Obj: oid, Index: 9, Data: b}
 		if streams[key] == nil {
-			stream, err := client.Tunnel(metadata.AppendToOutgoingContext(ctx, xcontext.CtxUID, strconv.FormatInt(uid, 10), xcontext.CtxOID, strconv.FormatInt(oid, 10), xcontext.CtxStatus, "1"))
+			stream, err := client.Tunnel(metadata.AppendToOutgoingContext(ctx, xcontext.CtxUID, strconv.FormatInt(uid, 10), xcontext.CtxOID, strconv.FormatInt(oid, 10), xcontext.CtxStatus, "1", xcontext.CtxColor, "blue"))
 			require.NoError(t, err)
 			hello := ownership.Binding(uid, rand.Text(), ownership.Token{})
 			require.NoError(t, stream.Send(&intra.TunnelRequest{Mod: p.Mod, Seq: p.Seq, Obj: oid, Envelope: hello}))
@@ -211,9 +217,16 @@ func TestLobbyOverRoomProtocol(t *testing.T) {
 	if rooms := list(); len(rooms) != 1 || rooms[0].Id != 72 || rooms[0].Creator.Id != "1" {
 		t.Fatal(rooms)
 	}
-	if _, err := svc.Room.RequestToJoinRoom(xcontext.TransferToServerContext(metadata.NewIncomingContext(ctx, metadata.Pairs(xcontext.CtxUID, "2", xcontext.CtxOID, "72"))), &msg.CSRequestToJoinRoom{RoomId: 73}); !errors.Is(err, space.ErrInvalid) {
-		t.Fatal("accepted mismatched room")
-	}
+	joinCtx := xcontext.AppendToServerContext(ctx, xcontext.CtxUID, "2", xcontext.CtxOID, "72")
+	binding, err := uc.Bind(joinCtx, false, false)
+	require.NoError(t, err)
+	defer binding.Close()
+	joinCtx = binding.Context(joinCtx)
+	room, err := svc.Room.RoomDetail(joinCtx, &msg.CSRoomDetail{RoomId: 72})
+	require.NoError(t, err)
+	require.EqualValues(t, 72, room.GetRoom().GetBasic().GetId())
+	_, err = svc.Room.RequestToJoinRoom(joinCtx, &msg.CSRequestToJoinRoom{RoomId: 73})
+	require.ErrorIs(t, err, space.ErrInvalid)
 	call(2, seq.RoomSeq_RequestToJoinRoom, &msg.CSRequestToJoinRoom{RoomId: 72})
 	call(1, seq.RoomSeq_ApproveRequestToJoinRoom, &msg.CSApproveRequestToJoinRoom{UserId: 2})
 	call(1, seq.RoomSeq_InviteToJoinRoom, &msg.CSInviteToJoinRoom{UserId: 3})

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/fabrica-net/xnet"
 	"github.com/go-pantheon/fabrica-util/xsync"
@@ -47,6 +48,12 @@ func (s *TunnelService) Tunnel(stream intrav1.TunnelService_TunnelServer) error 
 	ctx := xcontext.TransferToServerContext(stream.Context())
 	if !life.IsGateContext(ctx) {
 		return status.Error(codes.PermissionDenied, "room tunnel requires Gate")
+	}
+	if color := xcontext.Color(ctx); color == "" || color != profile.Color() {
+		return status.Error(codes.PermissionDenied, "invalid room tunnel color")
+	}
+	if handled, err := ownership.TunnelProbe(stream); handled {
+		return err
 	}
 	uid, oid := xcontext.UIDOrZero(ctx), xcontext.OIDOrZero(ctx)
 	if uid <= 0 || oid <= 0 {

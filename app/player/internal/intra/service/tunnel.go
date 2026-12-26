@@ -43,8 +43,14 @@ func NewTunnelService(logger *slog.Logger, mgr *core.Manager, svc *service.Playe
 
 func (s *TunnelService) Tunnel(stream intrav1.TunnelService_TunnelServer) error {
 	ctx := xcontext.TransferToServerContext(stream.Context())
+	if !life.IsGateContext(ctx) || xcontext.Color(ctx) != profile.Color() {
+		return status.Error(codes.PermissionDenied, "invalid player gate identity")
+	}
+	if handled, err := ownership.TunnelProbe(stream); handled {
+		return err
+	}
 	uid := xcontext.UIDOrZero(ctx)
-	if !life.IsGateContext(ctx) || uid <= 0 || uid != xcontext.OIDOrZero(ctx) || xcontext.Color(ctx) != profile.Color() {
+	if uid <= 0 || uid != xcontext.OIDOrZero(ctx) {
 		return status.Error(codes.PermissionDenied, "invalid player gate identity")
 	}
 	hello, err := stream.Recv()

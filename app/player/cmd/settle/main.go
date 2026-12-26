@@ -256,6 +256,8 @@ func report(err error) string {
 		return "invalid request"
 	case errors.Is(err, settlement.ErrConflict), errors.Is(err, rechargeerrs.ErrConflict):
 		return "conflict"
+	case errors.Is(err, settlement.ErrPending):
+		return "pending"
 	case errors.Is(err, settlement.ErrCancelled):
 		return "cancelled"
 	case errors.Is(err, settlement.ErrArbitration):

@@ -10,26 +10,7 @@ import (
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
-	"google.golang.org/grpc"
-	healthpb "google.golang.org/grpc/health/grpc_health_v1"
-	"google.golang.org/grpc/metadata"
 )
-
-// ProbeInterceptor binds a standard health check on the business listener to
-// this boot. Ordinary RPCs and health checks need no registry access.
-func ProbeInterceptor(node Node) grpc.UnaryServerInterceptor {
-	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		if info.FullMethod == healthpb.Health_Check_FullMethodName {
-			values := metadata.ValueFromIncomingContext(ctx, "pantheon-challenge")
-			if len(values) == 1 && len(values[0]) <= 64 && node.Valid() {
-				if err := grpc.SetHeader(ctx, metadata.Pairs("pantheon-boot", node.BootID(), "pantheon-challenge", values[0])); err != nil {
-					return nil, err
-				}
-			}
-		}
-		return handler(ctx, req)
-	}
-}
 
 // Keep this loop independent of lease renewal. A registry outage may suspend
 // observation, but must not delay a renewal or hold the boot's mutex.

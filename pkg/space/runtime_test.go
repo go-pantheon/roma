@@ -535,3 +535,21 @@ func TestResidentDetailNeverProjects(t *testing.T) {
 		}
 	})
 }
+
+func TestClosedDocumentReleasesSlot(t *testing.T) {
+	t.Parallel()
+	m := new(memory)
+	r := NewRuntime(m, func(_ int64, err error) { t.Error(err) })
+	a := mustBind(t, r, 72)
+	m.fail = ownership.ErrClosed
+	_, err := r.Execute(t.Context(), a, Command{ID: 72, Kind: 1, Actor: 17, Action: Create}, 42)
+	if !errors.Is(err, ownership.ErrClosed) {
+		t.Fatalf("expected a confirmed tombstone, got %v", err)
+	}
+	if r.Valid(a) || len(r.active) != 0 {
+		t.Fatal("confirmed tombstone still holds an activation slot")
+	}
+	if err := r.Stop(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}

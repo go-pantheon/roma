@@ -3,6 +3,7 @@ package settlement
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -48,34 +49,49 @@ func (s *Service) recoverMatch(ctx context.Context, id int64) error {
 	case err != nil:
 		return err
 	}
-	_, err = s.confirm(ctx, r)
-	if errors.Is(err, ErrCancelled) || errors.Is(err, ErrArbitration) {
+	// On an ambiguous commit the next scan observes either a pending match
+	// or its committed outbox. Do not start a detached foreground read here.
+	err = s.finalize(ctx, r)
+	if errors.Is(err, ErrPending) || errors.Is(err, ErrCancelled) || errors.Is(err, ErrArbitration) {
 		return nil
 	}
 	return err
 }
 
-func (s *Service) Recover(ctx context.Context) (Batch, error) {
-	var b Batch
-	if s.evidence == nil {
-		return b, ErrInvalid
+// All keys in the bounded page get a turn. Mongo waits share one deadline
+// and leave at least half of the remaining round for PostgreSQL delivery.
+func (s *Service) recoverPage(ctx context.Context) (int, error) {
+	budget := 2 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = min(budget, time.Until(deadline)/2)
 	}
-	ids, scanErr := s.pending(ctx)
-	for _, id := range ids {
-		if ctx.Err() != nil {
-			break
-		}
-		b.Examined++
-		scanErr = errors.Join(scanErr, s.recoverMatch(ctx, id))
+	page, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	ids, err := s.pending(page)
+	if err != nil {
+		return 0, err
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, len(ids))
+	for i, id := range ids {
+		wg.Go(func() { errs[i] = s.recoverMatch(page, id) })
+	}
+	wg.Wait()
+	return len(ids), errors.Join(errs...)
+}
+
+func (s *Service) Recover(ctx context.Context) (Batch, error) {
+	if s.evidence == nil {
+		return Batch{}, ErrInvalid
 	}
 	_, err := s.db.ExecContext(ctx, `WITH page AS (
  SELECT store,trans_id FROM payment_intents WHERE state='pending' AND created_at<=now()-interval '24 hours'
  ORDER BY created_at LIMIT 128 FOR UPDATE SKIP LOCKED)
  UPDATE payment_intents p SET state='arbitration' FROM page
  WHERE p.store=page.store AND p.trans_id=page.trans_id`)
-	var deliverErr error
-	b.Delivered, deliverErr = s.deliver(ctx)
-	return b, errors.Join(scanErr, err, deliverErr)
+	examined, scanErr := s.recoverPage(ctx)
+	delivered, deliverErr := s.deliver(ctx)
+	return Batch{Examined: examined, Delivered: delivered}, errors.Join(err, scanErr, deliverErr)
 }
 
 type delivery struct {

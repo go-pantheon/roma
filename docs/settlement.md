@@ -17,7 +17,7 @@ printf '%s\n' '{}' | bin/settle -conf "$conf" init
 printf '%s\n' '{}' | bin/settle -conf "$conf" worker
 ```
 
-`worker` 启动即扫描，此后每秒触发一轮，上一轮未结束时不会并发启动下一轮。SIGINT 或 SIGTERM 停止。单次补扫可用 `printf '%s\n' '{}' | bin/settle -conf "$conf" recover`。每轮最多轮转 16 场比赛、处理 128 笔超期订单和 128 条待投递记录。持续检查错误日志、最老未决行的年龄、仲裁和未投递数量。
+`worker` 启动即扫描，此后每秒触发一轮，上一轮未结束时不会并发启动下一轮。SIGINT 或 SIGTERM 停止。单次补扫可用 `printf '%s\n' '{}' | bin/settle -conf "$conf" recover`。每轮先处理最多 128 笔超期订单，再并发恢复最多 16 场比赛，最后投递最多 128 条记录。整页比赛共用 2 秒上限，且最多占用本轮剩余时间的一半。Mongo 不可用时仍处理订单仲裁和投影，未完成的比赛留待后续轮次。持续检查错误日志、最老未决行的年龄、仲裁和未投递数量。
 
 ## 比赛
 
@@ -32,7 +32,7 @@ printf '%s\n' '{"match_id":7}' | bin/settle -conf "$conf" match
 
 1. `register` 先写 PostgreSQL 未决行及唯一证据键，再按 `_id` 建立 Mongo `pvp_evidence` 文档。只有登记命令成功且返回 `pending` 才可开局。查单看到未决行不能代替开局确认。同键改变任一条件都会冲突。
 2. 权威比赛进程调用 `settle`，原样提交登记条件并显式指定 `winner`。只能是参赛者之一或 0，0 表示平局。按键、完整写权、版本、登记条件和未关闭状态一次写入胜者和摘要，版本加一并永久关闭。随后锁定 PostgreSQL 登记行，检查撤销及全部条件，按 `zero-sum-v1` 计算一增一减或双方零分，同事务写结果与两条发件箱记录。相同结果重试返回原结果。
-3. 撤销用 `printf '%s\n' '{"match_id":7,"generation":2}' | bin/settle -conf "$conf" cancel`。先成交则返回原结果。先撤销则 PostgreSQL 进入 `revoking` 并立即阻断入账，Mongo 按同一键关闭尚未封存的文档或补建墓碑，保留已有证据。多数确认后才返回 `cancelled`。旧主即使已通过前置读取，也无法在撤销完成后首次封存。进程中断由后台接续。
+3. 撤销用 `printf '%s\n' '{"match_id":7,"generation":2}' | bin/settle -conf "$conf" cancel`。先成交则返回原结果。先撤销则 PostgreSQL 进入 `revoking` 并立即阻断入账，Mongo 按同一键关闭尚未封存的文档或补建墓碑，保留已有证据。撤销期间 `settle` 返回 `pending`，可用 `match` 查单。Mongo 多数确认且 PostgreSQL 完成撤销后才返回 `cancelled`。旧主即使已通过前置读取，也无法在撤销完成后首次封存。进程中断由后台接续。
 4. 本域锁定专用对局代，不能直接转让给另一进程，不跟随 Player 或 Room 换主。原主退出时，调度方先按原键撤销并查明终态。已成交沿用原结果，已撤销才允许按业务规则另开新局。禁止把同场滞留结果换代重发。
 
 ## 订单

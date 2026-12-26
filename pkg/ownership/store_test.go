@@ -316,3 +316,119 @@ func TestRetirementBeforePublish(t *testing.T) {
 		t.Fatal("published without final qualification")
 	}
 }
+
+type checkingNode struct {
+	testNode
+	checks  int
+	bounded bool
+}
+
+func (n *checkingNode) Alive(ctx context.Context, id string) (bool, error) {
+	n.checks++
+	_, n.bounded = ctx.Deadline()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return n.testNode.Alive(ctx, id)
+}
+
+func TestCanceledTakeover(t *testing.T) {
+	t.Parallel()
+	t.Run("confirmed", func(t *testing.T) {
+		t.Parallel()
+		checkCanceledTakeover(t, false)
+	})
+	t.Run("lost responses", func(t *testing.T) {
+		t.Parallel()
+		checkCanceledTakeover(t, true)
+	})
+}
+
+func checkCanceledTakeover(t *testing.T, lost bool) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	n := &checkingNode{}
+	neighbor := Token{1, "local", "neighbor"}
+	row := record{token: Token{4, "gone", "prior"}, version: 7, change: "prior"}
+	var winner Token
+	var writes int
+	s := fixture(script{
+		load: func(id int64) (bson.Raw, error) { return document(t, id, row), nil },
+		apply: func(o *operation) (bson.Raw, error) {
+			if o.id == 18 && o.before == neighbor && o.after == neighbor {
+				return nil, nil
+			}
+			writes++
+			switch writes {
+			case 1:
+				winner = o.after
+				// The old owner committed once between the cold read and takeover.
+				row = record{token: winner, version: 8, change: o.receipt}
+				cancel()
+			case 2:
+				if o.id != 17 || o.before != winner || o.version != 8 || o.after != (Token{Epoch: 5}) || o.receipt == row.change {
+					t.Fatalf("wrong release: %+v", o)
+				}
+				row.token, row.change = o.after, o.receipt
+			default:
+				t.Fatal("replayed operation")
+			}
+			if lost {
+				return nil, context.DeadlineExceeded
+			}
+			return document(t, o.id, row), nil
+		},
+	})
+	s.node = n
+	s.active.Store(neighbor, int64(18))
+	token, raw, err := s.Acquire(ctx, 17, nil)
+	if !errors.Is(err, context.Canceled) || token != (Token{}) || raw != nil || s.Valid(winner) {
+		t.Errorf("canceled activation: err=%v token=%v", err, token)
+	}
+	if writes != 2 || row.token.BootID != "" || n.checks != 3 || !n.bounded {
+		t.Errorf("writes=%d owner=%q checks=%d bounded=%v", writes, row.token.BootID, n.checks, n.bounded)
+	}
+	if !s.Valid(neighbor) {
+		t.Fatal("tunnel cancellation retired neighbor")
+	}
+	if err = s.Save(t.Context(), 18, neighbor, 3, bson.M{"sid": "still active"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCanceledCreateUnknownRelease(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var row bson.Raw
+		writes := 0
+		s := fixture(script{
+			load: func(int64) (bson.Raw, error) {
+				if row == nil {
+					return nil, ErrMissing
+				}
+				return row, nil
+			},
+			apply: func(o *operation) (bson.Raw, error) {
+				writes++
+				if writes == 1 {
+					row = o.data
+					cancel()
+					return row, nil
+				}
+				return nil, context.DeadlineExceeded
+			},
+		})
+		done := make(chan error, 1)
+		go func() { _, _, err := s.Acquire(ctx, 17, bson.M{"version": int64(0)}); done <- err }()
+		synctest.Wait()
+		if _, _, err := s.Acquire(t.Context(), 17, nil); !errors.Is(err, ErrUnknown) {
+			t.Fatalf("unconfirmed release allowed reactivation: %v", err)
+		}
+		if err := <-done; !errors.Is(err, ErrUnknown) || s.node.Valid() || writes != 2 {
+			t.Fatalf("unresolved release: err=%v valid=%v writes=%d", err, s.node.Valid(), writes)
+		}
+	})
+}

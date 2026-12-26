@@ -8,6 +8,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,16 +35,20 @@ type fixture struct {
 
 func setup(t *testing.T) fixture {
 	t.Helper()
-	f := settletest.New(t)
+	x := configFixture(t, settletest.New(t))
+	x.call(t, "init", "{}", nil)
+	return x
+}
+
+func configFixture(t *testing.T, f settletest.Fixture) fixture {
+	t.Helper()
 	dir := t.TempDir()
 	root, err := os.OpenRoot(dir)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, root.Close()) }()
 	yaml := fmt.Sprintf("label:\n  profile: test\n  color: blue\ndata:\n  postgresql:\n    source: %q\n    database: %s\n  mongo:\n    source: %q\n    database: %s\n", f.DSN, f.Name, f.URI, f.Name)
 	require.NoError(t, root.WriteFile("config.yaml", []byte(yaml), 0600))
-	x := fixture{f, filepath.Join(dir, "config.yaml")}
-	x.call(t, "init", "{}", nil)
-	return x
+	return fixture{f, filepath.Join(dir, "config.yaml")}
 }
 
 func (f fixture) call(t *testing.T, op, req string, out any) {
@@ -256,4 +261,71 @@ func TestPendingOrderArbitration(t *testing.T) {
 	var n int
 	require.NoError(t, f.DB.QueryRowContext(t.Context(), "SELECT count(*) FROM orders").Scan(&n))
 	require.Zero(t, n)
+}
+
+func TestSettleDuringRevocation(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.call(t, "register", registration, nil)
+	_, err := f.DB.ExecContext(t.Context(), "UPDATE pvp_settlements SET state='revoking' WHERE match_id=7")
+	require.NoError(t, err)
+	var out bytes.Buffer
+	err = run("settle", f.path, "", strings.NewReader(resultRequest), &out)
+	require.ErrorIs(t, err, settlement.ErrPending)
+	require.NotErrorIs(t, err, settlement.ErrCancelled)
+	require.Equal(t, "pending", report(err))
+	require.Empty(t, out.Bytes())
+	f.call(t, "recover", "{}", nil)
+	err = run("settle", f.path, "", strings.NewReader(resultRequest), &out)
+	require.ErrorIs(t, err, settlement.ErrCancelled)
+	require.Equal(t, "cancelled", report(err))
+	require.Empty(t, out.Bytes())
+}
+
+func TestRecoverDuringMongoOutage(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := setup(t)
+	f.call(t, "register", registration, nil)
+	f.call(t, "settle", resultRequest, nil)
+	f.call(t, "authorize", `{"uid":42,"store":"GooglePlay","transaction":"late","product":8}`, nil)
+	for id := 10; id < 18; id++ {
+		req := strings.Replace(registration, `"match_id":7`, fmt.Sprintf(`"match_id":%d`, id), 1)
+		f.call(t, "register", req, nil)
+	}
+	_, err := f.DB.ExecContext(ctx, `UPDATE pvp_settlements SET state='revoking' WHERE match_id>=10;
+ UPDATE payment_intents SET created_at=now()-interval '25 hours'`)
+	require.NoError(t, err)
+
+	// Only this invocation sees a loopback listener that never completes a Mongo handshake.
+	var lc net.ListenConfig
+	offline, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, offline.Close()) }()
+	broken := f.Fixture
+	broken.URI = "mongodb://" + offline.Addr().String() + "/?directConnection=true"
+	disconnected := configFixture(t, broken)
+	start := time.Now()
+	var out bytes.Buffer
+	err = run("recover", disconnected.path, "", strings.NewReader("{}"), &out)
+	elapsed := time.Since(start)
+	require.ErrorIs(t, err, settlement.ErrPending)
+	require.Empty(t, out.Bytes())
+	var state string
+	var receipts, delivered, revoking int
+	require.NoError(t, f.DB.QueryRowContext(ctx, `SELECT state,
+ (SELECT count(*) FROM settlement_receipts),
+ (SELECT count(*) FROM settlement_outbox WHERE delivered),
+ (SELECT count(*) FROM pvp_settlements WHERE state='revoking')
+ FROM payment_intents WHERE trans_id='late'`).Scan(&state, &receipts, &delivered, &revoking))
+	t.Logf("elapsed=%s order=%s receipts=%d delivered=%d revoking=%d", elapsed, state, receipts, delivered, revoking)
+	require.Equal(t, settlement.Arbitration, state)
+	require.Equal(t, []int{2, 2, 8}, []int{receipts, delivered, revoking})
+	require.Less(t, elapsed, 45*time.Second)
+	f.call(t, "recover", "{}", nil)
+	var cancelled int
+	require.NoError(t, f.DB.QueryRowContext(ctx, `SELECT count(*),(SELECT count(*) FROM settlement_receipts)
+ FROM pvp_settlements WHERE state='cancelled'`).Scan(&cancelled, &receipts))
+	require.Equal(t, 8, cancelled)
+	require.Equal(t, 2, receipts)
 }

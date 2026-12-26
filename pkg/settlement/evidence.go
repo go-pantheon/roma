@@ -114,7 +114,7 @@ func (e *Evidence) revoke(ctx context.Context, m Match) error {
 	if err == nil {
 		return nil
 	}
-	check, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	check, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	m.State = Pending
 	_, readErr := e.read(check, m)

@@ -74,27 +74,36 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 			return mgr.Stop(drain)
 		}),
 		kratos.AfterStart(func(ctx context.Context) error {
-			go func() {
-				ticker := time.NewTicker(time.Second)
-				defer ticker.Stop()
-				for {
-					select {
-					case <-ctx.Done():
-						return
-					case <-ticker.C:
-						if !node.Valid() {
-							if err := app.Stop(); err != nil {
-								slog.Error("retired player shutdown failed", "error", err)
-							}
-							return
-						}
-					}
-				}
-			}()
+			go stopOnRetirement(ctx, node.Valid, app.Stop)
 			return nil
 		}),
 	)
 	return app
+}
+
+func stopOnRetirement(ctx context.Context, valid func() bool, stop func() error) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if valid() {
+			continue
+		}
+		// Kratos returns before cancelling the app if deregistration fails.
+		if err := stop(); err != nil {
+			slog.ErrorContext(ctx, "retired player shutdown failed", "error", err)
+			ticker.Reset(time.Second)
+			continue
+		}
+		return
+	}
 }
 
 func main() {

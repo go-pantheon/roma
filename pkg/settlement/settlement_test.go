@@ -77,3 +77,18 @@ func BenchmarkEvidenceVerify(b *testing.B) {
 		}
 	}
 }
+
+func TestRevokingIsNotTerminal(t *testing.T) {
+	t.Parallel()
+	m := Match{Terms: terms(7), State: Revoking}
+	a := Agreement{m.Terms, 3}
+	got, err := m.check(a)
+	require.ErrorIs(t, err, ErrPending)
+	require.NotErrorIs(t, err, ErrCancelled)
+	require.Zero(t, got)
+	m.State = Cancelled
+	got, err = m.check(a)
+	require.ErrorIs(t, err, ErrCancelled)
+	require.NotErrorIs(t, err, ErrPending)
+	require.Zero(t, got)
+}

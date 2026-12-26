@@ -114,7 +114,9 @@ func (m Match) check(a Agreement) (Result, error) {
 		if m.Result == nil || *m.Result != r || m.Digest != m.digest(a.Winner) {
 			return Result{}, ErrConflict
 		}
-	case Cancelled, Revoking:
+	case Revoking:
+		return Result{}, ErrPending
+	case Cancelled:
 		return Result{}, ErrCancelled
 	case Arbitration:
 		return Result{}, ErrArbitration
@@ -174,6 +176,13 @@ func (s *Service) Settle(ctx context.Context, a Agreement) (Result, error) {
 		return r, err
 	}
 	if err = s.evidence.seal(ctx, m, a.Winner); err != nil {
+		// The tombstone can precede the PostgreSQL cancellation receipt.
+		if errors.Is(err, ErrCancelled) {
+			current, readErr := s.Get(ctx, a.MatchID)
+			if readErr != nil || current.State != Cancelled {
+				return Result{}, errors.Join(ErrPending, readErr)
+			}
+		}
 		return Result{}, err
 	}
 	return s.confirm(ctx, r)
