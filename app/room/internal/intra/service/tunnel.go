@@ -132,7 +132,7 @@ type roomStream struct {
 	deadline int64
 }
 
-func (s *roomStream) receive() (*intrav1.TunnelRequest, error) {
+func (s *roomStream) receive(start bool) (*intrav1.TunnelRequest, error) {
 	in, err := s.Recv()
 	if err != nil {
 		return nil, err
@@ -149,6 +149,10 @@ func (s *roomStream) receive() (*intrav1.TunnelRequest, error) {
 		case errors.Is(err, ownership.ErrDuplicate):
 			return nil, status.Error(codes.AlreadyExists, "duplicate room command")
 		case errors.Is(err, ownership.ErrWindowFull):
+			if start && !s.list && in.FragId == 0 && in.FragCount == 0 && in.FragIndex == 0 && len(in.Data) <= maxRoomRequestBytes {
+				s.firstSeq = 0
+				return in, err
+			}
 			return nil, status.Error(codes.ResourceExhausted, "room command window full")
 		default:
 			return nil, status.Error(codes.InvalidArgument, "invalid room envelope")
@@ -161,10 +165,35 @@ func (s *roomStream) receive() (*intrav1.TunnelRequest, error) {
 	return in, nil
 }
 
+func (s *roomStream) rejectFull(in *intrav1.TunnelRequest) error {
+	resp, err := handler.TakeProtoRoomTunnelResponse(in.Index, int32(climod.ModuleID_System),
+		int32(cliseq.SystemSeq_ServerUnexpectedErr), in.Obj,
+		&climsg.SCServerUnexpectedErr{Mod: in.Mod, Seq: in.Seq, Msg: "room_command_window_full"})
+	if err != nil {
+		return err
+	}
+	defer handler.PutRoomTunnelResponse(resp)
+	resp.ConnId = in.ConnId
+	resp.Envelope = ownership.Reply(in.Envelope)
+	if !s.binding.Valid() {
+		return status.Error(codes.Unavailable, "room binding lost")
+	}
+	if time.Now().UnixMilli() >= in.Envelope.DeadlineMs {
+		return status.Error(codes.DeadlineExceeded, "expired room command")
+	}
+	return s.Send(resp)
+}
+
 func (s *TunnelService) serve(ctx context.Context, stream *roomStream) error {
 	for {
 		stream.deadline = 0
 		in, err := receiveRequest(stream)
+		if in != nil && errors.Is(err, ownership.ErrWindowFull) {
+			if err := stream.rejectFull(in); err != nil {
+				return err
+			}
+			continue
+		}
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
@@ -206,9 +235,9 @@ const (
 
 // Read one logical request at a time. Only the current stream owns the partial body.
 func receiveRequest(stream *roomStream) (*intrav1.TunnelRequest, error) {
-	first, err := stream.receive()
+	first, err := stream.receive(true)
 	if err != nil {
-		return nil, err
+		return first, err
 	}
 	if first == nil || first.FragIndex != 0 || (first.FragId == 0 && first.FragCount != 0) {
 		return nil, status.Error(codes.InvalidArgument, "invalid initial room packet")
@@ -223,7 +252,7 @@ func receiveRequest(stream *roomStream) (*intrav1.TunnelRequest, error) {
 		return nil, status.Error(codes.InvalidArgument, "invalid first room fragment")
 	}
 	for i := int32(1); i < first.FragCount; i++ {
-		next, err := stream.receive()
+		next, err := stream.receive(false)
 		if errors.Is(err, io.EOF) {
 			return nil, status.Error(codes.InvalidArgument, "incomplete room request")
 		}

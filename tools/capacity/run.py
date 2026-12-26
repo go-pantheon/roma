@@ -72,6 +72,9 @@ def build(tmp, race):
         files = {f"d2_{part}_test.go": PAIR / f"{part}_test.go" for part in SPEC["SOURCES"][role]}
         if role == "roma":
             files["pair_memory_test.go"] = ROOT / "verification/entity/pair/memory_test.go"
+            extra = HERE / "testdata/stores_test.go"
+            if extra.exists():
+                files["capacity_stores_test.go"] = extra
         template = (HERE / "testdata/runtime.go.in").read_text()
         shared = tmp / f"{role}_runtime_test.go"
         shared.write_text(template.replace("package PACKAGE", "package gate_test" if role == "roma" else "package room", 1))
@@ -170,24 +173,36 @@ def check_runtime(rows, seconds):
             and all(r["goroutines"] > 0 for r in rows), "invalid runtime sample series")
 
 
-def exercise(tmp, args):
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("D2_", "PAIR_"))}
+def exercise(tmp, args, profile=None):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("D2_", "PAIR_", "CAPACITY_"))}
     env.update(PAIR_MODE="memory", PANTHEON_SHARDS="2", CAPACITY_CLIENTS=str(args.clients))
+    duration = max(35, args.seconds + 5) + 10 if profile == "hot" else args.seconds
+    if profile:
+        env.update(PAIR_MODE="real", CAPACITY_PROFILE=profile)
+    backend = env.copy()
+    if profile:
+        for key in ("LAB_ID", "MONGO_URI", "REDIS_ADDR", "REDIS_PASSWORD", "ETCD_ENDPOINT"):
+            backend["D2_" + key] = os.environ["D2_" + key]
     pressure = json.loads(sp.check_output([tmp / "pressure"], cwd=tmp, env=env, timeout=15))
     require(pressure["passed"] is True, "pressure failed")
     cmd = [tmp / "load", "-hz", str(args.hz), "-seconds", str(args.seconds), "-window", str(args.window)]
     if args.burst:
         cmd.append("-burst")
     output = tmp / "observed.json"
-    with service(tmp, env, "roma") as roma, service(tmp, env, "janus") as janus:
+    with service(tmp, backend, "roma") as roma, service(tmp, env, "janus") as janus:
         config = tmp / "clients.json"
         with config.open("rb") as f, child(cmd, tmp, env, output, stdin=f) as load:
+            if profile:
+                times = json.loads(config.read_bytes())["times"]
+                (tmp / "warm.tmp").write_text(json.dumps(times))
             config.unlink()
             deadline = time.monotonic() + 20
             while not output.stat().st_size:
                 require(load.poll() is None and time.monotonic() < deadline, "load warmup failed")
                 time.sleep(.005)
-            samples = collect(dict(roma=roma, janus=janus, load=load), args.seconds)
+            if profile:
+                (tmp / "warm.tmp").rename(tmp / "warm")
+            samples = collect(dict(roma=roma, janus=janus, load=load), duration)
             load.wait(timeout=25)
         require(output.stat().st_size > 0, "no measurement")
         result = json.loads(output.read_bytes())
@@ -195,9 +210,13 @@ def exercise(tmp, args):
     result["runtimes"] = {role: [json.loads(s) for s in (tmp / (role + ".ndjson")).read_text().splitlines()]
                           for role in ROLES}
     for rows in result["runtimes"].values():
-        check_runtime(rows, args.seconds)
+        check_runtime(rows, duration)
     result.update(timing(result["events"], args.clients, args.burst))
     ok = sum(r["OK"] for r in result["reports"] or [])
+    if profile:
+        result.update(storage=json.loads((tmp / "storage.json").read_text()), profile=profile,
+                      duration=duration, load_exit=load.returncode)
+        return result
     result["passed"] = (load.returncode == 0 and result["passed"] is True and
                         (not args.burst or result["aligned_batches"] == args.hz * args.seconds) and
                         result["counts"] == dict(visitors=args.clients, details=ok + args.clients))

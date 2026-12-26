@@ -24,6 +24,8 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+var ErrWindowFull = errors.New("room_command_window_full")
+
 type Client struct {
 	conn      net.Conn
 	codec     xnet.Codec
@@ -90,9 +92,13 @@ func (c *Client) Detail(deadline time.Time, room, owner, created int64) (err err
 	}
 	defer c.mu.Unlock()
 	defer func() {
-		if err != nil {
-			err = errors.Join(err, c.Close())
+		if err == nil || errors.Is(err, ErrWindowFull) {
+			if time.Now().Before(deadline) {
+				return
+			}
+			err = context.DeadlineExceeded
 		}
+		err = errors.Join(err, c.Close())
 	}()
 	if room <= 0 || owner <= 0 || owner == int64(c.id) || created <= 0 {
 		return errors.New("invalid visitor view")
@@ -109,9 +115,6 @@ func (c *Client) Detail(deadline time.Time, room, owner, created int64) (err err
 	}}}
 	if !proto.Equal(out, want) {
 		return errors.New("unexpected room detail")
-	}
-	if !time.Now().Before(deadline) {
-		return context.DeadlineExceeded
 	}
 	return nil
 }
@@ -153,7 +156,23 @@ func (c *Client) exchange(deadline time.Time, q *pkt.Packet, in proto.Message, h
 	}
 	r.Data, r.Compress = nil, false
 	if !proto.Equal(r, header) {
+		if windowFull(r, header, data) {
+			return ErrWindowFull
+		}
 		return errors.New("unexpected reply header")
 	}
 	return proto.Unmarshal(data, out)
+}
+
+func windowFull(r, header *pkt.Packet, data []byte) bool {
+	if header.Mod != int32(mod.ModuleID_Room) || header.Seq != int32(seq.RoomSeq_RoomDetail) {
+		return false
+	}
+	want := &pkt.Packet{
+		Mod: int32(mod.ModuleID_System), Seq: int32(seq.SystemSeq_ServerUnexpectedErr),
+		Obj: header.Obj, ConnId: header.ConnId, Index: header.Index, RouteId: header.RouteId,
+	}
+	body := new(msg.SCServerUnexpectedErr)
+	return proto.Equal(r, want) && proto.Unmarshal(data, body) == nil &&
+		proto.Equal(body, &msg.SCServerUnexpectedErr{Mod: header.Mod, Seq: header.Seq, Msg: ErrWindowFull.Error()})
 }

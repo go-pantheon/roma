@@ -196,3 +196,58 @@ func detailReply(mode string, q *pkt.Packet) *msg.SCRoomDetail {
 	}
 	return out
 }
+
+func TestWindowFull(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"tcp", "ws", "mod", "seq", "obj", "conn", "duplicate", "route", "fragment", "originalMod", "originalSeq", "message"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			c, codec := peer(t, mode == "ws")
+			done := make(chan error, 1)
+			detail := func() { done <- c.Detail(time.Now().Add(time.Second), 72, 17, 123) }
+			go detail()
+			q := receive(t, codec, new(msg.CSRoomDetail))
+			require.Equal(t, int32(8), q.Index)
+			body := &msg.SCServerUnexpectedErr{Mod: q.Mod, Seq: q.Seq, Msg: "room_command_window_full"}
+			q.Mod, q.Seq, q.Obj = int32(mod.ModuleID_System), int32(seq.SystemSeq_ServerUnexpectedErr), 72
+			switch mode {
+			case "mod":
+				q.Mod++
+			case "seq":
+				q.Seq++
+			case "obj":
+				q.Obj++
+			case "conn":
+				q.ConnId++
+			case "duplicate":
+				q.Index--
+			case "route":
+				q.RouteId++
+			case "fragment":
+				q.FragCount = 2
+			case "originalMod":
+				body.Mod++
+			case "originalSeq":
+				body.Seq++
+			case "message":
+				body.Msg += " "
+			}
+			reply(t, codec, q, body)
+			err := <-done
+			if mode != "tcp" && mode != "ws" {
+				require.Error(t, err)
+				require.NotErrorIs(t, err, ErrWindowFull)
+				_, _, err = codec.Decode()
+				require.ErrorIs(t, err, io.EOF)
+				return
+			}
+			require.ErrorIs(t, err, ErrWindowFull)
+			go detail()
+			next := receive(t, codec, new(msg.CSRoomDetail))
+			require.Equal(t, int32(9), next.Index)
+			next.Obj = 72
+			reply(t, codec, next, detailReply("valid", next))
+			require.NoError(t, <-done)
+		})
+	}
+}

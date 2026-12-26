@@ -23,3 +23,18 @@ python3 -B roma/tools/capacity/run.py --race --clients 4 --seconds 10 > /tmp/cap
 - pressure 来自单独的 Roma actor 组件实验。固定两个活跃键、单键深度 64，阻塞执行者并观察入队、取消补位、两类拒绝、对照键和排空恢复。入队观察依赖 Group.Do 准入后进入 select 时读取 Context.Done。更改该调用顺序需复核探针。该结果不能证明网关传递了明确的背压原因。
 
 本地验收只覆盖工具与上述链路。没有使用 Lares、Player 心跳、生产加密、跨机发现、真实存储或成员写入，不能据此估算在线玩家上限或横向扩展效率。
+
+## P10.2 本机真实存储
+
+下列命令从父目录运行。需要 D2 实验室的离线镜像和本机工具，使用独立副本时先把 PANTHEON_ROOT 设为原父目录，使用副本中 storage.py 的绝对路径。输出必须是全新的目录。只接受实验室直接启动的子进程，复用其归属检查。不要把真实业务配置传给测试程序。
+
+```sh
+python3 -B verification/ownership/lab/run.py -- python3 -B roma/tools/capacity/storage.py --out /tmp/capacity-sweep smoke light g32 g64 g128
+python3 -B verification/ownership/lab/run.py -- python3 -B roma/tools/capacity/storage.py --out /tmp/capacity-hot below above peak
+```
+
+每档重新启动单个 Janus 进程、单个 Room 和独立发压器，分配新数据库及目录。真实 MongoDB 副本集、Redis、etcd 分别保存房间、目录和节点注册。房主先建房，访客预热，测量后用新房主连接核对，再排空并验证写权、存储状态和租约。使用测试登录与受控发现，无 Player 心跳。存储统计包括验证读取，read_ 前缀只记录预热后至网关退出期间的增量，涵盖房主复查。Redis 指标为池请求，etcd 只计 Range、Txn。
+
+- smoke 在 16 个房间用 16 条连接、每人 2 Hz 测 5 秒。light 用 128 条连接每人 1 Hz。g32、g64、g128 使用对应连接数，每人 25 Hz，均在 16 个键上测 15 秒。
+- below 和 above 分别以 16 × 17 和 12 × 23 次每秒访问单房 35 秒。peak 用 32 × 25 次每秒访问 12 秒。主测结束后保持原连接每人 1 Hz，分别等待 5、5、23 秒，再观察 10 秒。另两人全程访问另一房，每人 5 Hz。
+- 压力档 above 和 peak 需要实际收到明确满窗拒绝。该档性能 passed 为 false，发压器退出 1。总入口按预期超限、冷房和恢复对照独立判定，其他失败返回非零。每档保存原始计划、终态、窗口、进程采样和网关对账，格式为 gzip JSON。正式验收另从头计算计划、时延和边界。任何中断按 lab README 核对本轮容器、目录和原生进程。
