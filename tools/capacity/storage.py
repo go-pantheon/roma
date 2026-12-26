@@ -1,5 +1,6 @@
 """Run bounded real-storage profiles as the direct child of the D2 lab."""
 import argparse
+from collections import Counter
 import gzip
 import json
 import os
@@ -23,6 +24,31 @@ CASES = {
 }
 
 
+def check_windows(reports, case, plan, window):
+    width = window * 10**9
+    expected = Counter((s["Group"], s["Due"] // width * width) for s in plan)
+    phases = {r["Group"].split("/")[-1] for r in reports}
+    required = {"spread"} if CASES[case][0] == "spread" else {"hot", "cold", "transition", "recovery"}
+    require(phases == required, "incomplete phases")
+    overload = case in ("above", "peak")
+    if overload:
+        require(any(r["OK"] > 0 and r["Group"].endswith("/hot") for r in reports), "no main successes")
+        require(any(r["Group"].endswith("/hot") and r["Rejected"] > 0 for r in reports),
+                "main load did not reach the command window")
+    for r in reports:
+        group = r["Group"].split("/")[-1]
+        sent = r["OK"] + r["Rejected"]
+        require(r["Planned"] > 0 and expected.pop((r["Group"], r["Start"]), 0) == r["Planned"],
+                "unexpected window: " + r["Group"])
+        require(r["Errors"] == r["Timeout"] == 0 and sent * 100 >= r["Planned"] * 95
+                and sent + r["MissedBusy"] + r["MissedLate"] == r["Planned"], "unaccounted requests")
+        if group in ("cold", "transition", "recovery"):
+            require(sent == r["Planned"], "missed slot: " + r["Group"])
+        if not overload or group not in ("hot", "transition"):
+            require(r["Passed"] and not r["Rejected"], "failed steady window: " + r["Group"])
+    require(not expected, "missing report")
+
+
 def validate(result, case):
     counts = result["counts"]
     rooms, extra = (16, 0) if result["profile"] == "spread" else (2, 2)
@@ -39,13 +65,7 @@ def validate(result, case):
     overload = case in ("above", "peak")
     require(result["passed"] is not overload and (result["load_exit"] == 1 if overload else result["load_exit"] == 0)
             and (rejected > 0) == overload, "unexpected boundary")
-    for r in reports:
-        group = r["Group"].split("/")[-1]
-        require(r["Errors"] == r["Timeout"] == 0 and r["OK"] + r["Rejected"] >= r["Planned"] * .95,
-                "unaccounted rejection, timeout or missed slots")
-        if not overload or group not in ("hot", "transition"):
-            require(r["Passed"] and (group not in ("cold", "recovery") or r["OK"] == r["Planned"]),
-                    "failed steady window: " + r["Group"])
+    check_windows(reports, case, result["plan"], result["window"])
     for role in ("load", "janus", "roma"):
         previous, busy = None, False
         for row in result["samples"]:
