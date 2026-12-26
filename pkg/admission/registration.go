@@ -222,10 +222,16 @@ func (r *registrar) publish(ctx context.Context, s *registry.ServiceInstance) (u
 	if err != nil {
 		return false, err
 	}
-	unpublished = tx != nil && !tx.Succeeded && tx.Header.GetClusterId() == boot.Cluster && boot.BoundTo(r.client)
-	if tx == nil || !tx.Succeeded || !boot.BoundTo(r.client) || tx.Header.GetClusterId() != boot.Cluster || tx.Header.GetRevision() <= boot.Revision ||
+	if tx == nil || !boot.BoundTo(r.client) || tx.Header.GetClusterId() != boot.Cluster || tx.Header.GetRevision() < boot.Revision {
+		return false, ownership.ErrFenced
+	}
+	if !tx.Succeeded {
+		// No Else operations were requested. A nonempty reply is ambiguous.
+		return len(tx.Responses) == 0, ownership.ErrFenced
+	}
+	if !ownership.ValidPuts(tx, 3) || tx.Header.Revision == boot.Revision ||
 		ctx.Err() != nil || r.ctx.Err() != nil || !r.gate.node.Valid() {
-		return unpublished, ownership.ErrFenced
+		return false, ownership.ErrFenced
 	}
 	revision := tx.Header.Revision
 	proof = append(proof, unchanged(key, r.value, r.lease, revision)...)

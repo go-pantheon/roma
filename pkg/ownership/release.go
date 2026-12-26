@@ -3,6 +3,7 @@ package ownership
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
@@ -77,11 +78,15 @@ func (n *boot) revokeLease(id clientv3.LeaseID) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), rpcLimit)
 	defer cancel()
-	ttl, err := c.TimeToLive(ctx, id)
+	ttl, err := c.TimeToLive(ctx, id, clientv3.WithAttachedKeys())
 	if err != nil {
 		return err
 	}
 	if !n.sameTarget(c) || ttl == nil || ttl.ID != id || ttl.GetClusterId() != cluster || ttl.TTL <= 0 {
+		return ErrFenced
+	}
+	// This check and revoke are separate RPCs. The lease must remain private.
+	if !n.matchesAttachments(id, ttl.Keys) {
 		return ErrFenced
 	}
 	client := pb.NewLeaseClient(c.ActiveConnection())
@@ -111,4 +116,23 @@ func (n *boot) revokeLease(id clientv3.LeaseID) error {
 		return ErrFenced
 	}
 	return nil
+}
+
+func (n *boot) matchesAttachments(id clientv3.LeaseID, keys [][]byte) bool {
+	// A rejected boot creation has no publication revision. The registration
+	// lease is also empty after exact deletion or a rejected publication.
+	if id != n.lease || n.revision == 0 {
+		return len(keys) == 0
+	}
+	bootKey := n.prefix + n.id
+	challenge := "/pantheon/challenges/" + strings.TrimPrefix(bootKey, "/pantheon/boots/")
+	switch len(keys) {
+	case 1:
+		return string(keys[0]) == bootKey
+	case 2:
+		return string(keys[0]) == bootKey && string(keys[1]) == challenge ||
+			string(keys[1]) == bootKey && string(keys[0]) == challenge
+	default:
+		return false
+	}
 }

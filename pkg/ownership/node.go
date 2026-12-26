@@ -150,10 +150,10 @@ func (n *boot) create(ctx context.Context, grant *clientv3.LeaseGrantResponse) e
 	if tx == nil || tx.Header.GetClusterId() != n.cluster || (n.slot != "" && !n.sameTarget(c)) {
 		return ErrFenced
 	}
-	if !tx.Succeeded && n.slot != "" {
+	if !tx.Succeeded && n.slot != "" && len(tx.Responses) == 0 {
 		return errors.Join(ErrFenced, n.revokeLease(n.lease))
 	}
-	if !tx.Succeeded || (n.slot != "" && tx.Header.GetRevision() <= 0) || !n.Valid() {
+	if !tx.Succeeded || (n.slot != "" && (tx.Header.GetRevision() <= 0 || !ValidPuts(tx, 1))) || !n.Valid() {
 		return ErrFenced
 	}
 	n.revision = tx.Header.GetRevision()

@@ -24,8 +24,7 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 )
 
-// Serve only cleanup writes over the actual etcd client connection. The
-// deterministic store supplies the same boot, registration and read probes.
+// Count writes on the server side of the etcd client interceptor.
 type retirementRPC struct {
 	pb.UnimplementedLeaseServer
 	pb.UnimplementedKVServer
@@ -68,6 +67,9 @@ func (p *retirementRPC) reply(stage string, h *pb.ResponseHeader) error {
 }
 
 func (p *retirementRPC) Txn(ctx context.Context, req *pb.TxnRequest) (*pb.TxnResponse, error) {
+	if len(req.Success) > 0 && req.Success[0].GetRequestPut() != nil {
+		return p.publish(ctx, req)
+	}
 	if err := p.receive(ctx, "remove"); err != nil {
 		return nil, err
 	}
@@ -77,6 +79,15 @@ func (p *retirementRPC) Txn(ctx context.Context, req *pb.TxnRequest) (*pb.TxnRes
 	}
 	if p.stage == "remove" {
 		switch p.fault {
+		case "valid":
+			res.Responses[0].GetResponseDeleteRange().Header = &pb.ResponseHeader{ClusterId: res.Header.ClusterId}
+			res.Responses[1].GetResponseDeleteRange().Header = &pb.ResponseHeader{Revision: res.Header.Revision}
+		case "inner cluster":
+			res.Responses[0].GetResponseDeleteRange().Header = &pb.ResponseHeader{ClusterId: res.Header.ClusterId + 1}
+		case "inner revision":
+			res.Responses[1].GetResponseDeleteRange().Header = &pb.ResponseHeader{Revision: res.Header.Revision + 1}
+		case "wrong type":
+			res.Responses[0] = &pb.ResponseOp{Response: &pb.ResponseOp_ResponsePut{ResponsePut: &pb.PutResponse{}}}
 		case "short":
 			res.Responses[1].GetResponseDeleteRange().Deleted = 0
 		case "extra":
@@ -123,7 +134,7 @@ func newRetirementRPC(t *testing.T, stage, fault string) *retirementRPC {
 	})
 	require.NoError(t, err)
 	old := c.Lease
-	c.KV, c.Lease = store.client.KV, store
+	c.KV, c.Lease = store.client.KV, rpcTTL{store, old}
 	store.client = c
 	t.Cleanup(func() { c.Lease = old; require.NoError(t, c.Close()) })
 	return p
@@ -142,7 +153,7 @@ func TestRegistrationRevokeRPC(t *testing.T) {
 	for i, stage := range stages {
 		faults := []string{"disconnect", "lost", "deadline", "timeout", "cluster", "zero"}
 		if stage == "remove" {
-			faults = append(faults, "short", "extra", "stale", "mismatch")
+			faults = append(faults, "short", "extra", "stale", "mismatch", "inner cluster", "inner revision", "wrong type")
 		}
 		for _, fault := range faults {
 			t.Run(stage+"/"+fault, func(t *testing.T) {

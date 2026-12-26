@@ -65,7 +65,8 @@ func (r *registrar) remove() error {
 		return ownership.ErrFenced
 	}
 	for _, op := range res.Responses {
-		if op.GetResponseDeleteRange().GetDeleted() != 1 {
+		deleted := op.GetResponseDeleteRange()
+		if deleted.GetDeleted() != 1 || !ownership.MatchesTxn(res.Header, deleted.Header) {
 			return ownership.ErrFenced
 		}
 	}

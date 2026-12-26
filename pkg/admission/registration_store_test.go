@@ -96,13 +96,21 @@ func (s *registryStore) KeepAliveOnce(_ context.Context, id clientv3.LeaseID) (*
 	return &clientv3.LeaseKeepAliveResponse{ResponseHeader: s.header(), ID: id, TTL: 15}, nil
 }
 
-func (s *registryStore) TimeToLive(_ context.Context, id clientv3.LeaseID, _ ...clientv3.LeaseOption) (*clientv3.LeaseTimeToLiveResponse, error) {
+func (s *registryStore) TimeToLive(_ context.Context, id clientv3.LeaseID, opts ...clientv3.LeaseOption) (*clientv3.LeaseTimeToLiveResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.leases[int64(id)] {
 		return nil, rpctypes.ErrLeaseNotFound
 	}
-	return &clientv3.LeaseTimeToLiveResponse{ResponseHeader: s.header(), ID: id, TTL: s.ttl}, nil
+	res := &clientv3.LeaseTimeToLiveResponse{ResponseHeader: s.header(), ID: id, TTL: s.ttl}
+	if len(opts) > 0 {
+		for key, row := range s.rows {
+			if row.Lease == int64(id) {
+				res.Keys = append(res.Keys, []byte(key))
+			}
+		}
+	}
+	return res, nil
 }
 
 func (s *registryStore) Range(_ context.Context, req *pb.RangeRequest, _ ...grpc.CallOption) (*pb.RangeResponse, error) {
@@ -178,7 +186,11 @@ func (s *registryStore) Txn(_ context.Context, req *pb.TxnRequest, _ ...grpc.Cal
 	if len(puts) == 3 && s.loseCommit {
 		return nil, context.DeadlineExceeded
 	}
-	return &pb.TxnResponse{Header: s.header(), Succeeded: true}, nil
+	res := &pb.TxnResponse{Header: s.header(), Succeeded: true}
+	for range puts {
+		res.Responses = append(res.Responses, &pb.ResponseOp{Response: &pb.ResponseOp_ResponsePut{ResponsePut: &pb.PutResponse{}}})
+	}
+	return res, nil
 }
 
 func (s *registryStore) remove(req *pb.TxnRequest) (*pb.TxnResponse, error) {
