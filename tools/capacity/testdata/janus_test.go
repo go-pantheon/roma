@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -34,6 +35,7 @@ type visitorCounts struct {
 	boot, profile       string
 	main                int
 	hits, refused       []atomic.Int64
+	ordered             []atomic.Uint64
 	rejected, exhausted atomic.Int64
 	invalid             atomic.Bool
 	mu                  sync.Mutex
@@ -59,6 +61,21 @@ func (c *visitorCounts) target(i int64) int64 {
 		}
 	}
 	return 72
+}
+
+func (c *visitorCounts) addVisitorStats(stats map[string]any) {
+	successes, refusals := make([]int64, len(c.hits)), make([]int64, len(c.hits))
+	for i := range c.hits {
+		successes[i], refusals[i] = c.hits[i].Load(), c.refused[i].Load()
+	}
+	stats["by_uid_ok"], stats["by_uid_rejected"] = successes, refusals
+	if c.ordered != nil {
+		tails := make([]uint64, len(c.ordered))
+		for i := range c.ordered {
+			tails[i] = c.ordered[i].Load()
+		}
+		stats["by_uid_ordered"] = tails
+	}
 }
 
 type countedStream struct {
@@ -153,12 +170,45 @@ func (s *countedStream) visitorDetail(q *intra.TunnelRequest) bool {
 	return proto.Unmarshal(q.Data, in) == nil && in.RoomId == q.Obj
 }
 
+// Only the acknowledgement carries the room token. Neither bind frame is a command.
+func orderedBind(q *intra.TunnelRequest, r *intra.TunnelResponse) bool {
+	e := r.Envelope
+	if len(e.Session) > 128 || strings.Contains(e.Session, ":") {
+		return false
+	}
+	hello := &binding.Envelope{Bind: true, Uid: e.Uid, Session: e.Session}
+	ack := &binding.Envelope{Bind: true, Uid: e.Uid, Session: e.Session, BootId: e.BootId, Epoch: e.Epoch, ActivationId: e.ActivationId}
+	return proto.Equal(q, &intra.TunnelRequest{Obj: r.Obj, Mod: r.Mod, Seq: r.Seq, Envelope: hello}) &&
+		proto.Equal(r, &intra.TunnelResponse{Obj: q.Obj, Mod: q.Mod, Seq: q.Seq, Envelope: ack})
+}
+
+// The warmup is ordinal 1. Each visitor binds once, before its first detail.
+func (s *countedStream) advanceOrdered(q, r *binding.Envelope) bool {
+	i := q.Uid - firstVisitor
+	if !s.bound.Bind || s.counts.sessions[i] != q.Session || q.RedirectBoot != "" || r.RedirectBoot != "" || len(q.CommandId) > 128 {
+		return false
+	}
+	rest, ok := strings.CutPrefix(q.CommandId, "rd1:")
+	if !ok {
+		return false
+	}
+	session, digits, ok := strings.Cut(rest, ":")
+	if !ok || session == "" || session != q.Session || digits == "" || digits[0] == '0' {
+		return false
+	}
+	n, err := strconv.ParseUint(digits, 10, 64)
+	return err == nil && s.counts.ordered[i].CompareAndSwap(n-1, n)
+}
+
 func (s *countedStream) accept(q *intra.TunnelRequest, r *intra.TunnelResponse) bool {
 	e := r.GetEnvelope()
 	if e == nil || q.GetEnvelope() == nil || q.Obj != r.Obj || q.Envelope.Uid != e.Uid || q.Envelope.Session != e.Session || q.Mod != int32(mod.ModuleID_Room) {
 		return false
 	}
 	if e.Bind {
+		if s.counts.ordered != nil && !orderedBind(q, r) {
+			return false
+		}
 		if s.bound != nil || !q.Envelope.Bind || q.Mod != r.Mod || q.Seq != r.Seq || !s.counts.bind(r) {
 			return false
 		}
@@ -176,6 +226,9 @@ func (s *countedStream) accept(q *intra.TunnelRequest, r *intra.TunnelResponse) 
 		return false
 	}
 	if r.Mod == int32(mod.ModuleID_System) && r.Seq == int32(seq.SystemSeq_ServerUnexpectedErr) {
+		if s.counts.ordered != nil {
+			return false
+		}
 		body := new(msg.SCServerUnexpectedErr)
 		if s.counts.profile == "" || proto.Unmarshal(r.Data, body) != nil || !proto.Equal(body, &msg.SCServerUnexpectedErr{Mod: q.Mod, Seq: q.Seq, Msg: "room_command_window_full"}) {
 			return false
@@ -186,6 +239,9 @@ func (s *countedStream) accept(q *intra.TunnelRequest, r *intra.TunnelResponse) 
 	}
 	out := new(msg.SCRoomDetail)
 	if r.Mod != q.Mod || r.Seq != q.Seq || proto.Unmarshal(r.Data, out) != nil || out.Code != msg.SCRoomDetail_Succeeded || out.GetRoom().GetBasic().GetId() != q.Obj {
+		return false
+	}
+	if s.counts.ordered != nil && !s.advanceOrdered(q.Envelope, e) {
 		return false
 	}
 	s.counts.hits[e.Uid-firstVisitor].Add(1)
@@ -228,6 +284,10 @@ func TestCapacityJanus(t *testing.T) {
 		}
 	}
 	counts := newVisitorCounts(ep.Boot, profile, main, n)
+	if mode == "real" && os.Getenv("CAPACITY_ORDERED") == "1" {
+		require.True(t, t.Run("ordered", checkCapacityOrdered))
+		counts.ordered = make([]atomic.Uint64, n)
+	}
 	tcp := startGate(t, false, cipher, capacityClient(t, ep, counts))
 	ws := startGate(t, true, cipher, capacityClient(t, ep, counts))
 	times := make([]int64, size)
@@ -283,11 +343,7 @@ func TestCapacityJanus(t *testing.T) {
 	}
 	stats := map[string]any{"details": total, "visitors": int64(n)}
 	if mode == "real" {
-		successes, refusals := make([]int64, n), make([]int64, n)
-		for i := range counts.hits {
-			successes[i], refusals[i] = counts.hits[i].Load(), counts.refused[i].Load()
-		}
-		stats["by_uid_ok"], stats["by_uid_rejected"] = successes, refusals
+		counts.addVisitorStats(stats)
 		stats["rejected"] = counts.rejected.Load()
 		stats["exhausted"] = counts.exhausted.Load()
 		counts.mu.Lock()
@@ -348,4 +404,94 @@ func checkCapacityIdentity(t *testing.T) {
 		require.False(t, s.accept(q, r))
 	}
 	require.EqualValues(t, 2, c.rejected.Load())
+}
+
+func TestCapacityObserver(t *testing.T) {
+	t.Parallel()
+	t.Run("legacy", checkCapacityIdentity)
+	t.Run("ordered", checkCapacityOrdered)
+}
+
+func checkCapacityOrdered(t *testing.T) {
+	c := newVisitorCounts("test", "hot", 2, 2)
+	c.ordered = make([]atomic.Uint64, 2)
+	owner := &binding.Envelope{Bind: true, Uid: 17, Session: "owner", Epoch: 3, BootId: "test", ActivationId: "room"}
+	require.True(t, c.bind(&intra.TunnelResponse{Obj: 72, Seq: int32(seq.RoomSeq_CreateRoom), Envelope: owner}))
+	bind := func(uid int64, session string) (*countedStream, bool) {
+		s := &countedStream{counts: c}
+		hello := &binding.Envelope{Bind: true, Uid: uid, Session: session}
+		q := &intra.TunnelRequest{Obj: 72, Mod: int32(mod.ModuleID_Room), Seq: int32(seq.RoomSeq_RoomDetail), Envelope: hello}
+		ack := proto.CloneOf(owner)
+		ack.Uid, ack.Session = uid, session
+		return s, s.accept(q, &intra.TunnelResponse{Obj: q.Obj, Mod: q.Mod, Seq: q.Seq, Envelope: ack})
+	}
+	_, ok := bind(firstVisitor, "a:b")
+	require.False(t, ok)
+	a, ok := bind(firstVisitor, "a")
+	require.True(t, ok)
+	_, ok = bind(firstVisitor, "rebound")
+	require.False(t, ok)
+	b, ok := bind(firstVisitor+1, "b")
+	require.True(t, ok)
+
+	data, err := proto.Marshal(&msg.CSRoomDetail{RoomId: 72})
+	require.NoError(t, err)
+	reply, err := proto.Marshal(&msg.SCRoomDetail{Code: msg.SCRoomDetail_Succeeded, Room: ownerView(72, 1)})
+	require.NoError(t, err)
+	pair := func(s *countedStream, id string) (*intra.TunnelRequest, *intra.TunnelResponse) {
+		e := proto.CloneOf(s.bound)
+		e.Bind, e.CommandId = false, id
+		q := &intra.TunnelRequest{Obj: 72, Index: 91, ConnId: int32(e.Uid), Mod: int32(mod.ModuleID_Room), Seq: int32(seq.RoomSeq_RoomDetail), Envelope: e, Data: data}
+		r := &intra.TunnelResponse{Obj: q.Obj, Index: q.Index, ConnId: q.ConnId, Mod: q.Mod, Seq: q.Seq, Envelope: proto.CloneOf(e), Data: reply}
+		return q, r
+	}
+	for _, id := range []string{
+		"opaque", "rd1:b:1", "rd1:a:", "rd1:a:0", "rd1:a:01", "rd1:a:+1", "rd1:a:1:2",
+		"rd1:a:18446744073709551616", "rd1:a:2",
+	} {
+		require.False(t, a.accept(pair(a, id)), "accepted %q before warmup", id)
+	}
+	unregistered := &countedStream{counts: c, bound: proto.CloneOf(a.bound)}
+	unregistered.bound.Session = "other"
+	require.False(t, unregistered.accept(pair(unregistered, "rd1:other:1")))
+	q, r := pair(a, "rd1:a:1")
+	r.Envelope.CommandId = "rd1:a:2"
+	require.False(t, a.accept(q, r))
+	q, r = pair(a, "rd1:a:1")
+	q.Envelope.Epoch++
+	require.False(t, a.accept(q, r))
+	q, r = pair(a, "rd1:a:1")
+	r.Envelope.ActivationId = "other"
+	require.False(t, a.accept(q, r))
+	q, r = pair(a, "rd1:a:1")
+	q.Envelope.RedirectBoot = "other"
+	require.False(t, a.accept(q, r))
+	q, r = pair(a, "rd1:a:1")
+	r.Envelope.RedirectBoot = "other"
+	require.False(t, a.accept(q, r))
+	require.True(t, a.accept(pair(a, "rd1:a:1")))
+	require.True(t, b.accept(pair(b, "rd1:b:1")))
+	require.False(t, a.accept(pair(a, "rd1:a:1")))
+	require.False(t, a.accept(pair(a, "rd1:a:3")))
+	legacy := &countedStream{counts: newVisitorCounts("test", "hot", 2, 2), bound: a.bound}
+	require.True(t, legacy.accept(pair(legacy, "opaque")))
+	for _, reason := range []string{"room_read_window_full", "room_read_busy"} {
+		q, r = pair(a, "rd1:a:2")
+		r.Mod, r.Seq = int32(mod.ModuleID_System), int32(seq.SystemSeq_ServerUnexpectedErr)
+		r.Data, err = proto.Marshal(&msg.SCServerUnexpectedErr{Mod: q.Mod, Seq: q.Seq, Msg: reason})
+		require.NoError(t, err)
+		require.False(t, a.accept(q, r))
+		require.False(t, legacy.accept(q, r))
+	}
+	require.True(t, a.accept(pair(a, "rd1:a:2")))
+	require.Zero(t, c.rejected.Load())
+	require.Zero(t, legacy.counts.rejected.Load())
+	require.Zero(t, legacy.counts.refused[0].Load())
+	stats := make(map[string]any)
+	legacy.counts.addVisitorStats(stats)
+	require.NotContains(t, stats, "by_uid_ordered")
+	c.addVisitorStats(stats)
+	require.Equal(t, []int64{0, 0}, stats["by_uid_rejected"])
+	require.Equal(t, []int64{2, 1}, stats["by_uid_ok"])
+	require.Equal(t, []uint64{2, 1}, stats["by_uid_ordered"])
 }

@@ -22,13 +22,22 @@ CASES = {
     "above": ("hot", 12, 23, 35),
     "peak": ("hot", 32, 25, 12),
 }
+ORDERED_CASES = {
+    "smoke": CASES["smoke"],
+    "read272": CASES["below"],
+    "read276": CASES["above"],
+    "read800": CASES["peak"],
+    "readLong": ("hot", 32, 25, 35),
+    "g128": CASES["g128"],
+}
+ALL_CASES = CASES | ORDERED_CASES
 
 
 def check_windows(reports, case, plan, window):
     width = window * 10**9
     expected = Counter((s["Group"], s["Due"] // width * width) for s in plan)
     phases = {r["Group"].split("/")[-1] for r in reports}
-    required = {"spread"} if CASES[case][0] == "spread" else {"hot", "cold", "transition", "recovery"}
+    required = {"spread"} if ALL_CASES[case][0] == "spread" else {"hot", "cold", "transition", "recovery"}
     require(phases == required, "incomplete phases")
     overload = case in ("above", "peak")
     if overload:
@@ -49,7 +58,19 @@ def check_windows(reports, case, plan, window):
     require(not expected, "missing report")
 
 
-def validate(result, case):
+def check_ordered(counts, visitors):
+    # Janus checks every ordinal from 1, including the warmup on each connection.
+    for key in ("by_uid_ordered", "by_uid_ok", "by_uid_rejected"):
+        values = counts.get(key)
+        require(type(values) is list and len(values) == visitors and all(type(v) is int for v in values),
+                "invalid " + key)
+    tails = counts["by_uid_ordered"]
+    require(all(v > 0 for v in tails) and tails == counts["by_uid_ok"] and sum(tails) == counts["details"],
+            "ordered reads do not match visitor successes including warmup")
+    require(not any(counts["by_uid_rejected"]), "ordered read rejected")
+
+
+def validate(result, case, *, ordered=False):
     counts = result["counts"]
     rooms, extra = (16, 0) if result["profile"] == "spread" else (2, 2)
     visitors = result["clients"] + extra
@@ -62,6 +83,8 @@ def validate(result, case):
     rejected = sum(r["Rejected"] for r in reports)
     require(counts["visitors"] == visitors and counts["rooms"] == rooms and counts["exhausted"] == 0
             and counts["details"] == ok + visitors and counts["rejected"] == rejected, "gateway accounting")
+    if ordered:
+        check_ordered(counts, visitors)
     overload = case in ("above", "peak")
     require(result["passed"] is not overload and (result["load_exit"] == 1 if overload else result["load_exit"] == 0)
             and (rejected > 0) == overload, "unexpected boundary")
@@ -80,13 +103,23 @@ def validate(result, case):
     return ok, rejected
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--dev", action="store_true")
     parser.add_argument("--race", action="store_true")
-    parser.add_argument("cases", nargs="+", choices=CASES)
-    args = parser.parse_args()
+    parser.add_argument("--ordered", action="store_true", help="verify ordered reads: " + ", ".join(ORDERED_CASES))
+    parser.add_argument("cases", nargs="+", metavar="CASE", help="default cases: " + ", ".join(CASES))
+    args = parser.parse_args(argv)
+    allowed = ORDERED_CASES if args.ordered else CASES
+    for case in args.cases:
+        if case not in allowed:
+            parser.error(f"invalid case {case!r}, choose from: {', '.join(allowed)}")
+    return args
+
+
+def main():
+    args = parse_args()
     signal.signal(signal.SIGTERM, interrupt)
     fixture = runpy.run_path(str(HERE.parent / "d2lab/fixture.py"))
     token = fixture["verify_lab"]()
@@ -99,19 +132,19 @@ def main():
         build_dir = Path(folder)
         binaries = build(build_dir, args.race)
         for i, case in enumerate(args.cases):
-            profile, n, hz, seconds = CASES[case]
+            profile, n, hz, seconds = ALL_CASES[case]
             plan = argparse.Namespace(clients=n, hz=hz, seconds=seconds, burst=False, window=5)
             with tempfile.TemporaryDirectory(dir=folder) as name:
                 tmp = Path(name)
                 for f in ("load", "pressure", "roma.test", "janus.test"):
                     (tmp / f).symlink_to(build_dir / f)
-                result = exercise(tmp, plan, profile)
+                result = exercise(tmp, plan, profile, ordered=args.ordered)
             require(inputs(args.dev) == before and not tmp.exists(), "inputs changed or cleanup failed")
             result.update(vars(plan), case=case, lab=token, head=before["roma"], janus=before["janus"],
                           dev=args.dev, race=args.race, cleanup=True, inputs=before, binaries=binaries)
             with gzip.open(args.out / f"{i:02d}-{case}.json.gz", "xt") as out:
                 json.dump(result, out, separators=(",", ":"))
-            ok, rejected = validate(result, case)
+            ok, rejected = validate(result, case, ordered=args.ordered)
             print("MEASURED", i, case, "ok", ok, "rejected", rejected, flush=True)
     print("COMPLETE", token, flush=True)
 

@@ -19,7 +19,11 @@ const (
 	writeTimeout          = 2 * time.Second
 	idleDelay             = 30 * time.Second
 	maxActive             = 4096
+	actorDepth            = 64
 )
+
+// ErrReadBusy means a detail read was refused before entering the actor.
+var ErrReadBusy = errors.New("room read limit reached")
 
 // Acquire returns the post-acquisition image. Version always denotes the last
 // confirmed write, including zero on a reservation awaiting a valid Create.
@@ -49,6 +53,7 @@ type Activation struct {
 	token    ownership.Token
 	Window   ownership.Window
 	retired  atomic.Bool
+	readers  atomic.Int32
 	refs     int
 	idle     *time.Timer
 	repair   *time.Timer
@@ -60,7 +65,7 @@ type Activation struct {
 func (a *Activation) Token() ownership.Token { return a.token }
 
 func NewRuntime(store Store, report func(int64, error)) *Runtime {
-	return &Runtime{store: store, group: actor.New[int64](maxActive, 64), report: report,
+	return &Runtime{store: store, group: actor.New[int64](maxActive, actorDepth), report: report,
 		cold: make(chan struct{}, 64), active: make(map[int64]*Activation)}
 }
 
@@ -332,7 +337,34 @@ func (r *Runtime) repair(a *Activation) {
 	}
 }
 
+// Count running and waiting reads together, leaving one slot for other work.
+func (a *Activation) admitRead() bool {
+	for {
+		n := a.readers.Load()
+		if n >= actorDepth-1 {
+			return false
+		}
+		if a.readers.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
 func (r *Runtime) Load(ctx context.Context, a *Activation) (State, error) {
+	if a == nil {
+		return State{}, ownership.ErrFenced
+	}
+	if err := ctx.Err(); err != nil {
+		return State{}, err
+	}
+	if !a.admitRead() {
+		if !r.Valid(a) {
+			return State{}, ownership.ErrFenced
+		}
+		return State{}, ErrReadBusy
+	}
+	defer a.readers.Add(-1)
+
 	var out State
 	err := r.run(ctx, a, func() error {
 		if a.state.Version == 0 {

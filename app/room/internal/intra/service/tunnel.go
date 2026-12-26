@@ -22,6 +22,7 @@ import (
 	"github.com/go-pantheon/roma/gen/app/room/service"
 	"github.com/go-pantheon/roma/pkg/actor"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/space"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/go-pantheon/roma/pkg/universe/middleware/logging"
 	"google.golang.org/grpc/codes"
@@ -144,12 +145,19 @@ func (s *roomStream) receive(start bool) (*intrav1.TunnelRequest, error) {
 		(in.Seq == int32(cliseq.RoomSeq_RoomList)) != s.list || s.firstSeq != 0 && in.Seq != s.firstSeq {
 		return nil, status.Error(codes.InvalidArgument, "request outside room binding")
 	}
-	if err := s.binding.Window().Accept(in, s.identity); err != nil {
+	plain := start && !s.list && in.FragId == 0 && in.FragCount == 0 && in.FragIndex == 0 && len(in.Data) <= maxRoomRequestBytes
+	window := s.binding.Window()
+	if s.list {
+		err = window.Accept(in, s.identity)
+	} else {
+		err = window.AcceptRoom(in, s.identity, plain && in.Seq == int32(cliseq.RoomSeq_RoomDetail))
+	}
+	if err != nil {
 		switch {
 		case errors.Is(err, ownership.ErrDuplicate):
 			return nil, status.Error(codes.AlreadyExists, "duplicate room command")
-		case errors.Is(err, ownership.ErrWindowFull):
-			if start && !s.list && in.FragId == 0 && in.FragCount == 0 && in.FragIndex == 0 && len(in.Data) <= maxRoomRequestBytes {
+		case errors.Is(err, ownership.ErrWindowFull), errors.Is(err, ownership.ErrReadWindowFull):
+			if plain {
 				s.firstSeq = 0
 				return in, err
 			}
@@ -166,9 +174,13 @@ func (s *roomStream) receive(start bool) (*intrav1.TunnelRequest, error) {
 }
 
 func (s *roomStream) rejectFull(in *intrav1.TunnelRequest) error {
+	return s.reject(in, "room_command_window_full")
+}
+
+func (s *roomStream) reject(in *intrav1.TunnelRequest, reason string) error {
 	resp, err := handler.TakeProtoRoomTunnelResponse(in.Index, int32(climod.ModuleID_System),
 		int32(cliseq.SystemSeq_ServerUnexpectedErr), in.Obj,
-		&climsg.SCServerUnexpectedErr{Mod: in.Mod, Seq: in.Seq, Msg: "room_command_window_full"})
+		&climsg.SCServerUnexpectedErr{Mod: in.Mod, Seq: in.Seq, Msg: reason})
 	if err != nil {
 		return err
 	}
@@ -178,7 +190,7 @@ func (s *roomStream) rejectFull(in *intrav1.TunnelRequest) error {
 	if !s.binding.Valid() {
 		return status.Error(codes.Unavailable, "room binding lost")
 	}
-	if time.Now().UnixMilli() >= in.Envelope.DeadlineMs {
+	if now := time.Now().UnixMilli(); now >= in.Envelope.DeadlineMs || s.deadline != 0 && now >= s.deadline {
 		return status.Error(codes.DeadlineExceeded, "expired room command")
 	}
 	return s.Send(resp)
@@ -188,6 +200,12 @@ func (s *TunnelService) serve(ctx context.Context, stream *roomStream) error {
 	for {
 		stream.deadline = 0
 		in, err := receiveRequest(stream)
+		if in != nil && errors.Is(err, ownership.ErrReadWindowFull) {
+			if err := stream.reject(in, "room_read_window_full"); err != nil {
+				return err
+			}
+			continue
+		}
 		if in != nil && errors.Is(err, ownership.ErrWindowFull) {
 			if err := stream.rejectFull(in); err != nil {
 				return err
@@ -200,32 +218,39 @@ func (s *TunnelService) serve(ctx context.Context, stream *roomStream) error {
 		if err != nil {
 			return err
 		}
-		if time.Now().UnixMilli() >= stream.deadline {
-			return status.Error(codes.DeadlineExceeded, "expired room command")
-		}
-		start := time.Now()
-		logging.Req(ctx, s.log, in, logging.DefaultFilter)
-		command, cancel := context.WithDeadline(ctx, time.UnixMilli(stream.deadline))
-		out, err := s.handle(command, stream.oid, in)
-		cancel()
-		if err != nil {
-			return err
-		}
-		resp, ok := out.(*intrav1.TunnelResponse)
-		if !ok {
-			return status.Error(codes.Internal, "invalid room response")
-		}
-		if !stream.binding.Valid() {
-			handler.PutRoomTunnelResponse(resp)
-			return status.Error(codes.Unavailable, "room binding lost")
-		}
-		resp.ConnId = in.ConnId
-		resp.Envelope = ownership.Reply(in.Envelope)
-		logging.Resp(ctx, s.log, stream.identity.Uid, out, time.Since(start), logging.DefaultFilter)
-		if err := core.SendFunc(stream, out); err != nil {
+		if err := s.execute(ctx, stream, in); err != nil {
 			return err
 		}
 	}
+}
+
+func (s *TunnelService) execute(ctx context.Context, stream *roomStream, in *intrav1.TunnelRequest) error {
+	if time.Now().UnixMilli() >= stream.deadline {
+		return status.Error(codes.DeadlineExceeded, "expired room command")
+	}
+	start := time.Now()
+	logging.Req(ctx, s.log, in, logging.DefaultFilter)
+	command, cancel := context.WithDeadline(ctx, time.UnixMilli(stream.deadline))
+	out, err := s.handle(command, stream.oid, in)
+	cancel()
+	if errors.Is(err, space.ErrReadBusy) {
+		return stream.reject(in, "room_read_busy")
+	}
+	if err != nil {
+		return err
+	}
+	resp, ok := out.(*intrav1.TunnelResponse)
+	if !ok {
+		return status.Error(codes.Internal, "invalid room response")
+	}
+	if !stream.binding.Valid() {
+		handler.PutRoomTunnelResponse(resp)
+		return status.Error(codes.Unavailable, "room binding lost")
+	}
+	resp.ConnId = in.ConnId
+	resp.Envelope = ownership.Reply(in.Envelope)
+	logging.Resp(ctx, s.log, stream.identity.Uid, out, time.Since(start), logging.DefaultFilter)
+	return core.SendFunc(stream, out)
 }
 
 const (
@@ -291,6 +316,9 @@ func (s *TunnelService) handle(ctx context.Context, oid int64, in *intrav1.Tunne
 	})
 	if err == nil && out != nil {
 		return out, nil
+	}
+	if in.Seq == int32(cliseq.RoomSeq_RoomDetail) && errors.Is(err, space.ErrReadBusy) {
+		return nil, space.ErrReadBusy
 	}
 
 	s.log.ErrorContext(ctx, "room request failed", "index", in.Index, "mod", in.Mod, "seq", in.Seq, "oid", oid, "error", err)

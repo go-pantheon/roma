@@ -173,12 +173,13 @@ def check_runtime(rows, seconds):
             and all(r["goroutines"] > 0 for r in rows), "invalid runtime sample series")
 
 
-def exercise(tmp, args, profile=None):
+def exercise(tmp, args, profile=None, *, ordered=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("D2_", "PAIR_", "CAPACITY_"))}
     env.update(PAIR_MODE="memory", PANTHEON_SHARDS="2", CAPACITY_CLIENTS=str(args.clients))
     duration = max(35, args.seconds + 5) + 10 if profile == "hot" else args.seconds
     if profile:
         env.update(PAIR_MODE="real", CAPACITY_PROFILE=profile)
+    gateway = dict(env, CAPACITY_ORDERED="1") if profile and ordered else env
     backend = env.copy()
     if profile:
         for key in ("LAB_ID", "MONGO_URI", "REDIS_ADDR", "REDIS_PASSWORD", "ETCD_ENDPOINT"):
@@ -189,7 +190,7 @@ def exercise(tmp, args, profile=None):
     if args.burst:
         cmd.append("-burst")
     output = tmp / "observed.json"
-    with service(tmp, backend, "roma") as roma, service(tmp, env, "janus") as janus:
+    with service(tmp, backend, "roma") as roma, service(tmp, gateway, "janus") as janus:
         config = tmp / "clients.json"
         with config.open("rb") as f, child(cmd, tmp, env, output, stdin=f) as load:
             if profile:

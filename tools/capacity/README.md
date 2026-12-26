@@ -4,7 +4,7 @@
 
 ```sh
 (cd roma && go test -race -count=1 ./tools/capacity/...)
-(cd roma/tools/capacity && python3 -B -m unittest test_resources test_run)
+(cd roma/tools/capacity && python3 -B -m unittest test_resources test_run test_storage)
 python3 -B roma/tools/capacity/run.py --clients 8 --seconds 30 > /tmp/capacity-local.json
 python3 -B roma/tools/capacity/run.py --race --clients 4 --seconds 10 > /tmp/capacity-race.json
 ```
@@ -28,6 +28,8 @@ python3 -B roma/tools/capacity/run.py --race --clients 4 --seconds 10 > /tmp/cap
 
 下列命令从父目录运行。需要 D2 实验室的离线镜像和本机工具，使用独立副本时先把 PANTHEON_ROOT 设为原父目录，使用副本中 storage.py 的绝对路径。输出必须是全新的目录。只接受实验室直接启动的子进程，复用其归属检查。不要把真实业务配置传给测试程序。
 
+复现 `above` 和 `peak` 的满窗拒绝需要使用仍签发随机详情命令 ID 的旧 Janus 网关。省略 `--ordered` 仅沿用原验收判据，无法切换网关的签发方式。
+
 ```sh
 python3 -B verification/ownership/lab/run.py -- python3 -B roma/tools/capacity/storage.py --out /tmp/capacity-sweep smoke light g32 g64 g128
 python3 -B verification/ownership/lab/run.py -- python3 -B roma/tools/capacity/storage.py --out /tmp/capacity-hot below above peak
@@ -38,3 +40,16 @@ python3 -B verification/ownership/lab/run.py -- python3 -B roma/tools/capacity/s
 - smoke 在 16 个房间用 16 条连接、每人 2 Hz 测 5 秒。light 用 128 条连接每人 1 Hz。g32、g64、g128 使用对应连接数，每人 25 Hz，均在 16 个键上测 15 秒。
 - below 和 above 分别以 16 × 17 和 12 × 23 次每秒访问单房 35 秒。peak 用 32 × 25 次每秒访问 12 秒。主测结束后保持原连接每人 1 Hz，分别等待 5、5、23 秒，再观察 10 秒。另两人全程访问另一房，每人 5 Hz。
 - 压力档 above 和 peak 需要实际收到明确满窗拒绝。该档性能 passed 为 false，发压器退出 1。总入口按预期超限、冷房和恢复对照独立判定，其他失败返回非零。每档保存原始计划、终态、窗口、进程采样和网关对账，格式为 gzip JSON。正式验收另从头计算计划、时延和边界。任何中断按 lab README 核对本轮容器、目录和原生进程。
+
+## P10.2.1 有序详情读
+
+使用支持有序读的 Roma 和 Janus。在同一实验室按顺序跑完六档，竞态检查另起一轮。两轮各用一个新目录。
+
+```sh
+python3 -B verification/ownership/lab/run.py -- python3 -B roma/tools/capacity/storage.py --ordered --out /tmp/capacity-ordered smoke read272 read276 read800 readLong g128
+python3 -B verification/ownership/lab/run.py -- python3 -B roma/tools/capacity/storage.py --ordered --race --out /tmp/capacity-ordered-race smoke read800
+```
+
+`--ordered` 只接受第一条命令中的六个档名。`smoke` 和 `g128` 沿用原参数。`read272`、`read276`、`read800` 分别复用 `below`、`above`、`peak` 的负载。`readLong` 将 `read800` 的主测延长到 35 秒，降频 5 秒后观察恢复 10 秒。四个 `read` 档名只能搭配 `--ordered` 使用，回执的 `case` 保留所选档名。
+
+所有档位都要求 `passed=true`，发压器退出码为 0。按协议每 5 秒检查一次，拒绝、错误和超时均须为零，主测成功率至少 95%，冷房、过渡和恢复阶段不得漏发，成功 P99 ≤ 50 ms、最大 ≤ 1 s。入口只向 Janus 观测进程传入 `CAPACITY_ORDERED=1`。观测器逐访客检查从 1 开始连续签发的序号，`counts.by_uid_ordered` 记录各访客实测尾号，须与含一次预热的 `counts.by_uid_ok` 逐项一致。
