@@ -6,7 +6,6 @@ import (
 	"time"
 
 	msg "github.com/go-pantheon/roma/gen/api/client/message"
-	seq "github.com/go-pantheon/roma/gen/api/client/sequence"
 	"github.com/go-pantheon/roma/tools/capacity/meter"
 	"github.com/go-pantheon/roma/tools/formal/client"
 	"github.com/go-pantheon/roma/tools/formal/windows"
@@ -94,7 +93,13 @@ func (w *worker) execute(ctx context.Context) error {
 	w.tail = true
 	call, cancel := context.WithDeadline(ctx, w.start.Add(due+time.Second))
 	defer cancel()
-	err := w.exchange(call, workload.Event{Op: workload.Heartbeat})
+	err := client.ErrMismatch
+	if w.s.UID() == w.uid {
+		err = w.s.Heartbeat(call)
+		if w.s.UID() != w.uid {
+			err = client.ErrMismatch
+		}
+	}
 	w.point.End = w.Now().Sub(w.start)
 	w.point.Outcome, err = outcome(err, w.point.End-due, workload.Heartbeat)
 	w.point.Late = errors.Is(err, ErrLate)
@@ -227,7 +232,7 @@ func (w *worker) tick(ctx context.Context, e workload.Event, next time.Duration)
 	default:
 		p.Sent = now
 		call, cancel := context.WithDeadline(ctx, w.start.Add(p.Due+time.Second))
-		err = w.exchange(call, e)
+		err = w.measure(call, e)
 		p.End = w.Now().Sub(w.start)
 		cancel()
 		w.lastEnd = p.End
@@ -253,7 +258,7 @@ func (w *worker) tick(ctx context.Context, e workload.Event, next time.Duration)
 	return fatal
 }
 
-func (w *worker) exchange(ctx context.Context, e workload.Event) error {
+func (w *worker) measure(ctx context.Context, e workload.Event) error {
 	if w.s.UID() != w.uid {
 		return client.ErrMismatch
 	}
@@ -263,14 +268,14 @@ func (w *worker) exchange(ctx context.Context, e workload.Event) error {
 		if e.RoomID != 0 {
 			return client.ErrMismatch
 		}
-		err = w.s.Heartbeat(ctx)
+		err = w.s.MeasuredHeartbeat(ctx)
 	case workload.Detail:
 		want := w.views[e.RoomID]
 		if e.RoomID != w.reader.RoomID || want == nil {
 			return client.ErrMismatch
 		}
 		out := new(msg.SCRoomDetail)
-		err = w.s.Room(ctx, e.RoomID, seq.RoomSeq_RoomDetail, &msg.CSRoomDetail{RoomId: e.RoomID}, out)
+		err = w.s.MeasuredRoomDetail(ctx, e.RoomID, out)
 		// Exact visitor projection also forbids members, invitations and requests.
 		if err == nil && !proto.Equal(want, out) {
 			return client.ErrMismatch

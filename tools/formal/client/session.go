@@ -89,9 +89,25 @@ func nearNow(stamp int64) bool {
 	return stamp >= now-5 && stamp <= now+5
 }
 
+type replyPolicy uint8
+
+const (
+	strict replyPolicy = iota
+	measured
+)
+
 func (s *Session) Heartbeat(ctx context.Context) error {
+	return s.heartbeat(ctx, strict)
+}
+
+// MeasuredHeartbeat lets the tick owner classify an already-read reply by elapsed time.
+func (s *Session) MeasuredHeartbeat(ctx context.Context) error {
+	return s.heartbeat(ctx, measured)
+}
+
+func (s *Session) heartbeat(ctx context.Context, policy replyPolicy) error {
 	out := new(msg.SCHeartbeat)
-	if err := s.exchange(ctx, mod.ModuleID_System, int32(seq.SystemSeq_Heartbeat), s.uid, &msg.CSHeartbeat{ClientTime: time.Now().Unix()}, out); err != nil {
+	if err := s.roundTrip(ctx, policy, mod.ModuleID_System, int32(seq.SystemSeq_Heartbeat), s.uid, &msg.CSHeartbeat{ClientTime: time.Now().Unix()}, out); err != nil {
 		return err
 	}
 	if out.Code != msg.SCHeartbeat_Succeeded {
@@ -114,7 +130,19 @@ func (s *Session) Room(ctx context.Context, id int64, op seq.RoomSeq, in, out pr
 	return s.exchange(ctx, mod.ModuleID_Room, int32(op), id, in, out)
 }
 
-func (s *Session) exchange(ctx context.Context, module mod.ModuleID, op int32, route int64, in, out proto.Message) (err error) {
+// MeasuredRoomDetail is restricted to a single visitor read. No session mode survives the call.
+func (s *Session) MeasuredRoomDetail(ctx context.Context, id int64, out *msg.SCRoomDetail) error {
+	if id <= 0 || out == nil {
+		return s.fail(ErrMismatch)
+	}
+	return s.roundTrip(ctx, measured, mod.ModuleID_Room, int32(seq.RoomSeq_RoomDetail), id, &msg.CSRoomDetail{RoomId: id}, out)
+}
+
+func (s *Session) exchange(ctx context.Context, module mod.ModuleID, op int32, route int64, in, out proto.Message) error {
+	return s.roundTrip(ctx, strict, module, op, route, in, out)
+}
+
+func (s *Session) roundTrip(ctx context.Context, policy replyPolicy, module mod.ModuleID, op int32, route int64, in, out proto.Message) (err error) {
 	if !s.mu.TryLock() {
 		return errors.New("request in flight")
 	}
@@ -129,21 +157,25 @@ func (s *Session) exchange(ctx context.Context, module mod.ModuleID, op int32, r
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
-	// Socket deadlines already bound reads and writes. Only explicit
-	// cancellation needs an asynchronous close. A decoded reply can still
-	// finish validation at the inclusive deadline.
+	// Measured ticks keep the socket deadline but can finish validating a frame
+	// already read. Explicit cancellation still interrupts both paths.
 	stop := context.AfterFunc(ctx, func() {
-		if errors.Is(ctx.Err(), context.Canceled) {
+		if policy != measured || errors.Is(ctx.Err(), context.Canceled) {
 			_ = s.Close()
 		}
 	})
 	defer func() {
 		stop()
-		if errors.Is(err, ErrTransport) {
-			if ctx.Err() != nil {
-				err = ctx.Err()
-			} else if !time.Now().Before(deadline) {
-				err = context.DeadlineExceeded
+		// Correlation failures take precedence over the clock, including duplicates.
+		if !errors.Is(err, ErrMismatch) {
+			cause := ctx.Err()
+			switch {
+			case errors.Is(cause, context.Canceled):
+				err = context.Canceled
+			case policy != measured || errors.Is(err, ErrTransport):
+				if cause != nil || !time.Now().Before(deadline) {
+					err = context.DeadlineExceeded
+				}
 			}
 		}
 		if _, rejected := errors.AsType[confirmedRejection](err); err != nil && !rejected {

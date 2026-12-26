@@ -16,11 +16,9 @@ import (
 	"time"
 
 	msg "github.com/go-pantheon/roma/gen/api/client/message"
-	seq "github.com/go-pantheon/roma/gen/api/client/sequence"
 	"github.com/go-pantheon/roma/tools/formal/client"
 	"github.com/go-pantheon/roma/tools/formal/windows"
 	"github.com/go-pantheon/roma/tools/formal/workload"
-	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -115,7 +113,8 @@ type session interface {
 	UID() int64
 	Login(context.Context, bool) error
 	Heartbeat(context.Context) error
-	Room(context.Context, int64, seq.RoomSeq, proto.Message, proto.Message) error
+	MeasuredHeartbeat(context.Context) error
+	MeasuredRoomDetail(context.Context, int64, *msg.SCRoomDetail) error
 	Close() error
 }
 

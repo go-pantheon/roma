@@ -613,18 +613,21 @@ func TestRoomDeadline(t *testing.T) {
 	})
 }
 
-type delayedDecode struct{ xnet.Codec }
+type delayedDecode struct {
+	xnet.Codec
+	delay time.Duration
+}
 
 func (d delayedDecode) Decode() (xnet.Pack, func(), error) {
 	frame, free, err := d.Codec.Decode()
-	time.Sleep(time.Second + time.Millisecond)
+	time.Sleep(d.delay)
 	return frame, free, err
 }
 
 func TestIdleLossAndLateDecode(t *testing.T) {
 	t.Parallel()
 	for _, gate := range []Gate{GateA, GateB} {
-		for _, mode := range []string{"idle", "correct", "wrong", "duplicate"} {
+		for _, mode := range []string{"idle", "correct", "wrong", "duplicate", "cancel"} {
 			synctest.Test(t, func(t *testing.T) {
 				s, p := handshake(t, gate, "")
 				checkHeartbeat(t, s, p, s.next)
@@ -635,8 +638,10 @@ func TestIdleLossAndLateDecode(t *testing.T) {
 					}
 					return
 				}
-				s.frames = delayedDecode{s.frames}
-				done := async(func() error { return s.Heartbeat(t.Context()) })
+				s.frames = delayedDecode{s.frames, time.Second + time.Millisecond}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := async(func() error { return s.MeasuredHeartbeat(ctx) })
 				h := p.read(t, new(msg.CSHeartbeat))
 				h.Obj = largeUID
 				var want error
@@ -649,10 +654,134 @@ func TestIdleLossAndLateDecode(t *testing.T) {
 					want = ErrDuplicate
 				}
 				p.send(t, h, &msg.SCHeartbeat{Code: msg.SCHeartbeat_Succeeded, ServerTime: time.Now().Unix()})
+				if mode == "cancel" {
+					synctest.Wait()
+					cancel()
+					want = context.Canceled
+				}
 				if got := <-done; !errors.Is(got, want) {
 					t.Fatalf("late %s masked: %v", mode, got)
 				}
 			})
 		}
 	}
+}
+
+func TestStrictLateReply(t *testing.T) {
+	t.Parallel()
+	for _, gate := range []Gate{GateA, GateB} {
+		for _, op := range []string{"login", "heartbeat", "create", "seed-detail"} {
+			synctest.Test(t, func(t *testing.T) {
+				s, p := handshake(t, gate, "")
+				s.frames = delayedDecode{s.frames, 1001 * time.Millisecond}
+				var req, reply proto.Message
+				var send func() error
+				switch op {
+				case "login":
+					req = new(msg.CSLogin)
+					reply = &msg.SCLogin{Code: msg.SCLogin_Succeeded, User: &msg.UserProto{Basic: &msg.UserBasicProto{Id: encoded(t, largeUID)}}}
+					send = func() error { return s.Login(t.Context(), false) }
+				case "heartbeat":
+					req = new(msg.CSHeartbeat)
+					reply = &msg.SCHeartbeat{Code: msg.SCHeartbeat_Succeeded, ServerTime: time.Now().Unix()}
+					send = func() error { return s.Heartbeat(t.Context()) }
+				case "create":
+					req = new(msg.CSCreateRoom)
+					reply = &msg.SCCreateRoom{Code: msg.SCCreateRoom_Succeeded}
+					send = func() error {
+						return s.Room(t.Context(), 72, seq.RoomSeq_CreateRoom, &msg.CSCreateRoom{RoomType: 4}, new(msg.SCCreateRoom))
+					}
+				case "seed-detail":
+					req = new(msg.CSRoomDetail)
+					reply = &msg.SCRoomDetail{Code: msg.SCRoomDetail_Succeeded}
+					send = func() error {
+						return s.Room(t.Context(), 72, seq.RoomSeq_RoomDetail, &msg.CSRoomDetail{RoomId: 72}, new(msg.SCRoomDetail))
+					}
+				}
+				done := async(send)
+				q := p.read(t, req)
+				q.Obj = q.RouteId
+				writes := p.client.writes.Load()
+				p.send(t, q, reply)
+				if !errors.Is(<-done, context.DeadlineExceeded) || p.client.writes.Load() != writes {
+					t.Fatalf("late %s accepted or replayed", op)
+				}
+				p.checkClosed(t, s)
+			})
+		}
+	}
+}
+
+func TestMeasuredDetailScope(t *testing.T) {
+	t.Parallel()
+	for _, gate := range []Gate{GateA, GateB} {
+		for _, mode := range []string{"exact", "late", "cancel", "wrong", "duplicate", "disconnect"} {
+			synctest.Test(t, func(t *testing.T) {
+				checkMeasuredDetail(t, gate, mode)
+			})
+		}
+	}
+}
+
+func checkMeasuredDetail(t *testing.T, gate Gate, mode string) {
+	t.Helper()
+	s, p := handshake(t, gate, "")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	delay := 1001 * time.Millisecond
+	switch mode {
+	case "disconnect":
+		delay = 0
+	case "exact":
+		delay = time.Second
+	}
+	s.frames = delayedDecode{s.frames, delay}
+	out := new(msg.SCRoomDetail)
+	done := async(func() error { return s.MeasuredRoomDetail(ctx, 72, out) })
+	req := new(msg.CSRoomDetail)
+	q := p.read(t, req)
+	if q.RouteId != 72 || req.RoomId != 72 || q.Seq != int32(seq.RoomSeq_RoomDetail) || q.Mod != int32(mod.ModuleID_Room) {
+		t.Fatal("wrong measured operation")
+	}
+	q.Obj = 72
+	writes := p.client.writes.Load()
+	var want error
+	switch mode {
+	case "wrong":
+		q.Obj++
+		want = ErrMismatch
+	case "duplicate":
+		q.Index--
+		want = ErrDuplicate
+	case "disconnect":
+		check(t, p.server.Close())
+		want = ErrTransport
+	}
+	if mode != "disconnect" {
+		p.send(t, q, &msg.SCRoomDetail{Code: msg.SCRoomDetail_Succeeded})
+	}
+	if mode == "cancel" {
+		synctest.Wait()
+		cancel()
+		want = context.Canceled
+	}
+	if got := <-done; !errors.Is(got, want) || p.client.writes.Load() != writes {
+		t.Fatalf("measured %s changed or replayed: %v", mode, got)
+	}
+	if want != nil {
+		p.checkClosed(t, s)
+		return
+	}
+	if out.Code != msg.SCRoomDetail_Succeeded {
+		t.Fatal("lost measured reply")
+	}
+	// The preceding measured call cannot relax the next ordinary heartbeat.
+	done = async(func() error { return s.Heartbeat(t.Context()) })
+	h := p.read(t, new(msg.CSHeartbeat))
+	h.Obj = largeUID
+	p.send(t, h, &msg.SCHeartbeat{Code: msg.SCHeartbeat_Succeeded, ServerTime: time.Now().Unix()})
+	if !errors.Is(<-done, context.DeadlineExceeded) {
+		t.Fatal("measurement leaked into ordinary request")
+	}
+	p.checkClosed(t, s)
 }

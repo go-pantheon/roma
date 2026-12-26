@@ -11,11 +11,9 @@ import (
 	"time"
 
 	msg "github.com/go-pantheon/roma/gen/api/client/message"
-	seq "github.com/go-pantheon/roma/gen/api/client/sequence"
 	"github.com/go-pantheon/roma/tools/formal/client"
 	"github.com/go-pantheon/roma/tools/formal/windows"
 	"github.com/go-pantheon/roma/tools/formal/workload"
-	"google.golang.org/protobuf/proto"
 )
 
 func testConfig(t *testing.T, profile workload.Profile) Config {
@@ -40,13 +38,13 @@ func testConfig(t *testing.T, profile workload.Profile) Config {
 }
 
 type fakeSession struct {
-	uid            int64
-	reader         workload.Reader
-	c              Config
-	login, closed  bool
-	loseTail       bool
-	beats, details int
-	hook           func(*fakeSession, context.Context, *msg.SCRoomDetail) error
+	uid                int64
+	reader             workload.Reader
+	c                  Config
+	login, closed      bool
+	loseTail, lateTail bool
+	beats, details     int
+	hook               func(*fakeSession, context.Context, *msg.SCRoomDetail) error
 }
 
 func (s *fakeSession) UID() int64 { return s.uid }
@@ -64,9 +62,28 @@ func (s *fakeSession) Close() error {
 	s.closed = true
 	return nil
 }
+func (s *fakeSession) MeasuredHeartbeat(ctx context.Context) error {
+	return s.beat(ctx, true)
+}
+
 func (s *fakeSession) Heartbeat(ctx context.Context) error {
-	if s.loseTail && time.Since(s.c.Origin) >= Warmup+time.Duration(s.c.Windows)*windows.Width {
-		return client.ErrTransport
+	return s.beat(ctx, false)
+}
+
+func (s *fakeSession) beat(ctx context.Context, measured bool) error {
+	elapsed := time.Since(s.c.Origin)
+	if measured != (elapsed >= 0 && elapsed < Warmup+time.Duration(s.c.Windows)*windows.Width) {
+		return client.ErrMismatch
+	}
+	if elapsed >= Warmup+time.Duration(s.c.Windows)*windows.Width {
+		if s.loseTail {
+			return client.ErrTransport
+		}
+		if s.lateTail {
+			<-ctx.Done()
+			time.Sleep(time.Millisecond)
+			return ctx.Err()
+		}
 	}
 	if !s.login || s.closed || ctx.Err() != nil {
 		return client.ErrTransport
@@ -77,12 +94,11 @@ func (s *fakeSession) Heartbeat(ctx context.Context) error {
 	s.beats++
 	return nil
 }
-func (s *fakeSession) Room(ctx context.Context, id int64, op seq.RoomSeq, in, out proto.Message) error {
-	if !s.login || s.closed || id != s.reader.RoomID || op != seq.RoomSeq_RoomDetail || !proto.Equal(in, &msg.CSRoomDetail{RoomId: id}) {
+func (s *fakeSession) MeasuredRoomDetail(ctx context.Context, id int64, result *msg.SCRoomDetail) error {
+	if !s.login || s.closed || id != s.reader.RoomID {
 		return client.ErrMismatch
 	}
 	s.details++
-	result := out.(*msg.SCRoomDetail)
 	result.Code = msg.SCRoomDetail_Succeeded
 	result.Room = &msg.RoomProto{Basic: &msg.RoomBasicProto{Id: id, RoomType: 3, CreatedAt: s.c.Rooms[id].CreatedAt,
 		Creator: &msg.UserBasicProto{Id: strconv.FormatInt(id+1000, 10)}}}
