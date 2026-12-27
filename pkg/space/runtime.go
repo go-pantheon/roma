@@ -114,10 +114,7 @@ func (r *Runtime) Bind(ctx context.Context, id int64, create bool) (*Activation,
 		}
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		if a.idle != nil {
-			a.idle.Stop()
-			a.idle = nil
-		}
+		a.cancelIdleLocked()
 		a.refs++
 		return nil
 	})
@@ -215,16 +212,20 @@ func (r *Runtime) retire(a *Activation, err error) error {
 	a.cancelCheckpoint()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if a.idle != nil {
-		a.idle.Stop()
-		a.idle = nil
-	}
+	a.cancelIdleLocked()
 	// Keep unconfirmed operations pinned. Only the owner store can resolve them.
 	resolved := err == nil || errors.Is(err, ownership.ErrFenced) || errors.Is(err, ownership.ErrClosed)
 	if resolved && r.active[a.id] == a {
 		delete(r.active, a.id)
 	}
 	return err
+}
+
+func (a *Activation) cancelIdleLocked() {
+	if a.idle != nil {
+		a.idle.Stop()
+		a.idle = nil
+	}
 }
 
 func (a *Activation) cancelCheckpoint() {
