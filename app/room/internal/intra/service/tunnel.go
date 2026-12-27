@@ -236,7 +236,7 @@ func (s *TunnelService) serve(ctx context.Context, stream *roomStream) error {
 	for {
 		stream.deadline = 0
 		recvStart := time.Now()
-		in, err := receiveRequest(stream)
+		in, stage, eofInFrag, err := receiveRequest(stream)
 		if in != nil && errors.Is(err, ownership.ErrReadWindowFull) {
 			op := sli.RoomOp(in.Seq)
 			if rejErr := stream.reject(in, "room_read_window_full"); rejErr != nil {
@@ -256,11 +256,12 @@ func (s *TunnelService) serve(ctx context.Context, stream *roomStream) error {
 			continue
 		}
 		if errors.Is(err, io.EOF) {
+			s.metric().RecordRoomStreamClose(sli.StageFirstFrame, sli.CloseEOF)
 			return nil
 		}
 		if err != nil {
 			if !admission.IsAdmissionRejected(err) && !admission.IsAdmissionClosed(err) {
-				s.recordReceiveError(in, err, time.Since(recvStart))
+				s.recordReceiveError(in, stage, eofInFrag, err, time.Since(recvStart))
 			}
 			return err
 		}
@@ -270,7 +271,10 @@ func (s *TunnelService) serve(ctx context.Context, stream *roomStream) error {
 	}
 }
 
-func (s *TunnelService) recordReceiveError(in *intrav1.TunnelRequest, err error, d time.Duration) {
+func (s *TunnelService) recordReceiveError(in *intrav1.TunnelRequest, stage string, eofInFrag bool, err error, d time.Duration) {
+	if eofInFrag {
+		s.metric().RecordRoomStreamClose(sli.StageMidFragment, sli.CloseEOF)
+	}
 	op := sli.OpOther
 	if in != nil {
 		op = sli.RoomOp(in.Seq)
@@ -288,6 +292,9 @@ func (s *TunnelService) recordReceiveError(in *intrav1.TunnelRequest, err error,
 		s.metric().RecordRejected(op, sli.ReasonInvalidArgument, d)
 	default:
 		s.metric().RecordError(op, sli.ClassifyError(err), d)
+		if in == nil && stage != "" && !eofInFrag {
+			s.metric().RecordRoomStreamClose(stage, sli.ClassifyStreamClose(err))
+		}
 	}
 }
 
@@ -346,41 +353,41 @@ const (
 )
 
 // Read one logical request at a time. Only the current stream owns the partial body.
-func receiveRequest(stream *roomStream) (*intrav1.TunnelRequest, error) {
+func receiveRequest(stream *roomStream) (*intrav1.TunnelRequest, string, bool, error) {
 	first, err := stream.receive(true)
 	if err != nil {
-		return first, err
+		return first, sli.StageFirstFrame, false, err
 	}
 	if first == nil || first.FragIndex != 0 || (first.FragId == 0 && first.FragCount != 0) {
-		return nil, status.Error(codes.InvalidArgument, "invalid initial room packet")
+		return nil, sli.StageFirstFrame, false, status.Error(codes.InvalidArgument, "invalid initial room packet")
 	}
 	if len(first.Data) > maxRoomRequestBytes || first.FragCount > maxRoomFragments {
-		return nil, status.Error(codes.ResourceExhausted, "room request exceeds limits")
+		return nil, sli.StageFirstFrame, false, status.Error(codes.ResourceExhausted, "room request exceeds limits")
 	}
 	if first.FragId == 0 {
-		return first, nil
+		return first, "", false, nil
 	}
 	if first.FragCount < 2 || len(first.Data) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "invalid first room fragment")
+		return nil, sli.StageFirstFrame, false, status.Error(codes.InvalidArgument, "invalid first room fragment")
 	}
 	for i := int32(1); i < first.FragCount; i++ {
 		next, err := stream.receive(false)
 		if errors.Is(err, io.EOF) {
-			return nil, status.Error(codes.InvalidArgument, "incomplete room request")
+			return nil, sli.StageMidFragment, true, status.Error(codes.InvalidArgument, "incomplete room request")
 		}
 		if err != nil {
-			return nil, err
+			return nil, sli.StageMidFragment, false, err
 		}
 		if !matchesFragment(first, next, i) {
-			return nil, status.Error(codes.InvalidArgument, "unexpected room fragment")
+			return nil, sli.StageMidFragment, false, status.Error(codes.InvalidArgument, "unexpected room fragment")
 		}
 		if len(next.Data) > maxRoomRequestBytes-len(first.Data) {
-			return nil, status.Error(codes.ResourceExhausted, "room request too large")
+			return nil, sli.StageMidFragment, false, status.Error(codes.ResourceExhausted, "room request too large")
 		}
 		first.Data = append(first.Data, next.Data...)
 	}
 	first.FragId, first.FragCount = 0, 0
-	return first, nil
+	return first, "", false, nil
 }
 
 func matchesFragment(first, next *intrav1.TunnelRequest, i int32) bool {

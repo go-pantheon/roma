@@ -2,6 +2,9 @@ package sli
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"sync"
 	"testing"
 	"time"
@@ -49,13 +52,20 @@ func TestRecorderConservationAndCardinalityGuard(t *testing.T) {
 
 	var reqTotal, errTotal, rejTotal float64
 	var durCount uint64
-	allowedLabels := map[string]bool{
+	allowedOrigLabels := map[string]bool{
 		"service": true, "op": true, "outcome": true, "error_class": true, "reason": true,
 	}
+	allowedCloseLabels := map[string]bool{
+		"service": true, "stage": true, "cause": true,
+	}
 	for _, mf := range mfs {
+		allowed := allowedOrigLabels
+		if mf.GetName() == "pantheon_service_room_stream_closes_total" {
+			allowed = allowedCloseLabels
+		}
 		for _, m := range mf.GetMetric() {
 			for _, lp := range m.GetLabel() {
-				require.True(t, allowedLabels[lp.GetName()], "disallowed label %s", lp.GetName())
+				require.True(t, allowed[lp.GetName()], "disallowed label %s on %s", lp.GetName(), mf.GetName())
 				require.NotContains(t, lp.GetValue(), "999999")
 				require.NotContains(t, lp.GetValue(), "12345")
 				require.NotContains(t, lp.GetValue(), "xyz")
@@ -123,7 +133,7 @@ func countSeriesAndServices(t *testing.T, reg *prometheus.Registry) (int, map[st
 func TestDefaultSetLazyPerServiceBudgetAndConcurrency(t *testing.T) {
 	t.Parallel()
 
-	// 1. Room-only process: <= 286 series and zero player series.
+	// 1. Room-only process: <= 292 series (<= 286 original four + 6 room stream close) and zero player series.
 	roomReg := prometheus.NewRegistry()
 	roomDS := newDefaultSet(roomReg)
 	var wg sync.WaitGroup
@@ -142,9 +152,13 @@ func TestDefaultSetLazyPerServiceBudgetAndConcurrency(t *testing.T) {
 		require.Same(t, roomRecs[0], roomRecs[i])
 	}
 	roomTotal, roomBySvc := countSeriesAndServices(t, roomReg)
-	require.LessOrEqual(t, roomTotal, 286)
+	require.LessOrEqual(t, roomTotal, 292)
 	require.Equal(t, roomTotal, roomBySvc[ServiceRoom])
 	require.Zero(t, roomBySvc[ServicePlayer])
+
+	origFour, closeOnly := countRoomSeriesSplit(t, roomReg)
+	require.LessOrEqual(t, origFour, 286)
+	require.Equal(t, 6, closeOnly)
 
 	// 2. Player-only process: <= 122 series and zero room series.
 	playerReg := prometheus.NewRegistry()
@@ -184,11 +198,106 @@ func TestDefaultSetLazyPerServiceBudgetAndConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 	bothTotal, bothBySvc := countSeriesAndServices(t, bothReg)
-	require.LessOrEqual(t, bothTotal, 286+122)
-	require.LessOrEqual(t, bothBySvc[ServiceRoom], 286)
+	require.LessOrEqual(t, bothTotal, 292+122)
+	require.LessOrEqual(t, bothBySvc[ServiceRoom], 292)
 	require.LessOrEqual(t, bothBySvc[ServicePlayer], 122)
 	require.Positive(t, bothBySvc[ServiceRoom])
 	require.Positive(t, bothBySvc[ServicePlayer])
+}
+
+func countRoomSeriesSplit(t *testing.T, reg *prometheus.Registry) (origFour, closeOnly int) {
+	t.Helper()
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	for _, mf := range mfs {
+		for _, m := range mf.GetMetric() {
+			n := 1
+			if mf.GetType() == dto.MetricType_HISTOGRAM {
+				n = len(m.GetHistogram().GetBucket()) + 3
+			}
+			if mf.GetName() == "pantheon_service_room_stream_closes_total" {
+				closeOnly += n
+			} else {
+				origFour += n
+			}
+		}
+	}
+	return origFour, closeOnly
+}
+
+func TestRoomStreamCloseCountersAndCardinalityGuard(t *testing.T) {
+	t.Parallel()
+	reg := prometheus.NewRegistry()
+	rec := NewRecorder(ServiceRoom, reg)
+
+	// Zero-value initialization: all 6 (stage, cause) series exist at 0 before any call.
+	origFour, closeOnly := countRoomSeriesSplit(t, reg)
+	require.LessOrEqual(t, origFour, 286)
+	require.Equal(t, 6, closeOnly)
+	mfs := gatherMap(t, reg)
+	closeMF := mfs["pantheon_service_room_stream_closes_total"]
+	require.NotNil(t, closeMF)
+	require.Len(t, closeMF.GetMetric(), 6)
+	for _, m := range closeMF.GetMetric() {
+		require.Equal(t, float64(0), m.GetCounter().GetValue())
+	}
+
+	// Negative: unknown/high-cardinality stage/cause, nil receiver, and Player recorder must be no-ops.
+	var nilRec *Recorder
+	nilRec.RecordRoomStreamClose(StageFirstFrame, CloseEOF)
+	rec.RecordRoomStreamClose("uid=999999", CloseEOF)
+	rec.RecordRoomStreamClose(StageFirstFrame, "cause;inject=1")
+	rec.RecordRoomStreamClose("", "")
+
+	playerReg := prometheus.NewRegistry()
+	playerRec := NewRecorder(ServicePlayer, playerReg)
+	playerRec.RecordRoomStreamClose(StageFirstFrame, CloseCanceled)
+	playerMFs := gatherMap(t, playerReg)
+	require.Nil(t, playerMFs["pantheon_service_room_stream_closes_total"])
+	pTotal, _ := countSeriesAndServices(t, playerReg)
+	require.LessOrEqual(t, pTotal, 122)
+
+	// Positive: all 6 valid (stage, cause) combinations increment independently.
+	for _, stage := range []string{StageFirstFrame, StageMidFragment} {
+		for _, cause := range []string{CloseEOF, CloseCanceled, CloseOtherError} {
+			rec.RecordRoomStreamClose(stage, cause)
+		}
+	}
+
+	mfs = gatherMap(t, reg)
+	closeMF = mfs["pantheon_service_room_stream_closes_total"]
+	require.NotNil(t, closeMF)
+	require.Len(t, closeMF.GetMetric(), 6)
+	seen := make(map[[2]string]float64, 6)
+	for _, m := range closeMF.GetMetric() {
+		lbls := make(map[string]string, len(m.GetLabel()))
+		for _, lp := range m.GetLabel() {
+			lbls[lp.GetName()] = lp.GetValue()
+		}
+		require.Equal(t, map[string]bool{"service": true, "stage": true, "cause": true}, map[string]bool{
+			"service": lbls["service"] == ServiceRoom,
+			"stage":   lbls["stage"] != "",
+			"cause":   lbls["cause"] != "",
+		})
+		require.Len(t, lbls, 3)
+		seen[[2]string{lbls["stage"], lbls["cause"]}] = m.GetCounter().GetValue()
+	}
+	for _, stage := range []string{StageFirstFrame, StageMidFragment} {
+		for _, cause := range []string{CloseEOF, CloseCanceled, CloseOtherError} {
+			require.Equal(t, float64(1), seen[[2]string{stage, cause}])
+		}
+	}
+
+	// ClassifyStreamClose checks: EOF, context.Canceled, status codes.Canceled, and other errors.
+	require.Equal(t, CloseEOF, ClassifyStreamClose(io.EOF))
+	require.Equal(t, CloseEOF, ClassifyStreamClose(fmt.Errorf("wrapped: %w", io.EOF)))
+	require.Equal(t, CloseCanceled, ClassifyStreamClose(context.Canceled))
+	require.Equal(t, CloseCanceled, ClassifyStreamClose(fmt.Errorf("wrapped: %w", context.Canceled)))
+	require.Equal(t, CloseCanceled, ClassifyStreamClose(status.Error(codes.Canceled, "canceled")))
+	require.Equal(t, CloseOtherError, ClassifyStreamClose(status.Error(codes.Unavailable, "down")))
+	require.Equal(t, CloseOtherError, ClassifyStreamClose(status.Error(codes.DeadlineExceeded, "slow")))
+	require.Equal(t, CloseOtherError, ClassifyStreamClose(errors.New("boom")))
+	require.Equal(t, CloseOtherError, ClassifyStreamClose(nil))
 }
 
 func BenchmarkSLIRecorder(b *testing.B) {
@@ -198,5 +307,15 @@ func BenchmarkSLIRecorder(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		rec.RecordOK("room_detail", 2*time.Millisecond)
+	}
+}
+
+func BenchmarkRoomStreamClose(b *testing.B) {
+	reg := prometheus.NewRegistry()
+	rec := NewRecorder(ServiceRoom, reg)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		rec.RecordRoomStreamClose(StageFirstFrame, CloseCanceled)
 	}
 }

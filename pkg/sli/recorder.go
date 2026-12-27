@@ -5,6 +5,7 @@ package sli
 import (
 	"context"
 	"errors"
+	"io"
 	"sync"
 	"time"
 
@@ -46,6 +47,13 @@ const (
 	ReasonRequestTooLarge   = "request_too_large"
 	ReasonInvalidArgument   = "invalid_argument"
 	ReasonOther             = "other"
+
+	StageFirstFrame  = "first_frame"
+	StageMidFragment = "mid_fragment"
+
+	CloseEOF        = "eof"
+	CloseCanceled   = "canceled"
+	CloseOtherError = "other_error"
 )
 
 var (
@@ -71,16 +79,18 @@ var (
 	}
 )
 
-// Family holds one shared set of the four pantheon_service_* Prometheus collectors
+// Family holds one shared set of the five pantheon_service_* Prometheus collectors
+// (the four base service collectors plus the Room-only stream-close collector)
 // registered once on a Registerer so multiple service Recorders never collide.
 type Family struct {
-	requests   *prometheus.CounterVec
-	errors     *prometheus.CounterVec
-	duration   *prometheus.HistogramVec
-	rejections *prometheus.CounterVec
+	requests         *prometheus.CounterVec
+	errors           *prometheus.CounterVec
+	duration         *prometheus.HistogramVec
+	rejections       *prometheus.CounterVec
+	roomStreamCloses *prometheus.CounterVec
 }
 
-// NewFamily creates and registers the four SLI collectors on reg.
+// NewFamily creates and registers the bounded SLI collectors on reg.
 func NewFamily(reg prometheus.Registerer) *Family {
 	f := &Family{
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -100,11 +110,24 @@ func NewFamily(reg prometheus.Registerer) *Family {
 			Name: "pantheon_service_rejections_total",
 			Help: "Total bounded service rejections by service and reason.",
 		}, []string{"service", "reason"}),
+		roomStreamCloses: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "pantheon_service_room_stream_closes_total",
+			Help: "Total bounded Room receive-stage stream close events by service, stage, and cause.",
+		}, []string{"service", "stage", "cause"}),
 	}
 	if reg != nil {
-		reg.MustRegister(f.requests, f.errors, f.duration, f.rejections)
+		reg.MustRegister(f.requests, f.errors, f.duration, f.rejections, f.roomStreamCloses)
 	}
 	return f
+}
+
+type roomCloseCounters struct {
+	firstFrameEOF        prometheus.Counter
+	firstFrameCanceled   prometheus.Counter
+	firstFrameOtherError prometheus.Counter
+	midFragEOF           prometheus.Counter
+	midFragCanceled      prometheus.Counter
+	midFragOtherError    prometheus.Counter
 }
 
 type opCounters struct {
@@ -120,10 +143,11 @@ type opCounters struct {
 // Note: CounterVec and HistogramVec updates are not atomic across scrape boundaries;
 // conservation equations hold in quiescent / unit-test states.
 type Recorder struct {
-	ops      map[string]*opCounters
-	otherOp  *opCounters
-	reasons  map[string]prometheus.Counter
-	otherRej prometheus.Counter
+	ops        map[string]*opCounters
+	otherOp    *opCounters
+	reasons    map[string]prometheus.Counter
+	otherRej   prometheus.Counter
+	roomCloses *roomCloseCounters
 }
 
 // Recorder builds a pre-bound Recorder for service ("room" or "player") on this Family.
@@ -155,6 +179,16 @@ func (f *Family) Recorder(service string) *Recorder {
 		r.reasons[reason] = f.rejections.WithLabelValues(service, reason)
 	}
 	r.otherRej = r.reasons[ReasonOther]
+	if service == ServiceRoom {
+		r.roomCloses = &roomCloseCounters{
+			firstFrameEOF:        f.roomStreamCloses.WithLabelValues(ServiceRoom, StageFirstFrame, CloseEOF),
+			firstFrameCanceled:   f.roomStreamCloses.WithLabelValues(ServiceRoom, StageFirstFrame, CloseCanceled),
+			firstFrameOtherError: f.roomStreamCloses.WithLabelValues(ServiceRoom, StageFirstFrame, CloseOtherError),
+			midFragEOF:           f.roomStreamCloses.WithLabelValues(ServiceRoom, StageMidFragment, CloseEOF),
+			midFragCanceled:      f.roomStreamCloses.WithLabelValues(ServiceRoom, StageMidFragment, CloseCanceled),
+			midFragOtherError:    f.roomStreamCloses.WithLabelValues(ServiceRoom, StageMidFragment, CloseOtherError),
+		}
+	}
 	_ = allOutcomes
 	return r
 }
@@ -257,6 +291,46 @@ func (r *Recorder) RecordError(op, errClass string, d time.Duration) {
 	} else {
 		oc.errOther.Inc()
 	}
+}
+
+// RecordRoomStreamClose records one bounded Room receive-stage stream close event.
+// Non-Room recorders, nil recorders, and unknown stage/cause values are ignored
+// so no dynamic series can ever be created.
+func (r *Recorder) RecordRoomStreamClose(stage, cause string) {
+	if r == nil || r.roomCloses == nil {
+		return
+	}
+	switch stage {
+	case StageFirstFrame:
+		switch cause {
+		case CloseEOF:
+			r.roomCloses.firstFrameEOF.Inc()
+		case CloseCanceled:
+			r.roomCloses.firstFrameCanceled.Inc()
+		case CloseOtherError:
+			r.roomCloses.firstFrameOtherError.Inc()
+		}
+	case StageMidFragment:
+		switch cause {
+		case CloseEOF:
+			r.roomCloses.midFragEOF.Inc()
+		case CloseCanceled:
+			r.roomCloses.midFragCanceled.Inc()
+		case CloseOtherError:
+			r.roomCloses.midFragOtherError.Inc()
+		}
+	}
+}
+
+// ClassifyStreamClose maps a Room receive-stage stream close error to the bounded cause enum.
+func ClassifyStreamClose(err error) string {
+	if errors.Is(err, io.EOF) {
+		return CloseEOF
+	}
+	if errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled {
+		return CloseCanceled
+	}
+	return CloseOtherError
 }
 
 // ClassifyError maps an error to the bounded error_class label enum.
