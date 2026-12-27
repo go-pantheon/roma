@@ -18,7 +18,9 @@ import (
 	intrav1 "github.com/go-pantheon/roma/gen/api/server/player/intra/v1"
 	"github.com/go-pantheon/roma/gen/app/player/handler"
 	"github.com/go-pantheon/roma/gen/app/player/service"
+	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/sli"
 	"github.com/go-pantheon/roma/pkg/universe/constants"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/go-pantheon/roma/pkg/universe/middleware/logging"
@@ -32,6 +34,7 @@ type TunnelService struct {
 	log *slog.Logger
 	mgr *core.Manager
 	svc *service.PlayerServices
+	sli *sli.Recorder
 }
 
 func NewTunnelService(logger *slog.Logger, mgr *core.Manager, svc *service.PlayerServices) intrav1.TunnelServiceServer {
@@ -39,12 +42,22 @@ func NewTunnelService(logger *slog.Logger, mgr *core.Manager, svc *service.Playe
 		log: logger.With("module", "player/intra/tunnel"),
 		mgr: mgr,
 		svc: svc,
+		sli: sli.DefaultPlayer(),
 	}
 }
 
+func (s *TunnelService) metric() *sli.Recorder {
+	if s.sli != nil {
+		return s.sli
+	}
+	return sli.DefaultPlayer()
+}
+
 func (s *TunnelService) Tunnel(stream intrav1.TunnelService_TunnelServer) error {
+	bindStart := time.Now()
 	ctx := xcontext.TransferToServerContext(stream.Context())
 	if !life.IsGateContext(ctx) || xcontext.Color(ctx) != profile.Color() {
+		s.metric().RecordRejected(sli.OpBind, sli.ReasonInvalidArgument, time.Since(bindStart))
 		return status.Error(codes.PermissionDenied, "invalid player gate identity")
 	}
 	if handled, err := ownership.TunnelProbe(stream); handled {
@@ -52,15 +65,20 @@ func (s *TunnelService) Tunnel(stream intrav1.TunnelService_TunnelServer) error 
 	}
 	uid := xcontext.UIDOrZero(ctx)
 	if uid <= 0 || uid != xcontext.OIDOrZero(ctx) {
+		s.metric().RecordRejected(sli.OpBind, sli.ReasonInvalidArgument, time.Since(bindStart))
 		return status.Error(codes.PermissionDenied, "invalid player gate identity")
 	}
 	hello, err := stream.Recv()
 	if err != nil {
+		if !errors.Is(err, io.EOF) && !admission.IsAdmissionRejected(err) && !admission.IsAdmissionClosed(err) {
+			s.metric().RecordError(sli.OpBind, sli.ClassifyError(err), time.Since(bindStart))
+		}
 		return err
 	}
 	e := hello.GetEnvelope()
 	if !e.GetBind() || e.Uid != uid || hello.Obj != uid || len(hello.Data) != 0 || e.Session == "" || len(e.Session) > 128 ||
 		ownership.TokenOf(e) != (ownership.Token{}) || e.RedirectBoot != "" || e.CommandId != "" || len(e.Digest) > 0 || e.DeadlineMs != 0 {
+		s.metric().RecordRejected(sli.OpBind, sli.ReasonInvalidArgument, time.Since(bindStart))
 		return status.Error(codes.InvalidArgument, "invalid player bind")
 	}
 	out := make(chan xnet.TunnelMessage, constants.WorkerReplySize)
@@ -77,19 +95,28 @@ func (s *TunnelService) Tunnel(stream intrav1.TunnelService_TunnelServer) error 
 	if errors.As(err, &owner) {
 		redirect := ownership.Binding(uid, e.Session, ownership.Token{})
 		redirect.RedirectBoot = owner.BootID
-		return stream.Send(&intrav1.TunnelResponse{Obj: uid, Envelope: redirect})
+		if sendErr := stream.Send(&intrav1.TunnelResponse{Obj: uid, Envelope: redirect}); sendErr != nil {
+			s.metric().RecordError(sli.OpBind, sli.ErrorUnavailable, time.Since(bindStart))
+			return sendErr
+		}
+		s.metric().RecordRejected(sli.OpBind, sli.ReasonFencedOrRedirect, time.Since(bindStart))
+		return nil
 	}
 	if err != nil {
+		s.metric().RecordError(sli.OpBind, sli.ClassifyError(err), time.Since(bindStart))
 		return err
 	}
 	defer session.Close()
 	binding := ownership.Binding(uid, e.Session, session.Token())
 	if !session.Valid() || ctx.Err() != nil {
+		s.metric().RecordError(sli.OpBind, sli.ErrorUnavailable, time.Since(bindStart))
 		return ownership.ErrFenced
 	}
 	if err := stream.Send(&intrav1.TunnelResponse{Obj: uid, Envelope: binding}); err != nil {
+		s.metric().RecordError(sli.OpBind, sli.ErrorUnavailable, time.Since(bindStart))
 		return err
 	}
+	s.metric().RecordOK(sli.OpBind, time.Since(bindStart))
 	return s.run(stream, session, binding, out)
 }
 
@@ -193,34 +220,61 @@ func (seq *pushSequence) send(stream intrav1.TunnelService_TunnelServer, session
 }
 
 func (s *TunnelService) dispatch(session *life.Session, binding *bindingv1.Envelope, in *intrav1.TunnelRequest) error {
+	start := time.Now()
+	op := sli.OpOther
+	if in != nil {
+		op = sli.PlayerOp(in.Mod)
+	}
 	if in.GetObj() != binding.Uid {
+		s.metric().RecordRejected(op, sli.ReasonInvalidArgument, time.Since(start))
 		return ownership.ErrEnvelope
 	}
+	handled := false
 	err := session.Call(func(c life.Context, window *ownership.Window) error {
 		if err := window.Accept(in, binding); err != nil {
 			return err
 		}
+		handled = true
 		return s.handle(c.(core.Context), in)
 	})
 	if errors.Is(err, ownership.ErrDuplicate) {
+		s.metric().RecordRejected(op, sli.ReasonDuplicate, time.Since(start))
 		return nil
+	}
+	if err != nil && !handled {
+		switch {
+		case errors.Is(err, ownership.ErrWindowFull):
+			s.metric().RecordRejected(op, sli.ReasonWindowFull, time.Since(start))
+		case errors.Is(err, ownership.ErrEnvelope):
+			s.metric().RecordRejected(op, sli.ReasonInvalidArgument, time.Since(start))
+		default:
+			s.metric().RecordError(op, sli.ClassifyError(err), time.Since(start))
+		}
 	}
 	return err
 }
 
+// handle measures per-request in-process duration from PlayerHandle entry through
+// async reply enqueue (wctx.Reply). Subsequent gRPC stream flush failures in run()
+// do not retroactively alter the recorded request outcome.
 func (s *TunnelService) handle(wctx core.Context, in *intrav1.TunnelRequest) error {
 	logging.Req(wctx, s.log, in, logging.DefaultFilter)
 
 	st := time.Now()
+	op := sli.PlayerOp(in.Mod)
 
 	out, err := handler.PlayerHandle(wctx, s.svc, in)
 	if err != nil {
+		s.metric().RecordError(op, sli.ClassifyError(err), time.Since(st))
 		return err
 	}
 
+	fallbackErr := false
 	if out == nil {
+		fallbackErr = true
 		out, err = s.handleError(in)
 		if err != nil {
+			s.metric().RecordError(op, sli.ErrorInternal, time.Since(st))
 			return err
 		}
 	}
@@ -229,10 +283,26 @@ func (s *TunnelService) handle(wctx core.Context, in *intrav1.TunnelRequest) err
 
 	resp, ok := out.(*intrav1.TunnelResponse)
 	if !ok {
+		s.metric().RecordError(op, sli.ErrorInternal, time.Since(st))
 		return ownership.ErrEnvelope
 	}
 	resp.Envelope = ownership.Reply(in.Envelope)
-	return wctx.Reply(resp)
+	replyErr := wctx.Reply(resp)
+	dur := time.Since(st)
+	if replyErr != nil {
+		if status.Code(replyErr) == codes.ResourceExhausted {
+			s.metric().RecordRejected(op, sli.ReasonReplyQueueFull, dur)
+		} else {
+			s.metric().RecordError(op, sli.ClassifyError(replyErr), dur)
+		}
+		return replyErr
+	}
+	if fallbackErr {
+		s.metric().RecordError(op, sli.ErrorInternal, dur)
+		return nil
+	}
+	s.metric().RecordOK(op, dur)
+	return nil
 }
 
 func (s *TunnelService) handleError(in *intrav1.TunnelRequest) (xnet.TunnelMessage, error) {

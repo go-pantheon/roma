@@ -31,10 +31,28 @@ type Gate struct {
 	failure      error
 	stopRecorded bool
 	releasing    bool
+	onReject     func(time.Duration)
 }
 
 func New(node ownership.Node) *Gate {
 	return &Gate{node: node, status: Status{ID: node.BootID(), State: "starting"}}
+}
+
+// SetOnReject registers an optional read-only callback invoked when admission
+// explicitly rejects a new request because the gate is not ready.
+func (g *Gate) SetOnReject(fn func(time.Duration)) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.onReject = fn
+}
+
+func (g *Gate) recordReject(start time.Time) {
+	g.mu.Lock()
+	fn := g.onReject
+	g.mu.Unlock()
+	if fn != nil {
+		fn(time.Since(start))
+	}
 }
 
 func (g *Gate) failLocked(err error) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -133,4 +134,42 @@ func TestDrainVersusRefresh(t *testing.T) {
 	<-done
 	require.Equal(t, "drained", g.Status().State)
 	require.False(t, g.enter())
+}
+
+func TestRecvMsgDrainRejectVsNormalCloseZeroReject(t *testing.T) {
+	t.Parallel()
+	g := New(new(testNode))
+	var rejects atomic.Int32
+	g.SetOnReject(func(time.Duration) { rejects.Add(1) })
+	g.refresh(true, time.Now())
+
+	// 1. Normal stream close (s.closed == true): RecvMsg MUST NOT fire onReject.
+	ss := &fakeStream{ctx: t.Context(), recv: func() {}}
+	tun := &tunnel{ServerStream: ss, gate: g}
+	g.mu.Lock()
+	g.status.Connections = 1
+	g.mu.Unlock()
+	tun.close()
+	err := tun.RecvMsg(nil)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.True(t, IsAdmissionClosed(err))
+	require.False(t, IsAdmissionRejected(err))
+	require.Zero(t, rejects.Load())
+
+	// 2. Active stream during drain (!s.closed && state != "ready"): RecvMsg fires onReject EXACTLY once.
+	g2 := New(new(testNode))
+	var rejects2 atomic.Int32
+	g2.SetOnReject(func(time.Duration) { rejects2.Add(1) })
+	g2.refresh(true, time.Now())
+	ss2 := &fakeStream{ctx: t.Context(), recv: func() { g2.BeginDrain() }}
+	tun2 := &tunnel{ServerStream: ss2, gate: g2}
+	g2.mu.Lock()
+	g2.status.Connections = 1
+	g2.mu.Unlock()
+	err2 := tun2.RecvMsg(nil)
+	require.Equal(t, codes.Unavailable, status.Code(err2))
+	require.True(t, IsAdmissionRejected(err2))
+	require.False(t, IsAdmissionClosed(err2))
+	require.Equal(t, int32(1), rejects2.Load())
+	tun2.close()
 }

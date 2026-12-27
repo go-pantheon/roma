@@ -3,6 +3,7 @@ package server
 import (
 	"log/slog"
 	"math"
+	"time"
 
 	"github.com/go-kratos/kratos/contrib/otel/v3/tracing"
 	"github.com/go-kratos/kratos/v3/middleware"
@@ -16,6 +17,7 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/server/registry"
 	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/sli"
 	"google.golang.org/grpc"
 )
 
@@ -24,6 +26,10 @@ func NewGRPCServer(
 	c *conf.Server, logger *slog.Logger, filter *filter.GrpcFilter,
 	svcRg *registry.ServiceRegistrars, adminRg *registry.AdminRegistrars, node ownership.Node, gate *admission.Gate,
 ) *kgrpc.Server {
+	rec := sli.DefaultPlayer()
+	gate.SetOnReject(func(d time.Duration) {
+		rec.RecordRejected(sli.OpOther, sli.ReasonAdmissionClosed, d)
+	})
 	var opts = []kgrpc.ServerOption{
 		kgrpc.StreamInterceptor(ownership.ProbeContext(node), gate.Stream),
 		kgrpc.Middleware(
