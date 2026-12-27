@@ -155,7 +155,7 @@ func (s *registryStore) Txn(_ context.Context, req *pb.TxnRequest, _ ...grpc.Cal
 	}
 	for _, cmp := range req.Compare {
 		if !matches(s.rows[string(cmp.Key)], cmp) {
-			return &pb.TxnResponse{Header: s.header()}, nil
+			return s.failedTxnLocked(req), nil
 		}
 	}
 	if deleting {
@@ -191,6 +191,25 @@ func (s *registryStore) Txn(_ context.Context, req *pb.TxnRequest, _ ...grpc.Cal
 		res.Responses = append(res.Responses, &pb.ResponseOp{Response: &pb.ResponseOp_ResponsePut{ResponsePut: &pb.PutResponse{}}})
 	}
 	return res, nil
+}
+
+func (s *registryStore) failedTxnLocked(req *pb.TxnRequest) *pb.TxnResponse {
+	res := &pb.TxnResponse{Header: s.header()}
+	if len(req.Failure) > 0 {
+		res.Header.Revision = max(1, res.Header.Revision)
+	}
+	for _, op := range req.Failure {
+		r := op.GetRequestRange()
+		if r == nil || !r.CountOnly || len(r.Key) == 0 || len(r.RangeEnd) != 0 {
+			panic("expected exact count-only range")
+		}
+		data := &pb.RangeResponse{}
+		if s.rows[string(r.Key)] != nil {
+			data.Count = 1
+		}
+		res.Responses = append(res.Responses, &pb.ResponseOp{Response: &pb.ResponseOp_ResponseRange{ResponseRange: data}})
+	}
+	return res
 }
 
 func (s *registryStore) remove(req *pb.TxnRequest) (*pb.TxnResponse, error) {

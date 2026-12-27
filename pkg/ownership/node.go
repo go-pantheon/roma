@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
@@ -53,6 +54,10 @@ func segment(s string) bool {
 func Start(c *clientv3.Client, profile, service, color string) (Node, func(), error) {
 	return start(c, profile, service, color, "")
 }
+
+// ErrSlotOccupied reports that StartForSlot failed its creation transaction
+// because the active or pending slot key was present while the boot key was absent.
+var ErrSlotOccupied = fmt.Errorf("%w: slot occupied", ErrFenced)
 
 // StartForSlot checks the deployment fence in the boot creation transaction.
 // Standalone ownership users have no discovery slot and continue to use Start.
@@ -139,25 +144,51 @@ func (n *boot) create(ctx context.Context, grant *clientv3.LeaseGrantResponse) e
 	}
 	key := n.prefix + n.id
 	free := []clientv3.Cmp{clientv3.Compare(clientv3.Version(key), "=", 0)}
+	var active, pending string
 	if n.slot != "" {
-		active, pending := slotKeys(n.slot)
+		active, pending = slotKeys(n.slot)
 		free = append(free, clientv3.Compare(clientv3.Version(active), "=", 0), clientv3.Compare(clientv3.Version(pending), "=", 0))
 	}
-	tx, err := c.Txn(ctx).If(free...).Then(clientv3.OpPut(key, n.id, clientv3.WithLease(n.lease))).Commit()
+	txn := c.Txn(ctx).If(free...).Then(clientv3.OpPut(key, n.id, clientv3.WithLease(n.lease)))
+	if n.slot != "" {
+		txn = txn.Else(
+			clientv3.OpGet(key, clientv3.WithCountOnly()),
+			clientv3.OpGet(active, clientv3.WithCountOnly()),
+			clientv3.OpGet(pending, clientv3.WithCountOnly()),
+		)
+	}
+	tx, err := txn.Commit()
 	if err != nil {
 		return err
 	}
 	if tx == nil || tx.Header.GetClusterId() != n.cluster || (n.slot != "" && !n.sameTarget(c)) {
 		return ErrFenced
 	}
-	if !tx.Succeeded && n.slot != "" && len(tx.Responses) == 0 {
-		return errors.Join(ErrFenced, n.revokeLease(n.lease))
+	if !tx.Succeeded && n.slot != "" {
+		return n.rejectSlotCreate(tx, grant.GetRevision())
 	}
 	if !tx.Succeeded || (n.slot != "" && (tx.Header.GetRevision() <= 0 || !ValidPuts(tx, 1))) || !n.Valid() {
 		return ErrFenced
 	}
 	n.revision = tx.Header.GetRevision()
 	return nil
+}
+
+func (n *boot) rejectSlotCreate(tx *clientv3.TxnResponse, grantRevision int64) error {
+	if !n.Valid() {
+		return ErrFenced
+	}
+	occupied, ok := slotConflictReceipt(tx, grantRevision)
+	if !ok {
+		return ErrFenced
+	}
+	if err := n.revokeLease(n.lease); err != nil {
+		return errors.Join(ErrFenced, err)
+	}
+	if occupied {
+		return ErrSlotOccupied
+	}
+	return ErrFenced
 }
 
 func (n *boot) cleanup() {
