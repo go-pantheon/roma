@@ -2,6 +2,7 @@ package domain
 
 import (
 	"log/slog"
+	"maps"
 
 	"github.com/go-pantheon/roma/app/player/internal/app/storage/gate/domain/object"
 	"github.com/go-pantheon/roma/app/player/internal/core"
@@ -12,6 +13,7 @@ import (
 	adv1 "github.com/go-pantheon/roma/gen/api/server/player/admin/storage/v1"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/go-pantheon/roma/pkg/zerrors"
+	"github.com/pkg/errors"
 )
 
 func NewStorageDomain(logger *slog.Logger) *StorageDomain {
@@ -72,39 +74,92 @@ func (do *StorageDomain) AfterUpdate(ctx core.Context, updateInfo *object.Update
 	}
 }
 
-func (do *StorageDomain) UsePack(ctx core.Context, packData *gamedata.ResourcePackData) (*gamedata.ItemPrizes, error) {
-	storage := ctx.User().Storage()
+func drawPackPrizes(packData *gamedata.ResourcePackData, count uint64) (*gamedata.ItemPrizes, error) {
+	totals := make(map[int64]uint64)
 
-	pack := storage.Packs[packData.Id()]
-	if pack == nil {
-		return nil, zerrors.ErrStoragePackNotFound
-	}
+	for range count {
+		draw := packData.Rand()
+		if !gamedata.IsItemPrizesValid(draw) {
+			return nil, errors.Wrapf(zerrors.ErrEmptyPrize, "Data=ResourcePackData id=%d", packData.Id())
+		}
 
-	if pack.Amount() == 0 {
-		return nil, zerrors.ErrStoragePackNotFound
-	}
+		for _, item := range draw.Items() {
+			if item == nil || item.Data() == nil {
+				return nil, errors.Wrapf(zerrors.ErrGameDataNotFound, "Data=ResourceItemData")
+			}
+			if item.Amount() == 0 {
+				return nil, errors.Wrapf(zerrors.ErrEmptyPrize, "Data=ResourceItemData id=%d, amount=0", item.Data().Id())
+			}
 
-	if err := storage.SubPack(packData, pack.Amount()); err != nil {
-		return nil, err
-	}
+			d := item.Data()
+			id, maxAmt := d.Id(), d.Max()
+			if item.Amount() > maxAmt-totals[id] {
+				return nil, errors.Errorf("storage item %d prize exceeds max %d", id, maxAmt)
+			}
 
-	prizes := gamedata.NewEmptyItemPrizes()
-
-	for range pack.Amount() {
-		prize := packData.Rand()
-		if gamedata.IsItemPrizesValid(prize) {
-			prizes = prizes.CloneWith(prize)
+			totals[id] += item.Amount()
 		}
 	}
 
-	if len(prizes.Items()) == 0 {
-		do.log.ErrorContext(ctx, "empty prize", "error", zerrors.ErrEmptyPrize, "uid", ctx.UID(), "pack", packData.Id())
-		return prizes, nil
+	return gamedata.TryNewItemPrizes(totals)
+}
+
+func (do *StorageDomain) UsePack(ctx core.Context, packData *gamedata.ResourcePackData) (*gamedata.ItemPrizes, error) {
+	if packData == nil {
+		return nil, errors.Wrapf(zerrors.ErrGameDataNotFound, "Data=ResourcePackData")
 	}
 
-	if err := do.Add(ctx, WithItems(prizes.Items()...)); err != nil {
+	storage := ctx.User().Storage()
+
+	pack := storage.Packs[packData.Id()]
+	if pack == nil || pack.Amount() == 0 {
+		return nil, zerrors.ErrStoragePackNotFound
+	}
+
+	count := pack.Amount()
+	if count > packData.Max() {
+		return nil, errors.Errorf("storage pack %d amount %d exceeds max %d", packData.Id(), count, packData.Max())
+	}
+
+	prizes, err := drawPackPrizes(packData, count)
+	if err != nil {
 		return nil, err
 	}
+
+	items := prizes.Items()
+	staged := &object.Storage{
+		Items:         make(map[int64]*object.ItemInfo, len(items)),
+		RecoveryInfos: make(map[int64]*object.RecoveryInfo),
+	}
+	updateInfo := object.NewUpdateInfo(ctx.Now(), object.UpdateTypeAdd)
+
+	for _, prize := range items {
+		d, amount := prize.Data(), prize.Amount()
+		id, maxAmt := d.Id(), d.Max()
+
+		var current uint64
+		if existing := storage.Items[id]; existing != nil {
+			current = existing.Amount()
+			staged.Items[id] = object.NewItemInfo(existing.Data(), current)
+		}
+		if current > maxAmt || amount > maxAmt-current {
+			return nil, errors.Errorf("storage item %d exceeds max %d", id, maxAmt)
+		}
+		if err := staged.AddItem(d, amount); err != nil {
+			return nil, err
+		}
+
+		updateInfo.AddItem(d, amount)
+	}
+	updateInfo.AddPack(packData, count)
+
+	if err := storage.SubPack(packData, count); err != nil {
+		return nil, err
+	}
+
+	maps.Copy(storage.Items, staged.Items)
+	maps.Copy(storage.RecoveryInfos, staged.RecoveryInfos)
+	do.AfterUpdate(ctx, updateInfo, 0, false)
 
 	return prizes, nil
 }
