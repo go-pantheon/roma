@@ -40,6 +40,9 @@ func (r *report) request(ctx context.Context, stage string, due, cutoff time.Tim
 	if !cutoff.IsZero() && cutoff.Before(end) {
 		end = cutoff
 	}
+	if d, ok := ctx.Deadline(); ok && d.Before(end) {
+		end = d
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -48,6 +51,9 @@ func (r *report) request(ctx context.Context, stage string, due, cutoff time.Tim
 	}
 	ctx, cancel := context.WithDeadline(ctx, end)
 	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	r.Unsent--
 	err := send(ctx)
 	if !time.Now().Before(end) {
@@ -150,25 +156,51 @@ func (s *smoke) beat(ctx context.Context, i int, cutoff time.Time) error {
 	return nil
 }
 
+func waitDone(ctx context.Context, deadline time.Time, hasDeadline bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if hasDeadline && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 // One event loop services both schedules even when the external witness is slow.
 func (s *smoke) wait(ctx context.Context, ack <-chan int, version int) error {
+	deadline, hasDeadline := ctx.Deadline()
 	for {
+		if err := waitDone(ctx, deadline, hasDeadline); err != nil {
+			return err
+		}
 		i := s.nextBeat()
-		timer := time.NewTimer(time.Until(s.due[i]))
+		var timer *time.Timer
+		var beat <-chan time.Time
+		if !hasDeadline || s.due[i].Before(deadline) {
+			timer = time.NewTimer(time.Until(s.due[i]))
+			beat = timer.C
+		}
 		select {
 		case <-ctx.Done():
-			timer.Stop()
+			if timer != nil {
+				timer.Stop()
+			}
 			return ctx.Err()
 		case v, ok := <-ack:
-			timer.Stop()
+			if timer != nil {
+				timer.Stop()
+			}
 			if !ok {
 				return client.ErrTransport
 			}
 			if v != version {
 				return client.ErrMismatch
 			}
-			return ctx.Err()
-		case <-timer.C:
+			return waitDone(ctx, deadline, hasDeadline)
+		case <-beat:
+			if err := waitDone(ctx, deadline, hasDeadline); err != nil {
+				return err
+			}
 			if err := s.beat(ctx, i, time.Time{}); err != nil {
 				return err
 			}
