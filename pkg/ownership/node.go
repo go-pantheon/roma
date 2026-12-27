@@ -165,7 +165,7 @@ func (n *boot) create(ctx context.Context, grant *clientv3.LeaseGrantResponse) e
 		return ErrFenced
 	}
 	if !tx.Succeeded && n.slot != "" {
-		return n.rejectSlotCreate(tx, grant.GetRevision())
+		return n.rejectSlotCreate(ctx, tx, grant.GetRevision())
 	}
 	if !tx.Succeeded || (n.slot != "" && (tx.Header.GetRevision() <= 0 || !ValidPuts(tx, 1))) || !n.Valid() {
 		return ErrFenced
@@ -174,7 +174,7 @@ func (n *boot) create(ctx context.Context, grant *clientv3.LeaseGrantResponse) e
 	return nil
 }
 
-func (n *boot) rejectSlotCreate(tx *clientv3.TxnResponse, grantRevision int64) error {
+func (n *boot) rejectSlotCreate(ctx context.Context, tx *clientv3.TxnResponse, grantRevision int64) error {
 	if !n.Valid() {
 		return ErrFenced
 	}
@@ -182,7 +182,14 @@ func (n *boot) rejectSlotCreate(tx *clientv3.TxnResponse, grantRevision int64) e
 	if !ok {
 		return ErrFenced
 	}
+	if err := ctx.Err(); err != nil {
+		return errors.Join(ErrFenced, err)
+	}
+	// Revoke has its own deadline. Startup may expire while it completes.
 	if err := n.revokeLease(n.lease); err != nil {
+		return errors.Join(ErrFenced, err)
+	}
+	if err := ctx.Err(); err != nil {
 		return errors.Join(ErrFenced, err)
 	}
 	if occupied {

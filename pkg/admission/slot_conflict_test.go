@@ -38,6 +38,8 @@ type slotConflictRPC struct {
 	grantRevision int64
 	reply         func(*pb.TxnResponse)
 	txnErr        error
+	txnDelay      time.Duration
+	revokeDelay   time.Duration
 }
 
 func newSlotConflictRPC(t *testing.T) *slotConflictRPC {
@@ -68,6 +70,7 @@ func (r *slotConflictRPC) Txn(ctx context.Context, req *pb.TxnRequest, _ ...grpc
 		return nil, r.txnErr
 	}
 	res, err := r.registryStore.Txn(ctx, req)
+	time.Sleep(r.txnDelay) // A completed transaction can arrive after the caller's deadline.
 	if r.txnErr != nil {
 		return nil, r.txnErr
 	}
@@ -101,6 +104,10 @@ func (r *slotConflictRPC) TimeToLive(ctx context.Context, id clientv3.LeaseID, o
 
 func (r *slotConflictRPC) LeaseRevoke(ctx context.Context, req *pb.LeaseRevokeRequest, opts ...grpc.CallOption) (*pb.LeaseRevokeResponse, error) {
 	r.calls = append(r.calls, "revoke")
+	time.Sleep(r.revokeDelay)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return r.registryStore.LeaseRevoke(ctx, req, opts...)
 }
 
@@ -321,6 +328,40 @@ func TestSlotConflictRPCFailure(t *testing.T) {
 			r.occupy(activeRoom)
 			r.txnErr = tc.send
 			r.rejected(t, false, tc.want)
+		})
+	}
+}
+
+func TestSlotConflictDeadline(t *testing.T) {
+	t.Parallel()
+	const timely = 3500 * time.Millisecond
+	cleanup := []string{"ttl", "revoke"}
+	for _, tc := range []struct {
+		name                  string
+		txnDelay, revokeDelay time.Duration
+		txnErr, revokeErr     error
+		occupied              bool
+		cause                 error
+		calls                 []string
+	}{
+		{name: "late_reply", txnDelay: 5 * time.Second, cause: context.DeadlineExceeded},
+		{name: "timely", txnDelay: timely, occupied: true, calls: cleanup},
+		{name: "late_cleanup", txnDelay: timely, revokeDelay: time.Second, cause: context.DeadlineExceeded, calls: cleanup},
+		{name: "late_revoke_denied", txnDelay: timely, revokeDelay: time.Second,
+			revokeErr: rpctypes.ErrGRPCPermissionDenied, cause: rpctypes.ErrPermissionDenied, calls: cleanup},
+		{name: "late_rpc_error", txnDelay: 5 * time.Second, txnErr: rpctypes.ErrGRPCNoLeader, cause: rpctypes.ErrNoLeader},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				r := newSlotConflictRPC(t)
+				r.occupy(activeRoom)
+				r.txnDelay, r.revokeDelay = tc.txnDelay, tc.revokeDelay
+				r.txnErr, r.revokeErr = tc.txnErr, tc.revokeErr
+				start := time.Now()
+				r.rejected(t, tc.occupied, tc.cause, tc.calls...)
+				require.Equal(t, tc.txnDelay+tc.revokeDelay, time.Since(start))
+			})
 		})
 	}
 }
