@@ -113,19 +113,12 @@ func (uc *RoomUseCase) Detail(ctx context.Context, id int64) (space.State, error
 	if err != nil {
 		return space.State{}, err
 	}
-	s, err := uc.runtime.Load(ctx, b.a)
+	s, err := uc.runtime.LoadDetail(ctx, b.a, uid)
 	if err != nil {
 		return space.State{}, err
 	}
 	if s.Closed {
 		return space.State{}, space.ErrMissing
-	}
-	if uid != s.Owner {
-		s.Invitees = nil
-		s.Requests = nil
-	}
-	if !s.Has(uid) {
-		s.Members = nil
 	}
 	return s, nil
 }

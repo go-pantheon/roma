@@ -123,16 +123,14 @@ func (s *mapShared) get(key int64) *Worker {
 	return nil
 }
 
-func (s *mapShared) loadAndStore(key int64, value *Worker) (old *Worker) {
-	if val, ok := s.workers.LoadOrStore(key, value); ok {
-		old = val.(*Worker)
-
-		s.workers.Store(key, value)
-	} else {
+func (s *mapShared) loadAndStore(key int64, value *Worker) *Worker {
+	prev, loaded := s.workers.Swap(key, value)
+	if !loaded {
 		s.count.Add(1)
+		return nil
 	}
 
-	return old
+	return prev.(*Worker)
 }
 
 func (s *mapShared) delete(key int64) {

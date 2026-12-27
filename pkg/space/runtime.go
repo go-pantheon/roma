@@ -76,6 +76,17 @@ func (s State) clone() State {
 	return s
 }
 
+func (s State) projectDetail(uid int64) State {
+	if uid != s.Owner {
+		s.Invitees = nil
+		s.Requests = nil
+	}
+	if !s.Has(uid) {
+		s.Members = nil
+	}
+	return s
+}
+
 func (r *Runtime) Valid(a *Activation) bool {
 	return a != nil && !a.retired.Load() && r.store.Valid(a.token)
 }
@@ -351,6 +362,19 @@ func (a *Activation) admitRead() bool {
 }
 
 func (r *Runtime) Load(ctx context.Context, a *Activation) (State, error) {
+	return r.load(ctx, a, 0)
+}
+
+// LoadDetail projects a room detail snapshot for uid before cloning slices.
+// It is intended only for Detail reads after caller identity and binding are verified.
+func (r *Runtime) LoadDetail(ctx context.Context, a *Activation, uid int64) (State, error) {
+	if uid <= 0 {
+		return State{}, ErrInvalid
+	}
+	return r.load(ctx, a, uid)
+}
+
+func (r *Runtime) load(ctx context.Context, a *Activation, uid int64) (State, error) {
 	if a == nil {
 		return State{}, ownership.ErrFenced
 	}
@@ -370,7 +394,11 @@ func (r *Runtime) Load(ctx context.Context, a *Activation) (State, error) {
 		if a.state.Version == 0 {
 			return ErrMissing
 		}
-		out = a.state.clone()
+		s := a.state
+		if uid > 0 {
+			s = s.projectDetail(uid)
+		}
+		out = s.clone()
 		return nil
 	})
 	return out, err
