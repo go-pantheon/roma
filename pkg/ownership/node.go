@@ -306,13 +306,16 @@ func Observe(node Node, source string, healthy bool) {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.retired {
+	n.observeLocked(source, healthy, time.Now())
+}
+
+func (n *boot) observeLocked(source string, healthy bool, now time.Time) {
+	if n.retired || source == "" {
 		return
 	}
 	if n.probes == nil {
 		n.probes = make(map[string]observation)
 	}
-	now := time.Now()
 	p := n.probes[source]
 	if healthy {
 		p.failingSince = time.Time{}
@@ -321,6 +324,27 @@ func Observe(node Node, source string, healthy bool) {
 	}
 	p.at = now
 	n.probes[source] = p
+}
+
+func (n *boot) clearProbeFailuresLocked(votes map[string]bool) {
+	for source, sample := range n.probes {
+		if _, present := votes[source]; !present && !sample.failingSince.IsZero() {
+			delete(n.probes, source)
+		}
+	}
+}
+
+func (n *boot) applyProbeVotes(votes map[string]bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.retired {
+		return
+	}
+	now := time.Now()
+	n.clearProbeFailuresLocked(votes)
+	for source, healthy := range votes {
+		n.observeLocked(source, healthy, now)
+	}
 }
 
 func (n *boot) eligible() bool {

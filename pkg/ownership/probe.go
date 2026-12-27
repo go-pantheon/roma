@@ -112,28 +112,17 @@ func (r *probeRound) consume(n *boot, rows []*mvccpb.KeyValue, leases map[int64]
 		}
 		votes[source] = votes[source] || string(row.Value) == n.id
 	}
-	// Apply vetoes before failures. A missed round breaks the streak even
-	// if the last sample is still within Observe's freshness window.
-	n.clearProbeFailures(votes)
-	for source, healthy := range votes {
-		if healthy {
-			Observe(n, source, true)
-		}
-	}
-	for source, healthy := range votes {
-		if !healthy {
-			Observe(n, source, false)
-		}
-	}
+	// Clear absent failures and apply the whole round under one lock so
+	// eligible() never observes a half-applied round.
+	n.applyProbeVotes(votes)
 	return len(votes) != 0
 }
 
 func (n *boot) clearProbeFailures(votes map[string]bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	for source, sample := range n.probes {
-		if _, present := votes[source]; !present && !sample.failingSince.IsZero() {
-			delete(n.probes, source)
-		}
+	if n.retired {
+		return
 	}
+	n.clearProbeFailuresLocked(votes)
 }

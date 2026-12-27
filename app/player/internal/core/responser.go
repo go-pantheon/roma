@@ -23,8 +23,6 @@ func SendFunc(stream intrav1.TunnelService_TunnelServer, p xnet.TunnelMessage) e
 		return errors.New("intrav1.TunnelResponse proto type conversion failed")
 	}
 
-	defer handler.PutPlayerTunnelResponse(msg)
-
 	if err := stream.Send(msg); err != nil {
 		return errors.Wrapf(err, "intrav1.TunnelResponse send failed")
 	}

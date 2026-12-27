@@ -220,13 +220,14 @@ func (s *roomStream) reject(in *intrav1.TunnelRequest, reason string) error {
 	if err != nil {
 		return err
 	}
-	defer handler.PutRoomTunnelResponse(resp)
 	resp.ConnId = in.ConnId
 	resp.Envelope = ownership.Reply(in.Envelope)
 	if !s.binding.Valid() {
+		handler.PutRoomTunnelResponse(resp)
 		return status.Error(codes.Unavailable, "room binding lost")
 	}
 	if now := time.Now().UnixMilli(); now >= in.Envelope.DeadlineMs || s.deadline != 0 && now >= s.deadline {
+		handler.PutRoomTunnelResponse(resp)
 		return status.Error(codes.DeadlineExceeded, "expired room command")
 	}
 	return s.Send(resp)
