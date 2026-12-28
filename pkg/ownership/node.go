@@ -263,13 +263,22 @@ func (n *boot) Alive(ctx context.Context, id string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, rpcLimit)
 	defer cancel()
 	// Default Get is linearizable. Never use a watch cache to declare absence.
-	r, err := n.client.Get(ctx, n.prefix+id)
+	c := n.client
+	r, err := c.Get(ctx, n.prefix+id)
 	if err != nil {
 		return false, err
 	}
 	if r == nil || r.Header.GetClusterId() != n.cluster || !n.Valid() {
 		n.Retire()
 		return false, ErrFenced
+	}
+	if n.slot != "" && id != n.id && len(r.Kvs) == 0 {
+		// Only a complete, current absence permits takeover.
+		rev := r.Header.GetRevision()
+		if r.Count != 0 || r.More || rev <= 0 || rev < n.revision || !n.sameTarget(c) {
+			return false, ErrFenced
+		}
+		return false, ctx.Err()
 	}
 	if id == n.id && (len(r.Kvs) != 1 || r.Kvs[0].GetLease() != int64(n.lease) ||
 		n.slot != "" && (string(r.Kvs[0].Key) != n.prefix+n.id || string(r.Kvs[0].Value) != n.id ||
