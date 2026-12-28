@@ -13,6 +13,15 @@ var (
 	ErrStopped = errors.New("entity group stopped")
 )
 
+// Address identifies a server-side queue within a scope and business kind.
+// Use concrete scope and key types with stable equality, never NaNs or
+// interfaces containing non-comparable values.
+type Address[S, K comparable] struct {
+	Scope S
+	Kind  string
+	Key   K
+}
+
 type Group[K comparable] struct {
 	mu          sync.Mutex
 	active      map[K]*queue

@@ -154,9 +154,9 @@ func TestReadActorRejection(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	r := NewRuntime(&memory{value: New(42, 1, 4, 1)}, func(_ int64, err error) { t.Error(err) })
-	r.group = actor.New[int64](1, 1)
+	r.group = actor.New[address](1, 1)
 	a := mustBind(t, r, 42)
-	err := r.group.Do(ctx, a.id, func() error {
+	err := r.group.Do(ctx, roomAddress(a.id), func() error {
 		_, err := r.Load(ctx, a)
 		return err
 	})

@@ -20,7 +20,14 @@ const (
 	idleDelay             = 30 * time.Second
 	maxActive             = 4096
 	actorDepth            = 64
+	spaceScope            = "space"
 )
+
+type address = actor.Address[string, int64]
+
+func roomAddress(id int64) address {
+	return address{Scope: spaceScope, Kind: "room", Key: id}
+}
 
 // ErrReadBusy means a detail read was refused before entering the actor.
 var ErrReadBusy = errors.New("room read limit reached")
@@ -37,7 +44,7 @@ type Store interface {
 
 type Runtime struct {
 	store     Store
-	group     *actor.Group[int64]
+	group     *actor.Group[address]
 	report    func(int64, error)
 	cold      chan struct{}
 	mu        sync.Mutex
@@ -65,7 +72,7 @@ type Activation struct {
 func (a *Activation) Token() ownership.Token { return a.token }
 
 func NewRuntime(store Store, report func(int64, error)) *Runtime {
-	return &Runtime{store: store, group: actor.New[int64](maxActive, actorDepth), report: report,
+	return &Runtime{store: store, group: actor.New[address](maxActive, actorDepth), report: report,
 		cold: make(chan struct{}, 64), active: make(map[int64]*Activation)}
 }
 
@@ -96,7 +103,7 @@ func (r *Runtime) Bind(ctx context.Context, id int64, create bool) (*Activation,
 		return nil, ErrInvalid
 	}
 	var a *Activation
-	err := r.do(ctx, id, func() error {
+	err := r.do(ctx, roomAddress(id), func() error {
 		r.mu.Lock()
 		a = r.active[id]
 		r.mu.Unlock()
@@ -181,7 +188,7 @@ func (r *Runtime) Unbind(a *Activation) {
 func (r *Runtime) startIdle(a *Activation) {
 	var timer *time.Timer
 	timer = time.AfterFunc(idleDelay, func() {
-		err := r.do(context.Background(), a.id, func() error {
+		err := r.do(context.Background(), roomAddress(a.id), func() error {
 			r.mu.Lock()
 			current := a.idle == timer && a.refs == 0 && r.active[a.id] == a
 			r.mu.Unlock()
@@ -268,7 +275,7 @@ type checkpoint struct{ timer *time.Timer }
 
 func (r *Runtime) checkpoint(a *Activation, p *checkpoint) {
 	for {
-		err := r.do(context.Background(), a.id, func() error {
+		err := r.do(context.Background(), roomAddress(a.id), func() error {
 			if a.pending != p {
 				return nil
 			}
@@ -292,7 +299,7 @@ func (r *Runtime) run(ctx context.Context, a *Activation, fn func() error) error
 	if a == nil {
 		return ownership.ErrFenced
 	}
-	return r.do(ctx, a.id, func() error {
+	return r.do(ctx, roomAddress(a.id), func() error {
 		if !r.Valid(a) {
 			return ownership.ErrFenced
 		}
@@ -334,7 +341,7 @@ func (r *Runtime) project(ctx context.Context, a *Activation) {
 
 func (r *Runtime) repair(a *Activation) {
 	for {
-		err := r.do(context.Background(), a.id, func() error {
+		err := r.do(context.Background(), roomAddress(a.id), func() error {
 			if !r.Valid(a) || a.state.Closed {
 				return nil
 			}
@@ -471,8 +478,8 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	return result
 }
 
-func (r *Runtime) do(ctx context.Context, id int64, fn func() error) error {
-	return r.group.Do(ctx, id, func() error {
+func (r *Runtime) do(ctx context.Context, addr address, fn func() error) error {
+	return r.group.Do(ctx, addr, func() error {
 		r.running.Add(1)
 		defer r.running.Add(-1)
 		defer r.completed.Add(1)
@@ -485,12 +492,13 @@ func (r *Runtime) List(ctx context.Context, uid int64, fn func() error) error {
 	if uid <= 0 {
 		return ErrInvalid
 	}
-	return r.do(ctx, -uid, fn)
+	return r.do(ctx, address{Scope: spaceScope, Kind: "directory", Key: uid}, fn)
 }
 
 // Probe the same admission path when idle. With work in flight require a
 // completed callback before reporting progress to the lease watchdog.
 func (r *Runtime) Watch(ctx context.Context, node ownership.Node) {
+	probe := address{Scope: spaceScope, Kind: "watchdog", Key: 1}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	var previous uint64
@@ -502,7 +510,7 @@ func (r *Runtime) Watch(ctx context.Context, node ownership.Node) {
 			if !node.Valid() {
 				return
 			}
-			err := r.group.Do(ctx, 0, func() error {
+			err := r.group.Do(ctx, probe, func() error {
 				n := r.completed.Load()
 				if r.running.Load() == 0 || n != previous {
 					ownership.Progress(node)

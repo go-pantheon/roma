@@ -143,7 +143,7 @@ func (m *Manager) load(ctx context.Context, id int64, r Responsive, create bool)
 	if err != nil {
 		return nil, err
 	}
-	w := &Worker{mgr: m, p: p, referer: xcontext.GateReferer(ctx), events: make(chan job, constants.WorkerEventSize), stop: make(chan struct{}), done: make(chan struct{})}
+	w := &Worker{mgr: m, p: p, events: make(chan job, constants.WorkerEventSize), stop: make(chan struct{}), done: make(chan struct{})}
 	err = xsync.Run(func() error {
 		if !p.Valid() {
 			return ownership.ErrFenced

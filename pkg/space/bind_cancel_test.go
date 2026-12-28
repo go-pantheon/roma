@@ -73,7 +73,7 @@ func snapshotRuntimeSlot(r *Runtime) (a *Activation, activeCount, refs int, hasI
 func activationHasRepair(t *testing.T, r *Runtime, a *Activation) bool {
 	t.Helper()
 	var hasRepair bool
-	err := r.group.Do(t.Context(), a.id, func() error {
+	err := r.group.Do(t.Context(), roomAddress(a.id), func() error {
 		hasRepair = a.repair != nil
 		return nil
 	})

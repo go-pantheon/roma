@@ -13,6 +13,71 @@ import (
 	"github.com/go-pantheon/roma/pkg/ownership"
 )
 
+func TestRoomAndDirectoryAddresses(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	m := new(memory)
+	r := NewRuntime(m, func(_ int64, err error) { t.Error(err) })
+	r.group = actor.New[address](3, 1)
+	a := mustBind(t, r, 42)
+	err := r.run(ctx, a, func() error {
+		room := address{Scope: "space", Kind: "room", Key: 42}
+		if err := r.group.Do(ctx, room, func() error { return nil }); !errors.Is(err, actor.ErrBusy) {
+			t.Fatalf("room did not occupy its ID: %v", err)
+		}
+		if _, err := r.Bind(ctx, 42, false); !errors.Is(err, actor.ErrBusy) {
+			t.Fatalf("same room admitted: %v", err)
+		}
+		return r.List(ctx, 42, func() error {
+			dir := address{Scope: "space", Kind: "directory", Key: 42}
+			if err := r.group.Do(ctx, dir, func() error { return nil }); !errors.Is(err, actor.ErrBusy) {
+				t.Fatalf("directory did not occupy its UID: %v", err)
+			}
+			return nil
+		})
+	})
+	if err != nil || m.value.ID != 42 || len(r.active) != 1 || r.active[42] != a || r.completed.Load() != 3 {
+		t.Fatal(err, m.value.ID, len(r.active), r.completed.Load())
+	}
+	if err := r.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type watchNode struct {
+	ownership.Node
+	ticks int
+}
+
+func (n *watchNode) Valid() bool {
+	n.ticks++
+	return true
+}
+
+func TestWatchUsesProbeWithoutCountingWork(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		r := NewRuntime(nil, nil)
+		node := new(watchNode)
+		probe := address{Scope: "space", Kind: "watchdog", Key: 1}
+		err := r.group.Do(ctx, probe, func() error {
+			go r.Watch(ctx, node)
+			time.Sleep(2500 * time.Millisecond)
+			synctest.Wait()
+			if node.ticks != 1 {
+				t.Fatalf("watch did not queue behind probe: %d ticks", node.ticks)
+			}
+			return nil
+		})
+		synctest.Wait()
+		if err != nil || node.ticks != 2 || r.running.Load() != 0 || r.completed.Load() != 0 {
+			t.Fatalf("probe error = %v, ticks = %d, running = %d, completed = %d", err, node.ticks, r.running.Load(), r.completed.Load())
+		}
+	})
+}
+
 func TestCheckpointAndRecovery(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -118,7 +183,7 @@ func TestStopStartsCheckpointBudgetAfterDrain(t *testing.T) {
 		r := NewRuntime(store, func(int64, error) {})
 		running := make(chan error, 1)
 		go func() {
-			running <- r.group.Do(t.Context(), 1, func() error {
+			running <- r.group.Do(t.Context(), roomAddress(1), func() error {
 				time.Sleep(drainTime)
 				return nil
 			})
@@ -126,7 +191,7 @@ func TestStopStartsCheckpointBudgetAfterDrain(t *testing.T) {
 		synctest.Wait()
 		queued := make(chan error, 1)
 		go func() {
-			queued <- r.group.Do(t.Context(), 1, func() error {
+			queued <- r.group.Do(t.Context(), roomAddress(1), func() error {
 				for id := int64(1); id <= 6; id++ {
 					a := &Activation{id: id}
 					r.active[id] = a
@@ -305,7 +370,7 @@ func TestIdleReleaseAndStaleCallback(t *testing.T) {
 			t.Fatal(err)
 		}
 		var timer *checkpoint
-		if err := r.group.Do(ctx, 42, func() error { timer = first.pending; return nil }); err != nil {
+		if err := r.group.Do(ctx, roomAddress(42), func() error { timer = first.pending; return nil }); err != nil {
 			t.Fatal(err)
 		}
 		r.Unbind(first)
@@ -416,7 +481,7 @@ func TestLostLeaseRejectsQueuedCloseAndDrain(t *testing.T) {
 		}
 		resume := make(chan struct{})
 		running := make(chan error, 1)
-		go func() { running <- r.group.Do(ctx, 42, func() error { <-resume; return nil }) }()
+		go func() { running <- r.group.Do(ctx, roomAddress(42), func() error { <-resume; return nil }) }()
 		synctest.Wait()
 		queued := make(chan error, 1)
 		go func() { _, err := r.Execute(ctx, a, Command{ID: 42, Actor: 1, Action: Close}, 3); queued <- err }()

@@ -204,7 +204,7 @@ func TestLoadDetailInvalidUIDRejectedBeforeEnqueue(t *testing.T) {
 		defer release()
 		blocked := make(chan error, 1)
 		go func() {
-			blocked <- r.group.Do(ctx, a.id, func() error {
+			blocked <- r.group.Do(ctx, roomAddress(a.id), func() error {
 				<-hold
 				return nil
 			})
@@ -263,7 +263,7 @@ func TestLoadDetailCancellation(t *testing.T) {
 		defer release()
 		blocker := make(chan error, 1)
 		go func() {
-			blocker <- r.group.Do(ctx, a.id, func() error {
+			blocker <- r.group.Do(ctx, roomAddress(a.id), func() error {
 				<-hold
 				return nil
 			})

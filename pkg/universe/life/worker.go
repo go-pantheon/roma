@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/fabrica-util/xsync"
 	"github.com/go-pantheon/roma/pkg/ownership"
@@ -23,7 +24,6 @@ type Worker struct {
 	mgr        *Manager
 	p          Persistent
 	window     ownership.Window
-	referer    string
 	events     chan job
 	stop, done chan struct{}
 	err        error
@@ -38,13 +38,25 @@ type Worker struct {
 }
 
 type Session struct {
-	w      *Worker
-	ctx    context.Context
-	reply  Responsive
-	closed chan struct{}
+	w       *Worker
+	ctx     context.Context
+	reply   Responsive
+	referer string
+	closed  chan struct{}
 }
 
-func (w *Worker) Referer() string              { return w.referer }
+// Referer reports the current gate connection referer, or empty when detached.
+// It describes the active session only and must not be used for replies or authorization.
+func (w *Worker) Referer() string {
+	w.mu.Lock()
+	s := w.session
+	w.mu.Unlock()
+	if s == nil {
+		return ""
+	}
+	return s.referer
+}
+
 func (w *Worker) ID() int64                    { return w.p.ID() }
 func (w *Worker) WaitStopped() <-chan struct{} { return w.done }
 func (s *Session) Done() <-chan struct{}       { return s.closed }
@@ -70,7 +82,7 @@ func (w *Worker) attach(ctx context.Context, r Responsive) (*Session, error) {
 	if w.session != nil {
 		close(w.session.closed)
 	}
-	s := &Session{w: w, ctx: context.WithoutCancel(ctx), reply: r, closed: make(chan struct{})}
+	s := &Session{w: w, ctx: context.WithoutCancel(ctx), reply: r, referer: xcontext.GateReferer(ctx), closed: make(chan struct{})}
 	w.session = s
 	w.idleUntil = time.Time{}
 	return s, nil

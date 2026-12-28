@@ -33,7 +33,7 @@ func TestWorkMap_Basic(t *testing.T) {
 				for j := range iterations {
 					key := int64(base*iterations + j)
 					referer := fmt.Sprintf("referer-%d", key)
-					m.Set(key, &Worker{referer: referer})
+					m.Set(key, &Worker{session: &Session{referer: referer}})
 
 					val := m.Get(key)
 					require.NotNil(t, val)
@@ -84,7 +84,7 @@ func TestWorkMap_Concurrent(t *testing.T) {
 		for i := range count {
 			go func(i int64) {
 				defer wg.Done()
-				m.Set(i, &Worker{referer: fmt.Sprintf("referer-%d", i)})
+				m.Set(i, &Worker{session: &Session{referer: fmt.Sprintf("referer-%d", i)}})
 			}(int64(i))
 		}
 
@@ -131,7 +131,7 @@ func TestWorkMap_BatchOperations(t *testing.T) {
 				defer wg.Done()
 
 				for j := range batchSize {
-					m.Set(int64(base*batchSize+j), &Worker{referer: fmt.Sprintf("referer-%d", int64(base*batchSize+j))})
+					m.Set(int64(base*batchSize+j), &Worker{session: &Session{referer: fmt.Sprintf("referer-%d", int64(base*batchSize+j))}})
 				}
 			}(i)
 		}
@@ -195,7 +195,7 @@ func BenchmarkWorkMap_Set(b *testing.B) {
 
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			m.Set(rand.Int63(), &Worker{referer: fmt.Sprintf("referer-%d", rand.Int63())})
+			m.Set(rand.Int63(), &Worker{session: &Session{referer: fmt.Sprintf("referer-%d", rand.Int63())}})
 		}
 	})
 }
@@ -204,7 +204,7 @@ func BenchmarkWorkMap_Get(b *testing.B) {
 	m := NewWorkerMap()
 
 	for i := range 1000 {
-		m.Set(int64(i), &Worker{referer: fmt.Sprintf("referer-%d", i)})
+		m.Set(int64(i), &Worker{session: &Session{referer: fmt.Sprintf("referer-%d", i)}})
 	}
 
 	b.RunParallel(func(pb *testing.PB) {
@@ -226,7 +226,7 @@ func BenchmarkWorkMap_HeavyLoad(b *testing.B) {
 
 				switch rand.Intn(3) {
 				case 0:
-					m.Set(key, &Worker{referer: fmt.Sprintf("referer-%d", key)})
+					m.Set(key, &Worker{session: &Session{referer: fmt.Sprintf("referer-%d", key)}})
 				case 1:
 					m.Get(key)
 				case 2:
@@ -248,7 +248,7 @@ func BenchmarkWorkMap_DifferentShardSizes(b *testing.B) {
 			b.RunParallel(func(pb *testing.PB) {
 				for pb.Next() {
 					key := rand.Int63()
-					m.Set(key, &Worker{referer: fmt.Sprintf("referer-%d", key)})
+					m.Set(key, &Worker{session: &Session{referer: fmt.Sprintf("referer-%d", key)}})
 					m.Get(key)
 				}
 			})

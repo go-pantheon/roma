@@ -85,38 +85,45 @@ func (c *RouteTableCache) get(ctx context.Context, uid int64, color string) (str
 	return endpoint, nil
 }
 
-// batchGet retrieves endpoint list for multiple uids with given color
+// batchGet resolves the full multicast list in one read, independent of the Push cache.
 func (c *RouteTableCache) batchGet(ctx context.Context, uids []int64, color string) (map[string][]int64, error) {
-	ret := make(map[string][]int64)
-	uncacheableUids := make([]int64, 0, len(uids))
-
-	for _, uid := range uids {
-		key := c.buildCacheKey(uid, color)
-
-		if value, exists := c.cache.Load(key); exists {
-			entry := value.(*CacheEntry)
-			if !entry.IsExpired() {
-				ret[entry.Value] = append(ret[entry.Value], uid)
-				continue
-			}
-
-			c.cache.Delete(key)
-		}
-
-		uncacheableUids = append(uncacheableUids, uid)
+	if len(uids) == 0 {
+		return nil, errors.New("empty multicast recipient list")
 	}
 
-	uncacheableEndpoints, err := c.routeTable.BatchGet(ctx, color, uncacheableUids)
+	seen := make(map[int64]struct{}, len(uids))
+	for _, uid := range uids {
+		if uid <= 0 {
+			return nil, errors.New("invalid multicast uid")
+		}
+		if _, ok := seen[uid]; ok {
+			return nil, errors.New("duplicate multicast uid")
+		}
+		seen[uid] = struct{}{}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	endpoints, err := c.routeTable.BatchGet(ctx, color, uids)
 	if err != nil {
 		return nil, errors.WithMessage(err, "failed to get route from table")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(endpoints) != len(uids) {
+		return nil, errors.New("unexpected multicast route count")
+	}
 
-	for i, endpoint := range uncacheableEndpoints {
-		if endpoint == "" {
-			continue
+	ret := make(map[string][]int64)
+	for i, endpoint := range endpoints {
+		if endpoint != "" {
+			ret[endpoint] = append(ret[endpoint], uids[i])
 		}
-
-		ret[endpoint] = append(ret[endpoint], uncacheableUids[i])
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	return ret, nil
