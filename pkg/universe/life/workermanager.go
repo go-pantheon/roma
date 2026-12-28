@@ -104,15 +104,32 @@ func (m *Manager) worker(ctx context.Context, id int64, r Responsive, create boo
 	if id <= 0 {
 		return nil, ownership.ErrMissing
 	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		w, retry, err := m.admitWorker(ctx, id, r, create)
+		if !retry {
+			return w, err
+		}
+	}
+}
+
+type canceledBeforeLoad struct{}
+
+// Release the read lock between attempts so Stop can take its snapshot.
+func (m *Manager) admitWorker(ctx context.Context, id int64, r Responsive, create bool) (*Worker, bool, error) {
 	m.admission.RLock()
 	defer m.admission.RUnlock()
 	if !m.accepting() {
-		return nil, xerrors.ErrLifeStopped
+		return nil, false, xerrors.ErrLifeStopped
 	}
 	if !m.node.Valid() {
-		return nil, ownership.ErrFenced
+		return nil, false, ownership.ErrFenced
 	}
+	leader := false
 	v, err, _ := m.group.Do(strconv.FormatInt(id, 10), func() (any, error) {
+		leader = true
 		if w := m.workers.Get(id); w != nil {
 			return w, nil
 		}
@@ -122,20 +139,38 @@ func (m *Manager) worker(ctx context.Context, id int64, r Responsive, create boo
 		case <-m.closed:
 			return nil, xerrors.ErrLifeStopped
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return canceledBeforeLoad{}, ctx.Err()
+		}
+		if !m.accepting() {
+			return nil, xerrors.ErrLifeStopped
+		}
+		if !m.node.Valid() {
+			return nil, ownership.ErrFenced
 		}
 		activate, cancel := context.WithTimeout(ctx, constants.WorkerPersistTimeout)
 		defer cancel()
+		if err := ctx.Err(); err != nil {
+			return canceledBeforeLoad{}, err
+		}
 		w, err := m.load(activate, id, r, create)
 		if errors.Is(err, ownership.ErrUnknown) {
 			m.retire(err)
 		}
 		return w, err
 	})
-	if err != nil {
-		return nil, err
+	if !leader {
+		if _, skipped := v.(canceledBeforeLoad); skipped {
+			return nil, true, nil
+		}
+		// The loader still owns cleanup of a successful offline activation.
+		if err == nil {
+			err = ctx.Err()
+		}
 	}
-	return v.(*Worker), nil
+	if err != nil {
+		return nil, false, err
+	}
+	return v.(*Worker), false, nil
 }
 
 func (m *Manager) load(ctx context.Context, id int64, r Responsive, create bool) (*Worker, error) {

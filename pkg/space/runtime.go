@@ -238,6 +238,7 @@ func (a *Activation) cancelIdleLocked() {
 func (a *Activation) cancelCheckpoint() {
 	if a.pending != nil {
 		a.pending.timer.Stop()
+		a.pending.cancel()
 		a.pending = nil
 	}
 }
@@ -267,31 +268,47 @@ func (r *Runtime) stage(a *Activation, s State) {
 	}
 	a.deadline = time.Now().Add(checkpointDelay)
 	pending := new(checkpoint)
+	pending.wake, pending.cancel = context.WithCancel(context.Background())
 	a.pending = pending
 	pending.timer = time.AfterFunc(checkpointDelay, func() { r.checkpoint(a, pending) })
 }
 
-type checkpoint struct{ timer *time.Timer }
+type checkpoint struct {
+	timer  *time.Timer
+	wake   context.Context
+	cancel context.CancelFunc
+}
 
 func (r *Runtime) checkpoint(a *Activation, p *checkpoint) {
 	for {
-		err := r.do(context.Background(), roomAddress(a.id), func() error {
+		entered := false
+		err := r.do(p.wake, roomAddress(a.id), func() error {
+			entered = true
 			if a.pending != p {
 				return nil
 			}
+			// Commit cancels this wakeup before saving.
 			return r.commit(context.Background(), a, a.state)
 		})
-		if !errors.Is(err, actor.ErrBusy) {
-			if err != nil && !errors.Is(err, actor.ErrStopped) {
-				r.report(a.id, err)
-			}
+		if err == nil {
+			return
+		}
+		if !entered && (errors.Is(err, actor.ErrStopped) || errors.Is(err, p.wake.Err())) {
+			return
+		}
+		if entered || !errors.Is(err, actor.ErrBusy) {
+			r.report(a.id, err)
 			return
 		}
 		if a.retired.Load() {
 			return
 		}
 		// An occupied queue also checks the deadline before each command.
-		time.Sleep(10 * time.Millisecond)
+		select {
+		case <-p.wake.Done():
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 }
 
