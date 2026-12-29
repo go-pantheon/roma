@@ -126,7 +126,9 @@ func TestPublicationReceipts(t *testing.T) {
 					require.ErrorIs(t, r.close(""), err)
 					p.assertCalls(t, "create", "publish")
 				}
-				require.Contains(t, p.store.rows, "/pantheon-local/pending/room")
+				p.store.locked(func() {
+					require.Contains(t, p.store.rows, "/pantheon-local/pending/room")
+				})
 			})
 		}
 	}
