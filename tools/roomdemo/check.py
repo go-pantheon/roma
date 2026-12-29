@@ -102,15 +102,27 @@ def check(package):
             raise RuntimeError(f"unexpected missing catalog behavior: {result}")
         print("unlock, upgrade, reload and missing catalog OK")
 
+        trial = Path(empty) / "trial"
+        shutil.copytree(package, trial)
+        heroes = trial / "catalog" / "HeroConstant.json"
+        for ids in ("99999", "1,1"):
+            heroes.write_text('{"ID":1,"Hero":[' + ids + ']}', encoding="utf-8")
+            result = invoke(trial / "roma-player", "--journey")
+            if (result.returncode != 1 or result.stdout or "HeroConstant" not in result.stderr or
+                    ids.split(",")[0] not in result.stderr or "panic:" in result.stderr):
+                raise RuntimeError(f"invalid initial hero accepted: {result}")
+        shutil.copyfile(package / "catalog" / heroes.name, heroes)
+        print("invalid starting heroes rejected before READY, catalog restored")
+
         for flags in (("--idle",), ("--room", "72")):
             result = invoke(*launcher, "--player", *flags)
             if result.returncode != 2 or result.stdout:
                 raise RuntimeError(f"conflicting modes accepted: {result}")
-        for _ in range(2):
-            result = invoke(*launcher, "--player")
+        for root in (trial, package):
+            result = invoke(sys.executable, "-I", root / "run.py", "--player")
             if result.stdout.count("连续心跳成功（2 次）") != 2:
                 raise RuntimeError(f"heartbeat before or after reload missing: {result}")
-            for marker in ("初始道具 3 余额 10", "超差拒绝后正常心跳成功", "重载昵称 Nova17",
+            for marker in ("初建英雄 1", "重载英雄 1", "初始道具 3 余额 10", "超差拒绝后正常心跳成功", "重载昵称 Nova17",
                            "重载后核对偏移 +30 分钟", "调时归零", "两次登录均已保存并释放"):
                 if marker not in result.stdout:
                     raise RuntimeError(f"missing player journey step {marker}: {result}")

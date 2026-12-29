@@ -2,6 +2,7 @@ package biz
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 
 	plunderdo "github.com/go-pantheon/roma/app/player/internal/app/plunder/gate/domain"
@@ -35,7 +36,7 @@ func (uc *StorageUseCase) onCreated(ctx core.Context) error {
 	prizes := gamedata.GetResourceConstantData().OnCreatedItemsItemPrizes
 	if prizes != nil {
 		if err := uc.do.Add(ctx, domain.WithItems(prizes.Items()...), domain.WithSilent(true)); err != nil {
-			uc.log.ErrorContext(ctx, "add on created items failed", "uid", ctx.UID(), "error", err)
+			return fmt.Errorf("grant initial items to player %d: %w", ctx.UID(), err)
 		}
 	}
 

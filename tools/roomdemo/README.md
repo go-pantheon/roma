@@ -1,4 +1,4 @@
-# Go Pantheon R25 · 本地演示与开发服务客户端
+# Go Pantheon R26 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -7,7 +7,7 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r25-darwin-arm64.tar.gz
+tar -xzf roomdemo-r26-darwin-arm64.tar.gz
 python3 roomdemo/run.py --inventory
 python3 roomdemo/run.py --admin
 python3 roomdemo/run.py --broadcast
@@ -152,9 +152,20 @@ PY
 
 第一段使用独立内存存档。演示程序签发临时票据，通过本机 TCP 连接 Janus 网关，再由 Player 隧道送至 Roma。保留 `catalog`，无需接入 Lares 或外部数据库。
 
-1. 玩家 17 登录，看到道具 3 初始余额 10。这里执行正式新玩家初始化。单独的 `--unlock` 从零准备材料，两个模式的起始余额不同。
+1. 玩家 17 登录，看到英雄 1 和道具 3 初始余额 10。这里执行正式新玩家初始化。单独的 `--unlock` 从零准备材料，两个模式的起始余额不同。
 2. 开发时间加快 30 分钟，查询应显示偏移后的时间。登录与心跳仍使用实际时间。连续两次正常心跳成功后，偏快 120 秒的请求应被拒绝，再发正常心跳应当成功。
-3. 改名为 Nova17 后断开。服务保存并释放，再由新管理器从同一存档重载。再次登录能读到新昵称，开发时间偏移仍为 30 分钟。连续心跳成功后调时归零，查询和心跳都应恢复到实际时间。服务重新保存并核对偏移。
+3. 改名为 Nova17 后断开。服务保存并释放，再由新管理器从同一存档重载。再次登录能读到英雄 1 和新昵称，开发时间偏移仍为 30 分钟。连续心跳成功后调时归零，查询和心跳都应恢复到实际时间。服务重新保存并核对偏移。
+
+可在解包目录旁运行下面的命令，观察初始英雄引用错误。只改临时副本。第一次应提示 `HeroConstant` 和 `99999` 并退出，玩家服务不会就绪。还原配置后重新运行，玩家 17 能正常建档和重载。若建档回调失败，管理器释放写权，允许在版本 0 重新创建。已有正式存档不会自动补发。
+
+```sh
+trial=$(mktemp -d)
+cp -R roomdemo "$trial/"
+printf '%s\n' '{"ID":1,"Hero":[99999]}' > "$trial/roomdemo/catalog/HeroConstant.json"
+python3 "$trial/roomdemo/run.py" --player
+cp roomdemo/catalog/HeroConstant.json "$trial/roomdemo/catalog/"
+python3 "$trial/roomdemo/run.py" --player
+```
 
 第二段使用另一份空存档，单独演示加载与服务发现。
 
@@ -191,7 +202,7 @@ PY
 在包含同版 Roma、Janus 源码和各自固定的三个 Fabrica 子模块的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器会将 Roma 的 `gen/gamedata/json` 数据表复制到发行包中。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r25-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r26-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

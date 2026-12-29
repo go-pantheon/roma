@@ -1,6 +1,7 @@
 package biz
 
 import (
+	"fmt"
 	"log/slog"
 	"slices"
 
@@ -37,10 +38,9 @@ type HeroUseCase struct {
 }
 
 func (uc *HeroUseCase) onCreated(ctx core.Context) error {
-	for _, d := range gamedata.GetHeroConstantData().HeroDataList {
+	for i, d := range gamedata.GetHeroConstantData().HeroDataList {
 		if _, err := uc.heroDo.UnlockHero(ctx, d); err != nil {
-			uc.log.ErrorContext(ctx, "unlock hero on created failed", "error", err)
-			continue
+			return fmt.Errorf("unlock initial hero at index %d for player %d: %w", i, ctx.UID(), err)
 		}
 
 		ctx.Changed(object.ModuleKey)
