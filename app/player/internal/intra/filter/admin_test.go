@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +14,11 @@ import (
 	"github.com/go-kratos/kratos/v3/middleware"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
+	gamedatabiz "github.com/go-pantheon/roma/app/player/internal/app/gamedata/admin/biz"
+	gamedataregistry "github.com/go-pantheon/roma/app/player/internal/app/gamedata/admin/registry"
+	gamedataservice "github.com/go-pantheon/roma/app/player/internal/app/gamedata/admin/service"
+	storageregistry "github.com/go-pantheon/roma/app/player/internal/app/storage/admin/registry"
+	storageservice "github.com/go-pantheon/roma/app/player/internal/app/storage/admin/service"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/admin/biz"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/admin/domain"
 	userregistry "github.com/go-pantheon/roma/app/player/internal/app/user/admin/registry"
@@ -22,13 +28,18 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/intra/filter"
 	"github.com/go-pantheon/roma/app/player/internal/server"
 	"github.com/go-pantheon/roma/app/player/internal/server/registry"
+	"github.com/go-pantheon/roma/gamedata"
+	climsg "github.com/go-pantheon/roma/gen/api/client/message"
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
+	gamedatav1 "github.com/go-pantheon/roma/gen/api/server/player/admin/gamedata/v1"
+	rechargev1 "github.com/go-pantheon/roma/gen/api/server/player/admin/recharge/v1"
 	storagev1 "github.com/go-pantheon/roma/gen/api/server/player/admin/storage/v1"
 	adminv1 "github.com/go-pantheon/roma/gen/api/server/player/admin/user/v1"
 	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/go-pantheon/roma/pkg/zerrors"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -76,8 +87,15 @@ func TestUserAdminRouting(t *testing.T) {
 	db := new(snapshots)
 	uc := biz.NewUserUseCase(mgr, domain.NewUserDomain(db, slog.Default()), slog.Default())
 	admin := userregistry.NewUserRegistrar(service.NewUserAdmin(slog.Default(), uc))
-	reg := &registry.AdminRegistrars{Rgs: []registry.Registrar{admin}}
+	gamedata.Load("../../../../../gen/gamedata/json")
+	logger := slog.Default()
+	catalog := gamedataservice.NewGamedataAdmin(logger, gamedatabiz.NewGamedataUseCase(mgr, logger))
+	storage := storageservice.NewStorageAdmin()
+	reg := &registry.AdminRegistrars{Rgs: []registry.Registrar{
+		admin, gamedataregistry.NewGamedataRegistrar(catalog), storageregistry.NewStorageRegistrar(storage),
+	}}
 	gate := admission.New(localNode{})
+	checkAdminHandlers(t, mgr)
 	checkHTTP(t, mgr, reg, gate)
 	checkGRPC(t, mgr, reg, gate)
 	require.EqualValues(t, 4, db.reads.Load())
@@ -89,7 +107,7 @@ func TestUserAdminRouting(t *testing.T) {
 			t.Error("write reached handler without ownership")
 			return nil, nil
 		})
-		_, err := write(ctx, &storagev1.AddItemRequest{Id: 17})
+		_, err := write(ctx, &climsg.CSUsePack{Id: 1})
 		var owned *ownership.OwnedError
 		require.ErrorAs(t, err, &owned)
 		require.Equal(t, "remote", owned.BootID)
@@ -103,6 +121,40 @@ func TestUserAdminRouting(t *testing.T) {
 	_, err := read(ctx, &adminv1.GetByIdRequest{Id: 17})
 	require.ErrorIs(t, err, zerrors.ErrProfileIllegal)
 	require.EqualValues(t, 2, loads.Load())
+}
+
+func checkAdminHandlers(t *testing.T, mgr *core.Manager) {
+	t.Helper()
+	for transport, wrap := range map[string]middleware.Middleware{
+		"gRPC": filter.NewGrpcFilter(mgr).Server(),
+		"HTTP": filter.NewHttpFilter(mgr).Server(),
+	} {
+		for _, req := range []any{
+			&adminv1.GetByIdRequest{}, &adminv1.UserListRequest{},
+			&gamedatav1.GetItemListRequest{}, &storagev1.AddItemRequest{},
+			&rechargev1.GetOrderListRequest{}, &rechargev1.GetOrderByIdRequest{},
+			&rechargev1.UpdateOrderAckStateByIdRequest{},
+		} {
+			calls := 0
+			handle := wrap(func(_ context.Context, got any) (any, error) {
+				calls++
+				return got, nil
+			})
+			for _, role := range []string{"", "1", "2"} {
+				ctx := xcontext.AppendToServerContext(t.Context(), xcontext.CtxStatus, role, xcontext.CtxOID, "17")
+				_, err := handle(ctx, req)
+				assert.Equalf(t, codes.PermissionDenied, status.Code(err), "%s %T role %q", transport, req, role)
+			}
+			assert.Zerof(t, calls, "%s %T", transport, req)
+			for _, role := range []string{"3", "4"} {
+				ctx := xcontext.AppendToServerContext(t.Context(), xcontext.CtxStatus, role)
+				reply, err := handle(ctx, req)
+				assert.NoErrorf(t, err, "%s %T role %q", transport, req, role)
+				assert.Same(t, req, reply)
+			}
+			assert.Equalf(t, 2, calls, "%s %T", transport, req)
+		}
+	}
 }
 
 func checkGRPC(t *testing.T, mgr *core.Manager, reg *registry.AdminRegistrars, gate *admission.Gate) {
@@ -134,12 +186,25 @@ func checkGRPC(t *testing.T, mgr *core.Manager, reg *registry.AdminRegistrars, g
 	require.EqualValues(t, 1, page.Total)
 	require.Len(t, page.Users, 1)
 	require.EqualValues(t, 17, page.Users[0].Id)
+	catalog := gamedatav1.NewGamedataAdminClient(cc)
+	storage := storagev1.NewStorageAdminClient(cc)
+	add := &storagev1.AddItemRequest{Id: 17, Items: map[int64]uint64{1: 5}}
+	inner := metadata.AppendToOutgoingContext(ctx, xcontext.CtxStatus, "3")
+	items, err := catalog.GetItemList(inner, &gamedatav1.GetItemListRequest{})
+	assert.NoError(t, err)
+	assert.NotEmpty(t, items.GetItems())
+	_, err = storage.AddItem(inner, add)
+	assert.Equal(t, codes.Unimplemented, status.Code(err))
+	_, err = storage.AddItem(metadata.AppendToOutgoingContext(ctx, xcontext.CtxStatus, "4", xcontext.CtxOID, "17"), add)
+	assert.Equal(t, codes.Unimplemented, status.Code(err))
 	for _, role := range []string{"", "1", "2"} {
 		caller := metadata.AppendToOutgoingContext(ctx, xcontext.CtxStatus, role, xcontext.CtxOID, "17")
 		_, err = client.GetById(caller, byID)
 		require.Equal(t, codes.PermissionDenied, status.Code(err))
 		_, err = client.UserList(caller, list)
 		require.Equal(t, codes.PermissionDenied, status.Code(err))
+		_, err = storage.AddItem(caller, add)
+		assert.Equal(t, codes.PermissionDenied, status.Code(err))
 	}
 	gate.BeginDrain()
 	_, err = client.GetById(metadata.AppendToOutgoingContext(ctx, xcontext.CtxStatus, "3", xcontext.CtxOID, "17"), byID)
@@ -170,6 +235,24 @@ func checkHTTP(t *testing.T, mgr *core.Manager, reg *registry.AdminRegistrars, g
 	require.EqualValues(t, 1, page.Total)
 	get(detail, "1", http.StatusForbidden)
 	get(list, "2", http.StatusForbidden)
+	for _, role := range []string{"", "1", "2", "3", "4"} {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/admin/storage/items/add", strings.NewReader(`{"id":"17","items":{"1":"5"}}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(xcontext.CtxStatus, role)
+		if role == "4" {
+			req.Header.Set(xcontext.CtxOID, "17")
+		}
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, req)
+		want := http.StatusForbidden
+		if role == "3" || role == "4" {
+			want = http.StatusNotImplemented
+		}
+		assert.Equal(t, want, w.Code, w.Body.String())
+	}
+	items := new(gamedatav1.GetItemListResponse)
+	require.NoError(t, protojson.Unmarshal(get("/admin/gamedata/items/list", "4", http.StatusOK), items))
+	require.NotEmpty(t, items.Items)
 }
 
 func BenchmarkUserAdminReadFilter(b *testing.B) {

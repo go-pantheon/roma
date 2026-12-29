@@ -1,6 +1,6 @@
 # 开发服务房间模式
 
-`python3 roomdemo/run.py --service /path/to/service.json` 面向已部署的可信开发服务，使用两个已有账号完成登录、加密 TCP 握手、建房、入房申请、审批和双方重读。该模式与其余 6 种无外部依赖的本地模式互斥，不能与 `--room`、`--idle`、`--player`、`--player-idle`、`--unlock`、`--broadcast` 或 `--verbose` 同时使用。
+`python3 roomdemo/run.py --service /path/to/service.json` 面向已部署的可信开发服务，使用两个已有账号完成登录、加密 TCP 握手、建房、入房申请、审批和双方重读。该模式与其余 7 种无外部依赖的本地模式互斥，不能与 `--room`、`--idle`、`--player`、`--player-idle`、`--unlock`、`--admin`、`--broadcast` 或 `--verbose` 同时使用。
 
 此入口不部署服务、不初始化数据库、不注册账号，也不修改服务端配置。该流程不能替代实机或生产验收。
 

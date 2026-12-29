@@ -19,7 +19,7 @@ def check(package):
         launcher = [sys.executable, "-I", package / "run.py"]
         example = package / "service.example.json"
         for flags in (("--idle",), ("--player",), ("--player-idle",), ("--room", "72"),
-                      ("--unlock",), ("--broadcast",), ("--verbose",), ("--service", example)):
+                      ("--unlock",), ("--broadcast",), ("--verbose",), ("--admin",), ("--service", example)):
             result = invoke(*launcher, "--service", example, *flags)
             if result.returncode != 2 or result.stdout:
                 raise RuntimeError(f"conflicting service modes accepted: {result}")
@@ -32,6 +32,12 @@ def check(package):
             result = invoke(*launcher, "--broadcast", *flags)
             if result.returncode != 2 or result.stdout:
                 raise RuntimeError(f"conflicting broadcast modes accepted: {result}")
+        result = invoke(*launcher, "--admin")
+        if (result.returncode or "配置中有" not in result.stdout or
+                "不支持发放" not in result.stdout or "余额仍为 1" not in result.stdout or
+                not result.stdout.endswith("完成 · 管理查询成功 · 未发放道具\n")):
+            raise RuntimeError(f"admin check failed: {result}")
+        print("admin catalog, refused grant and unchanged balance OK")
         for _ in range(2):
             result = invoke(*launcher, "--broadcast")
             if (result.returncode or

@@ -6,6 +6,12 @@
 
 房间写入和分片交接见[大厅与房间](spaces.md)。支付和 PvP 成交边界见[结算](settlement.md)。
 
+## Player 管理请求
+
+在受信网络内，gRPC 管理请求沿用内部服务或管理员身份。HTTP 还要求开发环境。调用方身份需要由可信上游保证，不能把状态字段当成对外认证机制。
+
+用户快照、物品配置和订单管理按各自请求中的业务条件处理，无需指定玩家 OID，也不会加载玩家。旧订单状态变更沿用原来的条件更新，带权益的订单由[结算域](settlement.md)处理。库存管理 AddItem 暂不开放，内部调用返回 Unimplemented。玩家自己的背包请求仍按原写权规则执行。
+
 ## 公开多播
 
 调用方通过 `pkg/client/broadcaster.Publisher` 按请求的 Color 发现 `roma.broadcaster.service`。广播服务在 `janus.gate.interface` 名下查询完整名单的路由，同一端点只发一条 Redis PUBLISH。私密消息和玩家状态沿用[绑定流](spaces.md#绑定内的推送)。

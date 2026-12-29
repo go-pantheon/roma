@@ -1,13 +1,14 @@
-# Go Pantheon R10 · 本地演示与开发服务客户端
+# Go Pantheon R11 · 本地演示与开发服务客户端
 
-预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。六种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。只有显式指定 `--service` 才会登录已部署的开发服务并写入房间数据。
+预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。七种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。只有显式指定 `--service` 才会登录已部署的开发服务并写入房间数据。
 
 ## 运行本地演示
 
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r10-darwin-arm64.tar.gz
+tar -xzf roomdemo-r11-darwin-arm64.tar.gz
+python3 roomdemo/run.py --admin
 python3 roomdemo/run.py --broadcast
 python3 roomdemo/run.py --unlock
 python3 roomdemo/run.py --player
@@ -17,6 +18,10 @@ python3 roomdemo/run.py --room 901 --idle
 ```
 
 本地模式每次运行都从空数据开始，结束后自动退出。只在本机可信的单用户环境中运行。各模式需使用同一个压缩包中的程序。
+
+## 查看物品配置和库存写入结果
+
+运行 `python3 roomdemo/run.py --admin`。本机玩家 17 初始获得 1 份道具 1。程序通过进程内 gRPC 请求查询随包物品表，再尝试管理端发放。该接口尚未开放，应返回不支持。重新读取玩家余额仍为 1。演示使用内存仓，不连接实际管理端。
 
 ## 用两个已有账号操作开发服务
 
@@ -38,7 +43,7 @@ PY
 
 如已在私有进程环境设置上述四个变量，可直接执行 `python3 roomdemo/run.py --service service.json`。请勿在共享环境保留这些变量。`--service` 单独使用，房号取自配置文件。
 
-完成时双方均已从服务重读同一房间，成员 2 人，待审 0 人。成功只说明本次请求与视图符合预期。登录和网络交换各有 1 秒期限，整个网络流程上限 20 秒。连接中断、超时或未获确认时程序以非零状态退出，不自动重发。请先通过开发环境的房间详情按原房号核对成员和申请，不要直接重跑。退回 R9 仅影响本地程序，不会撤销服务写入。
+完成时双方均已从服务重读同一房间，成员 2 人，待审 0 人。成功只说明本次请求与视图符合预期。登录和网络交换各有 1 秒期限，整个网络流程上限 20 秒。连接中断、超时或未获确认时程序以非零状态退出，不自动重发。请先通过开发环境的房间详情按原房号核对成员和申请，不要直接重跑。退回上一版 仅影响本地程序，不会撤销服务写入。
 
 ## 本地模式详解
 
@@ -116,7 +121,7 @@ PY
 在包含同版 Roma、Janus 源码和各自固定的三个 Fabrica 子模块的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器会将 Roma 的 `gen/gamedata/json` 数据表复制到发行包中。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r10-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r11-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

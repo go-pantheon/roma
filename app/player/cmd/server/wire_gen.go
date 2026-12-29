@@ -24,12 +24,11 @@ import (
 	registry7 "github.com/go-pantheon/roma/app/player/internal/app/hero/gate/registry"
 	service2 "github.com/go-pantheon/roma/app/player/internal/app/hero/gate/service"
 	domain4 "github.com/go-pantheon/roma/app/player/internal/app/plunder/gate/domain"
-	biz9 "github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/biz"
+	biz8 "github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/biz"
 	data5 "github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/data"
 	domain6 "github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/domain"
 	registry11 "github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/registry"
 	service11 "github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/service"
-	biz8 "github.com/go-pantheon/roma/app/player/internal/app/storage/admin/biz"
 	registry10 "github.com/go-pantheon/roma/app/player/internal/app/storage/admin/registry"
 	service10 "github.com/go-pantheon/roma/app/player/internal/app/storage/admin/service"
 	biz3 "github.com/go-pantheon/roma/app/player/internal/app/storage/gate/biz"
@@ -174,8 +173,7 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 	gamedataUseCase := biz7.NewGamedataUseCase(manager, logger)
 	gamedataAdmin := service9.NewGamedataAdmin(logger, gamedataUseCase)
 	gamedataRegistrar := registry9.NewGamedataRegistrar(gamedataAdmin)
-	bizStorageUseCase := biz8.NewStorageUseCase(logger, storageDomain)
-	storageAdminServer := service10.NewStorageAdmin(logger, manager, bizStorageUseCase)
+	storageAdminServer := service10.NewStorageAdmin()
 	registryStorageRegistrar := registry10.NewStorageRegistrar(storageAdminServer)
 	orderRepo, err := data5.NewOrderPgRepo(db, logger)
 	if err != nil {
@@ -188,7 +186,7 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 		return nil, nil, err
 	}
 	orderDomain := domain6.NewOrderDomain(orderRepo, logger)
-	rechargeUseCase := biz9.NewRechargeUseCase(manager, orderDomain, logger)
+	rechargeUseCase := biz8.NewRechargeUseCase(manager, orderDomain, logger)
 	rechargeAdminServer := service11.NewRechargeAdmin(logger, rechargeUseCase)
 	rechargeRegistrar := registry11.NewRechargeRegistrar(rechargeAdminServer)
 	adminRegistrars := registry.NewAdminRegistrars(registryUserRegistrar, gamedataRegistrar, registryStorageRegistrar, rechargeRegistrar)

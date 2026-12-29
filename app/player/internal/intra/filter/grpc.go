@@ -6,6 +6,9 @@ import (
 	"github.com/go-kratos/kratos/v3/middleware"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/roma/app/player/internal/core"
+	gamedatav1 "github.com/go-pantheon/roma/gen/api/server/player/admin/gamedata/v1"
+	rechargev1 "github.com/go-pantheon/roma/gen/api/server/player/admin/recharge/v1"
+	storagev1 "github.com/go-pantheon/roma/gen/api/server/player/admin/storage/v1"
 	adminv1 "github.com/go-pantheon/roma/gen/api/server/player/admin/user/v1"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"google.golang.org/grpc/codes"
@@ -23,7 +26,7 @@ func NewGrpcFilter(mgr *core.Manager) *GrpcFilter {
 
 func (md *GrpcFilter) Server() middleware.Middleware {
 	return func(handler middleware.Handler) middleware.Handler {
-		return withUserReads(handler, func(ctx context.Context, req any) (any, error) {
+		return withAdminRequests(handler, func(ctx context.Context, req any) (any, error) {
 			if !life.IsInnerContext(ctx) {
 				return handler(ctx, req)
 			}
@@ -32,13 +35,17 @@ func (md *GrpcFilter) Server() middleware.Middleware {
 	}
 }
 
-// UserAdmin reads committed snapshots and needs no player activation or routing OID.
-func withUserReads(handler, next middleware.Handler) middleware.Handler {
+// These internal RPCs run without a player. StorageAdmin rejects grants at the service boundary.
+func withAdminRequests(handler, next middleware.Handler) middleware.Handler {
 	return func(ctx context.Context, req any) (any, error) {
 		switch req.(type) {
-		case *adminv1.GetByIdRequest, *adminv1.UserListRequest:
+		case *adminv1.GetByIdRequest, *adminv1.UserListRequest,
+			*gamedatav1.GetItemListRequest,
+			*rechargev1.GetOrderListRequest, *rechargev1.GetOrderByIdRequest,
+			*rechargev1.UpdateOrderAckStateByIdRequest,
+			*storagev1.AddItemRequest:
 			if !life.IsInnerContext(ctx) {
-				return nil, status.Error(codes.PermissionDenied, "user admin read requires an internal caller")
+				return nil, status.Error(codes.PermissionDenied, "player admin requires an internal caller")
 			}
 			return handler(ctx, req)
 		default:

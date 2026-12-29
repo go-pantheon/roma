@@ -23,7 +23,7 @@ func NewHttpFilter(mgr *core.Manager) *HttpFilter {
 
 func (md *HttpFilter) Server() middleware.Middleware {
 	return func(handler middleware.Handler) middleware.Handler {
-		next := withUserReads(handler, func(ctx context.Context, req any) (any, error) {
+		next := withAdminRequests(handler, func(ctx context.Context, req any) (any, error) {
 			return executeEvent(ctx, md.mgr, handler, req)
 		})
 		return func(ctx context.Context, req any) (any, error) {

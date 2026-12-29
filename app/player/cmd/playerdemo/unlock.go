@@ -23,7 +23,7 @@ import (
 	"github.com/go-pantheon/roma/pkg/universe/life"
 )
 
-func inventoryDemo(ctx context.Context, out io.Writer, idle bool) error {
+func inventoryDemo(ctx context.Context, out io.Writer, mode string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -32,7 +32,10 @@ func inventoryDemo(ctx context.Context, out io.Writer, idle bool) error {
 	if err := loadCatalog(filepath.Join(filepath.Dir(exe), "catalog")); err != nil {
 		return err
 	}
-	if idle {
+	switch mode {
+	case "--admin":
+		return runAdmin(ctx, out)
+	case "--player-idle":
 		return runIdleReconnect(ctx, out)
 	}
 	return runUnlock(ctx, newMemoryUserRepo(newLocalNode(rand.Text()), false), out)
