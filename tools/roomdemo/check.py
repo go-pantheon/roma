@@ -1,0 +1,56 @@
+"""Black-box checks against an unpacked release. No server or client fixtures."""
+import argparse
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+
+
+def check(package):
+    with tempfile.TemporaryDirectory() as empty:
+        def invoke(*args):
+            return subprocess.run(args, cwd=empty, env={"HOME": empty, "PATH": empty},
+                                  stdin=subprocess.DEVNULL, capture_output=True,
+                                  encoding="utf-8", timeout=50)
+
+        launcher = [sys.executable, "-I", package / "run.py"]
+        for number in (72, 1, 2**63 - 1, 72):
+            result = invoke(*launcher, "--room", str(number))
+            trace = result.stdout
+            expected = [
+                f"用户 17（创建房间）房间 {number}",
+                f"用户 82 已申请加入房间 {number}",
+                f"用户 82（访客视图）房间 {number}，房主 17，可见成员 []，可见待审 []",
+                "ErrUnauthorized",
+                f"用户 17（房主查看申请）房间 {number}，房主 17，可见成员 [17]，可见待审 [82]",
+                "房主 17 批准用户 82",
+                f"用户 17（批准后查看）房间 {number}，房主 17，可见成员 [17 82]，可见待审 []",
+                f"用户 82（批准后查看）房间 {number}，房主 17，可见成员 [17 82]，可见待审 []",
+                f"完成 · 房间 {number} · 内存快照版本 ",
+            ]
+            for item in expected:
+                _, found, trace = trace.partition(item)
+                if result.returncode or not found:
+                    raise RuntimeError(f"missing {item}\n{result.stdout}\n{result.stderr}")
+            print("room", number, "OK")
+
+        for invalid in ("0", "-1", "9223372036854775808", "1.2"):
+            result = invoke(*launcher, "--room", invalid)
+            if result.returncode != 2 or "完成" in result.stdout:
+                raise RuntimeError(f"invalid room accepted: {invalid}")
+
+        # Reserve but never listen. The gateway must fail without a Room service.
+        with socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))
+            result = invoke(package / "janus-room", "--room", "72", "--boot", "absent",
+                            "--addr", "127.0.0.1:" + str(unused.getsockname()[1]))
+            if result.returncode != 1 or "DONE" in result.stdout or "Room" not in result.stderr:
+                raise RuntimeError(f"unexpected unavailable result: {result}")
+        print("invalid IDs and unavailable Room rejected")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("package", type=Path)
+    check(parser.parse_args().package.resolve())
