@@ -61,7 +61,8 @@ func (r *registrar) remove() error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if res == nil || !res.Succeeded || res.Header.GetClusterId() != r.boot.Cluster || res.Header.GetRevision() <= r.revision || len(res.Responses) != 2 {
+	if res == nil || !res.Succeeded || res.Header.GetClusterId() != r.boot.Cluster ||
+		res.Header.GetRevision() <= r.revision || len(res.Responses) != 2 || !r.boot.BoundTo(r.client) {
 		return ownership.ErrFenced
 	}
 	for _, op := range res.Responses {

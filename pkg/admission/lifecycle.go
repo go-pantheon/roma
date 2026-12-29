@@ -11,6 +11,7 @@ import (
 	"github.com/go-kratos/kratos/v3/registry"
 	"github.com/go-kratos/kratos/v3/transport"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"google.golang.org/grpc"
 )
 
 type Server interface {
@@ -40,7 +41,7 @@ func NewApp(g *Gate, rr registry.Registrar, checkpoint func() error, servers []S
 	})
 	wrapped := make([]transport.Server, 0, len(servers))
 	for _, s := range servers {
-		wrapped = append(wrapped, appServer{s, l})
+		wrapped = append(wrapped, &appServer{Server: s, life: l})
 	}
 	return kratos.New(append(opts,
 		kratos.Context(ctx), kratos.Registrar(l), kratos.Server(wrapped...),
@@ -94,12 +95,13 @@ func (l *lifecycle) shutdown(s *registry.ServiceInstance) {
 // context.Canceled. Capture transport failures before either decision.
 type appServer struct {
 	Server
-	life *lifecycle
+	life    *lifecycle
+	stopped atomic.Bool
 }
 
-func (s appServer) Start(ctx context.Context) error {
+func (s *appServer) Start(ctx context.Context) error {
 	if err := s.Server.Start(ctx); err != nil {
-		if !onlyCanceled(err) || (!s.life.stopping.Load() && ctx.Err() == nil) {
+		if !s.ignoreStartErr(ctx, err) {
 			s.life.gate.fail(err)
 		}
 		s.life.cancel()
@@ -107,8 +109,19 @@ func (s appServer) Start(ctx context.Context) error {
 	return nil
 }
 
-func (s appServer) Stop(ctx context.Context) error {
-	if err := s.Server.Stop(ctx); err != nil && !onlyCanceled(err) {
+func (s *appServer) ignoreStartErr(ctx context.Context, err error) bool {
+	if onlyError(err, context.Canceled) {
+		return s.life.stopping.Load() || ctx.Err() != nil
+	}
+	// Kratos signals wg.Done before invoking server.Start, so a fast shutdown can
+	// run gRPC GracefulStop before Serve enters and make Serve return
+	// grpc.ErrServerStopped. Ignore only that confirmed shutdown race.
+	return s.life.stopping.Load() && s.stopped.Load() && onlyError(err, grpc.ErrServerStopped)
+}
+
+func (s *appServer) Stop(ctx context.Context) error {
+	s.stopped.Store(true)
+	if err := s.Server.Stop(ctx); err != nil && !onlyError(err, context.Canceled) {
 		s.life.gate.fail(err)
 	}
 	if ctx.Err() != nil {
@@ -118,18 +131,19 @@ func (s appServer) Stop(ctx context.Context) error {
 }
 
 // Unwrap each branch separately. errors.Is alone would also match a joined
-// cancellation and a real transport failure.
-func onlyCanceled(err error) bool {
+// expected stop error and a real transport failure.
+func onlyError(err, target error) bool {
 	if group, ok := err.(interface{ Unwrap() []error }); ok {
-		for _, cause := range group.Unwrap() {
-			if !onlyCanceled(cause) {
+		causes := group.Unwrap()
+		for _, cause := range causes {
+			if !onlyError(cause, target) {
 				return false
 			}
 		}
-		return len(group.Unwrap()) > 0
+		return len(causes) > 0
 	}
 	if cause := errors.Unwrap(err); cause != nil {
-		return onlyCanceled(cause)
+		return onlyError(cause, target)
 	}
-	return errors.Is(err, context.Canceled)
+	return errors.Is(err, target)
 }

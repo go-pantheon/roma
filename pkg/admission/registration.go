@@ -51,7 +51,11 @@ func newRegistrar(client *clientv3.Client, g *Gate, check Probe) *registrar {
 }
 
 func NewRegistrar(client *clientv3.Client, g *Gate, check Probe) (registry.Registrar, func(), error) {
-	stop, err := g.serve(controlDir)
+	return NewRegistrarInDir(client, g, check, controlDir)
+}
+
+func NewRegistrarInDir(client *clientv3.Client, g *Gate, check Probe, dir string) (registry.Registrar, func(), error) {
+	stop, err := g.serve(dir)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -288,11 +292,14 @@ func (r *registrar) monitor() {
 }
 
 func (r *registrar) checkLease(ctx context.Context, lease clientv3.LeaseID) error {
+	if !r.boot.BoundTo(r.client) {
+		return ownership.ErrFenced
+	}
 	ttl, err := r.client.TimeToLive(ctx, lease)
 	if err != nil {
 		return err
 	}
-	if ttl == nil || ttl.ID != lease || ttl.GetClusterId() != r.boot.Cluster || ttl.TTL < 0 {
+	if ttl == nil || ttl.ID != lease || ttl.GetClusterId() != r.boot.Cluster || ttl.TTL < 0 || !r.boot.BoundTo(r.client) {
 		return ownership.ErrFenced
 	}
 	if ttl.TTL <= int64(freshness/time.Second) {
@@ -311,7 +318,7 @@ func (r *registrar) verify(ctx context.Context) error {
 		return err
 	}
 	if renewed == nil || renewed.ID != r.lease || renewed.GetClusterId() != r.boot.Cluster ||
-		renewed.TTL <= 0 || !time.Now().Before(r.deadline) {
+		renewed.TTL <= 0 || !r.boot.BoundTo(r.client) || !time.Now().Before(r.deadline) {
 		return ownership.ErrFenced
 	}
 	r.deadline = sent.Add(time.Duration(min(renewed.TTL, registrationTTL)) * time.Second)
@@ -322,7 +329,8 @@ func (r *registrar) verify(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if tx == nil || !tx.Succeeded || len(tx.Responses) != 0 || tx.Header.GetClusterId() != r.boot.Cluster || tx.Header.GetRevision() < r.revision {
+	if tx == nil || !tx.Succeeded || len(tx.Responses) != 0 || tx.Header.GetClusterId() != r.boot.Cluster ||
+		tx.Header.GetRevision() < r.revision || !r.boot.BoundTo(r.client) {
 		return ownership.ErrFenced
 	}
 	if renewed.TTL <= int64(freshness/time.Second) {

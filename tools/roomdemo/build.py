@@ -25,8 +25,10 @@ def build(janus, lares, deploy, output):
             (janus, "./app/gate/cmd/playerdemo", "janus-player"),
             (ROMA, "./app/broadcaster/cmd/broadcastdemo", "roma-broadcast"),
             (ROMA, "./tools/roomdemo/service", "roma-service"),
+            (ROMA, "./cmd/romaregistry", "roma-registry"),
             (lares, "./app/notice/cmd/noticedemo", "lares-notice"),
             (lares, "./app/notice/cmd/noticeschema", "lares-notice-schema"),
+            (lares, "./cmd/laresregistry", "lares-registry"),
         ]:
             subprocess.run(
                 ["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false",

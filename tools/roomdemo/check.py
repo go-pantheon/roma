@@ -204,6 +204,35 @@ def verify_notice_schema_cli(schema_bin, invoke):
             raise RuntimeError(f"lares-notice-schema echoed stdin marker on {label}")
 
 
+def verify_registry_cli_output(stdout, stderr, returncode, marker, label):
+    if returncode != 0 or "panic:" in stderr:
+        raise RuntimeError(f"{label} failed: exit={returncode}")
+    if not stdout or "\r" in stdout or not stdout.endswith("\n"):
+        raise RuntimeError(f"{label} stdout must use LF line endings and end with newline")
+    lines = stdout[:-1].split("\n")
+    if lines.count(marker) != 1:
+        raise RuntimeError(f"{label} missing standalone marker {marker!r}: {lines!r}")
+
+
+def verify_registry_cli(binary, marker, invoke):
+    if not binary.is_file():
+        raise RuntimeError(f"missing packaged binary: {binary.name}")
+    res = invoke(binary, timeout=60)
+    verify_registry_cli_output(res.stdout, res.stderr, res.returncode, marker, binary.name)
+
+
+def verify_registry_demo_markers(stdout):
+    if not stdout or "\r" in stdout or not stdout.endswith("\n"):
+        raise RuntimeError("registry controller demo stdout must use LF line endings and end with newline")
+    lines = stdout[:-1].split("\n")
+    if lines[-1] != "REGISTRY_OK" or lines.count("REGISTRY_OK") != 1:
+        raise RuntimeError(f"registry controller demo missing final standalone REGISTRY_OK: {lines[-3:]!r}")
+    if lines.count("MULTI_ENDPOINTS_OK") != 1:
+        raise RuntimeError(f"registry controller demo missing standalone MULTI_ENDPOINTS_OK: {lines[-5:]!r}")
+    if lines.index("MULTI_ENDPOINTS_OK") >= len(lines) - 1:
+        raise RuntimeError("registry controller demo MULTI_ENDPOINTS_OK must appear before REGISTRY_OK")
+
+
 def check(package):
     with tempfile.TemporaryDirectory() as empty:
         def invoke(*args, timeout=120, input_text=None):
@@ -238,6 +267,10 @@ def check(package):
         verify_notice_schema_cli(package / "lares-notice-schema", invoke)
         print("lares notice-schema CLI argument, empty stdin and redaction checks OK")
 
+        verify_registry_cli(package / "roma-registry", "ROMA_REGISTRY_OK", invoke)
+        verify_registry_cli(package / "lares-registry", "LARES_REGISTRY_OK", invoke)
+        print("roma and lares multi-endpoint registry checks OK")
+
         registry_dir = package / "registry"
         for name in ("layout.py", "registration.py", "controller.py", "registry_demo.py"):
             if not (registry_dir / name).is_file():
@@ -258,8 +291,9 @@ def check(package):
         ):
             if registry.returncode or marker not in registry.stdout:
                 raise RuntimeError(f"registry controller demo missing {marker!r}: {registry}")
-        if not registry.stdout.endswith("REGISTRY_OK\n"):
-            raise RuntimeError(f"registry controller demo missing final marker: {registry}")
+        if registry.returncode:
+            raise RuntimeError(f"registry controller demo failed: {registry}")
+        verify_registry_demo_markers(registry.stdout)
         bad_registry = invoke(sys.executable, "-B", registry_script, "--unexpected")
         if bad_registry.returncode != 2 or bad_registry.stdout or not bad_registry.stderr:
             raise RuntimeError(f"unexpected registry demo arguments accepted: {bad_registry}")

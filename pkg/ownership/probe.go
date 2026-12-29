@@ -66,7 +66,8 @@ func (r *probeRound) rotate(parent context.Context, n *boot) bool {
 	}
 	tx, err := n.client.Txn(ctx).If(clientv3.Compare(clientv3.LeaseValue(n.prefix+n.id), "=", n.lease)).
 		Then(ops...).Commit()
-	if err != nil || !tx.Succeeded || tx.Header.ClusterId != n.cluster || ctx.Err() != nil {
+	if err != nil || tx == nil || !tx.Succeeded || tx.Header.GetClusterId() != n.cluster ||
+		(n.slot != "" && !n.sameTarget(n.client)) || ctx.Err() != nil {
 		*r = probeRound{}
 		return false
 	}

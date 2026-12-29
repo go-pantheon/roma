@@ -86,3 +86,11 @@ Roma 内部业务失败路径的日志在源头收敛，覆盖三类路径：Pla
 ## Player 不依赖广播客户端
 
 Player 在绑定流上发送私有更新。启动时不再为未使用的发布路径建立 Broadcaster 连接，Redis 仍参与依赖检查。其他服务需要公开发布时使用 `pkg/client/broadcaster`。已移除旧 Go 类型 `PushRepo`、`WorkerBroadcaster` 和管理器的 `Pusher()`。调用 `life.NewManager` 时去掉原第三个参数，Player 内部 `core.NewManager` 去掉原第四个参数。存档和线上消息不变。
+
+## 多地址 etcd 注册（R50）
+
+Player、Room 与 Broadcaster 继续沿用现有 YAML `endpoints` 数组，经由 `pkg/ownership.NewRegistryClient`（内部调用 `ParseRegistryEnv` / `ParseRegistryConfig`）构造禁用自动重试的 etcd 客户端，并在 `ownership.StartForSlot` 与 `pkg/admission` 注册器中执行同一集群约束：
+
+- **配置与兼容**：未设置环境变量 `PANTHEON_ETCD_CLUSTER_ID` 时保留旧单地址兼容（仅允许 1 个非空地址，拒绝 0 个或多地址）。设置 `PANTHEON_ETCD_CLUSTER_ID` 后（含单地址），显式空值、零值、前导零或非十进制正 `uint64` 均拒绝；`endpoints` 须满足 1..16 个去重地址，沿用 Janus `host:port` 语法（合法公网/内网全局单播 IP 或小写 DNS 标签，拒绝环回地址 `127.0.0.1`、`::1`、`localhost`、非规范写法及端口越界）。跨服务与 Janus `PANTHEON_GATE_CLUSTER_ID` 共用同一受信 etcd 集群 ID。
+- **启动预检与运行期护栏**：在 `StartForSlot` 首次 `Grant` 之前对全部配置地址执行有界 `Status` 预检，任一地址超时或 `Header.ClusterId` 不一致时直接失败且零租约、零写入。后续 `Grant`、建档与发布 `Txn`、`Alive`、`KeepAliveOnce`、`TimeToLive`、探针轮转、摘除与 `LeaseRevoke` 均校验 `Header.ClusterId` 与客户端地址/活动连接未漂移（`sameTarget` / `BoundTo`），禁止对结果未知的写事务盲目重放。同集群单地址失效时由 `clientv3` 原生切换至剩余健康地址，boot 租约与注册租约以原租约 ID 继续续约与退场；租约丢失或地址漂移立即触发围栏退出。
+- **离线验证与回退**：独立离线演示入口位于 `cmd/romaregistry`（编译产物 `roma-registry`，无参数运行，成功末行输出 `ROMA_REGISTRY_OK`，失败或传入参数非零退出），使用两个环回 TCP gRPC 服务仅模拟 etcd 后端，经生产配置解析、`StartForSlot` 与 `admission.NewRegistrarInDir` 真实演练混集群零写入拒绝、单节点失效原生切换与租约续期、以及运行期地址漂移围栏。如需回退至单地址模式，须先按正常流程排空并等待旧租约释放、由运维清理残留 `/pantheon-local/pending/` 后再切回单地址配置或回退至 Roma 基线 `6c76a2e`。

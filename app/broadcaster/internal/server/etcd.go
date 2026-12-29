@@ -11,26 +11,18 @@ import (
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/redis/go-redis/v9"
 	clientv3 "go.etcd.io/etcd/client/v3"
-	"google.golang.org/grpc"
 )
 
 const ServiceName = "roma.broadcaster.service"
 
 func NewEtcdClient(c *conf.Registry) (*clientv3.Client, func(), error) {
 	etcd := c.GetEtcd()
-	if len(etcd.GetEndpoints()) != 1 || strings.TrimSpace(etcd.Endpoints[0]) == "" {
-		return nil, nil, errors.New("expected one broadcaster registry endpoint")
-	}
-	client, err := clientv3.New(clientv3.Config{
-		MaxUnaryRetries: 1,
-		DialOptions:     []grpc.DialOption{grpc.WithDisableRetry()},
-		Endpoints:       etcd.Endpoints, Username: etcd.Username, Password: etcd.Password,
-	})
+	client, cleanup, err := ownership.NewRegistryClient(etcd.GetEndpoints(), etcd.GetUsername(), etcd.GetPassword())
 	if err != nil {
 		return nil, nil, err
 	}
 	return client, func() {
-		if err := client.Close(); err != nil {
+		if err := cleanup(); err != nil {
 			slog.Warn("closing broadcaster registry failed")
 		}
 	}, nil

@@ -1,16 +1,18 @@
-# Go Pantheon R49 · 本地演示与开发服务客户端
+# Go Pantheon R50 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
-附带 [Janus 注册配置检查器](SERVICES.md#自定义网关部署)，可离线检查其他节点名、端口和多个 etcd 地址。
+附带 [Janus 注册配置检查器](SERVICES.md#自定义网关部署) 与 Roma/Lares 多地址 etcd 注册预检入口，详见 [多地址 etcd 注册配置](SERVICES.md#多地址-etcd-注册配置)。
 
 ## 运行本地演示
 
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r49-darwin-arm64.tar.gz
+tar -xzf roomdemo-r50-darwin-arm64.tar.gz
 ./roomdemo/lares-notice
+./roomdemo/roma-registry
+./roomdemo/lares-registry
 ./roomdemo/roma-player --routes
 ./roomdemo/roma-player --check-progression
 python3 -B roomdemo/registry/registry_demo.py
@@ -478,15 +480,32 @@ PY
 
 恢复与回退说明：初始化失败时事务回滚；若 `init` 提交状态未知，先运行只读 `verify` 确认表结构与权限，切勿删表。回退至旧版 Notice 服务端前须先恢复旧版依赖的数据库权限前提，**严禁删除 `public.notices`**。若仅本地演示包异常，另建空目录整体回退至 R48 独立包（`roomdemo-r48-darwin-arm64.tar.gz`），勿混用各版程序。
 
+### 多地址 etcd 注册与预检核对
+
+R50 将多地址 etcd 注册扩展至同一受信、地址全寿命稳定的 etcd 集群，覆盖 Roma（Player / Room / Broadcaster）、Lares（Account / Notice）及共用控制器，同时保留 Janus 既有 `PANTHEON_GATE_CLUSTER_ID` 与离线配置检查器（见 [SERVICES.md](SERVICES.md#自定义网关部署)）。不扩副本、不切流，也不自动创建集群。
+
+- **配置与校验规则**：五个服务沿用各自现有 YAML `etcd.endpoints` 数组（1–16 个去重地址），未设置 `PANTHEON_ETCD_CLUSTER_ID` 时保留旧单地址兼容；多地址部署必须显式设置无前导零正十进制 `uint64` 的 `PANTHEON_ETCD_CLUSTER_ID`（显式设为空值同样拒绝，与 Janus 的 `PANTHEON_GATE_CLUSTER_ID` 保持同值；显式设置该 ID 时含单地址在内均遵循与 Janus 一致的 `host:port` 语法限制）。启动时在首次 `Grant` 与注册前对全部端点执行有界 `Status` 同集群核验（Roma 覆盖 `ownership.StartForSlot` 的 boot 与注册两套租约），校验 `Grant`、`Txn`、续约与退出响应及端点不漂移；运行期同集群失单点由原生客户端沿剩余固定端点切换、不盲目重放、失权即拒。
+- **空目录无参核对**：在空目录解包后直接运行下列无参命令：
+
+```sh
+./roomdemo/roma-registry
+./roomdemo/lares-registry
+python3 -B roomdemo/registry/registry_demo.py
+```
+
+核对要点：`./roomdemo/roma-registry` 退出码为 `0` 且输出单独一行 `ROMA_REGISTRY_OK`；`./roomdemo/lares-registry` 退出码为 `0` 且输出单独一行 `LARES_REGISTRY_OK`；`python3 -B roomdemo/registry/registry_demo.py` 退出码为 `0`，在末行 `REGISTRY_OK` 之前输出单独一行 `MULTI_ENDPOINTS_OK`。既有 `./roomdemo/janus-registration` 示例继续按 [自定义网关部署](SERVICES.md#自定义网关部署) 复验。
+
+边界与回退说明：`roma-registry` 与 `lares-registry` 仅在本地以回环模拟替代外部 etcd 后端，配置解析、预检与切换判断均由正式入口及原生客户端执行，测试宿主不代做切换判断；独立包演示不构成外部多节点 etcd 集群或生产环境实测结论。如需对接真实本机临时 `etcd` 进程人工复验，须按 [多地址 etcd 注册配置](SERVICES.md#多地址-etcd-注册配置) 准备同集群固定端点列表与 `PANTHEON_ETCD_CLUSTER_ID`。从多地址回退至旧单地址前，须先排空在途请求、完成业务对账，并确认旧租约与 `pending` 清理记录全部结清；如需回退服务端代码，须切换对应版本（Roma `6c76a2e`、Lares `61623e8`）；仅本地演示包本身异常时，另建空目录整体回退至 R49 独立包（`roomdemo-r49-darwin-arm64.tar.gz`），勿混用各版程序。
+
 ### 共用注册控制器与按代回收
 
-在空目录解压后执行 `python3 -B roomdemo/registry/registry_demo.py`（不带参数；请勿使用会屏蔽同目录导入的 `-I`）。包内 `roomdemo/registry/` 原样打包了父目录 `deploy/` 的 `layout.py`、`registration.py`、`controller.py` 与 `registry_demo.py`，复用现有 `DEV`/`local`、单 etcd 与固定端口注册契约，不另建第二套回收协议。
+在空目录解压后执行 `python3 -B roomdemo/registry/registry_demo.py`（不带参数；请勿使用会屏蔽同目录导入的 `-I`）。包内 `roomdemo/registry/` 原样打包了父目录 `deploy/` 的 `layout.py`、`registration.py`、`controller.py` 与 `registry_demo.py`，复用现有 `DEV`/`local` 与固定端口注册契约，兼容既有单 etcd 拓扑并支持同集群显式多地址端点组，不另建第二套回收协议。
 
-1. 在原主服务布局上可选扩展固定节点 `broadcaster-0`（独立 `boot` 与 `challenge` 租约，无 Janus `votes`）与 `notice-0`（同 `account` 两端点，无独立 `boot`）。启动写入前会执行预检：不支持的角色或拓扑、启用 `broadcaster-0` 却缺少合法的 `PANTHEON_BROADCAST_CALLERS` 直连来源名单，或启用 `notice-0` 却未满足公告表就绪前提（`notice_schema_ready`，正式环境须先由运维显式执行 `./roomdemo/lares-notice-schema init` 完成 `public.notices` 初始化，并为运行角色预置表读写权限与序列 `USAGE`，再由运行角色通过 `verify` 校验；运行期不再执行 DDL，不要求也不依赖授予运行角色 `CREATE` 权限），都会在写入前拒绝。
-2. 正式控制器（`controller.py`）与注册核验（`registration.py`）按顺序掌控启动与重启前置、按代排空、`released`、业务对账、持久意图与 `clear_pending`；外部进程启停/排空、持久介质、业务核账与 Kube/etcd 通过显式适配器注入。
-3. 演示覆盖 7 节点两代正常启停、按代回收与同名节点重启（两代进程身份完全隔离），以及写前预检拒绝、外来 `pending`/广播投票拒绝、错代排空回执拒绝、在途未排空拒绝、业务核账返回未知拒绝、清理提交丢回复后持久化意图生效（重建控制器仅允许只读 `status` 查询，阻断重发与重启）。成功时输出以 `REGISTRY_OK` 结尾且退出码为 0；传入多余参数返回退出码 2 且不输出 `REGISTRY_OK`。
+1. 在原主服务布局上可选扩展固定节点 `broadcaster-0`（独立 `boot` 与 `challenge` 租约，无 Janus `votes`）与 `notice-0`（同 `account` 两端点，无独立 `boot`）。启动写入前会执行预检：不支持的角色或拓扑、多地址端点组/集群号绑定不合法、启用 `broadcaster-0` 却缺少合法的 `PANTHEON_BROADCAST_CALLERS` 直连来源名单，或启用 `notice-0` 却未满足公告表就绪前提（`notice_schema_ready`，正式环境须先由运维显式执行 `./roomdemo/lares-notice-schema init` 完成 `public.notices` 初始化，并为运行角色预置表读写权限与序列 `USAGE`，再由运行角色通过 `verify` 校验；运行期不再执行 DDL，不要求也不依赖授予运行角色 `CREATE` 权限），都会在写入前拒绝。
+2. 正式控制器（`controller.py`）与注册核验（`registration.py`）按顺序掌控启动与重启前置、按代排空、`released`、业务对账、持久意图与 `clear_pending`，并在显式多地址模式下将固定端点组、集群号、进程配置与持久状态绑定一致，所有 `etcdctl` 读写、清理与恢复共用该固定端点组（不依赖单一失联节点执行命令），恢复时拓扑不符即拒绝；外部进程启停/排空、持久介质、业务核账与 Kube/etcd 通过显式适配器注入。
+3. 演示覆盖 7 节点两代正常启停、按代回收与同名节点重启（两代进程身份完全隔离）、同集群显式多地址端点组预检/绑定/切换与恢复拒绝，以及写前预检拒绝、外来 `pending`/广播投票拒绝、错代排空回执拒绝、在途未排空拒绝、业务核账返回未知拒绝、清理提交丢回复后持久化意图生效（重建控制器仅允许只读 `status` 查询，阻断重发与重启）。成功时在末行 `REGISTRY_OK` 前输出单独一行 `MULTI_ENDPOINTS_OK` 且退出码为 0；传入多余参数返回退出码 2 且不输出 `REGISTRY_OK`。
 
-替代与运行边界：`registry_demo.py` 仅用进程内内存 Kube/etcd 适配器、模拟节点进程运行时与模拟业务核账替代外部集群、真实进程与数据库依赖，适配器不伪造回执、不代行控制器状态转换或校验逻辑。该命令仅演示可调用的控制器能力，不是新的部署入口，不会激活或部署服务，不修改默认 sim/bench 拓扑，也不构建镜像、变更集群或数据库权限、连接真实环境或重开已裁剪验证。
+替代与运行边界：`registry_demo.py` 仅用进程内内存 Kube/etcd 适配器、模拟节点进程运行时与模拟业务核账替代外部集群、真实进程与数据库依赖，适配器不伪造回执、不代行控制器状态转换或校验逻辑。该命令仅演示可调用的控制器能力，不是新的部署入口，不会激活或部署服务，不修改默认 sim/bench 拓扑，也不创建 etcd 集群、构建镜像、变更集群或数据库权限、连接真实环境或重开已裁剪验证。
 
 ### 公开消息
 
@@ -511,7 +530,7 @@ PY
 
 `--broadcast` 只演示本机发布，不连接已部署的服务。以下接口供受信集群内部发布公开消息。HTTP 与 gRPC 各自注册同一套 PushService，入口中间件负责异常恢复、元数据、追踪、指标和日志。两端都依赖网络隔离和上游身份及权限检查。广播 HTTP/gRPC 服务端及内部 gRPC 客户端的请求与异常恢复日志仅记录固定摘要字段（`role`、`transport`、`operation`、`result`、`duration`），不透传收件人、请求载荷、错误原文、reason、panic 值或堆栈；框架监听/发现日志和 OTel 追踪不在该脱敏声明内，既有回执语义、错误链、尾部报告与排空行为不变。调用前确认部署地址、允许的消息类型与接收范围，不能直接向玩家开放。私密下行请走玩家绑定流。
 
-正式服务启用前须同步更新配置。新版本使用 `roma.broadcaster.service`，节点名以 `broadcaster-` 开头且全局唯一。使用单个受信 etcd 地址、Redis 和主服务同样的控制目录与槽位清理流程。健康端口为 8000，HTTP 为 8100，gRPC 为 9100。旧端口配置需迁移。使用模板时设置 `PANTHEON_NODE`、`PANTHEON_POD_IP`（业务 IPv4）、`PANTHEON_REDIS_ADDR`、`PANTHEON_ETCD_ENDPOINT` 及对应凭据。为进程提供独占的控制目录 `/run/pantheon/control`。
+正式服务启用前须同步更新配置。新版本使用 `roma.broadcaster.service`，节点名以 `broadcaster-` 开头且全局唯一。使用同一受信、地址全寿命稳定的 etcd 集群（兼容旧单地址；多地址在 YAML `etcd.endpoints` 配置 1–16 个去重地址并设置 `PANTHEON_ETCD_CLUSTER_ID`）、Redis 和主服务同样的控制目录与槽位清理流程。健康端口为 8000，HTTP 为 8100，gRPC 为 9100。旧端口配置需迁移。使用模板时设置 `PANTHEON_NODE`、`PANTHEON_POD_IP`（业务 IPv4）、`PANTHEON_REDIS_ADDR`、`PANTHEON_ETCD_ENDPOINT`（或 YAML 多地址与 `PANTHEON_ETCD_CLUSTER_ID`）及对应凭据。为进程提供独占的控制目录 `/run/pantheon/control`。
 
 设置 `PANTHEON_BROADCAST_CALLERS` 为逗号分隔、无空格、互不重复的直连 IP，例如 `192.0.2.10,192.0.2.11`。缺失或格式不合法会阻止启动。该限制只检查实际网络对端，不能区分同一代理或 NAT 后的多个调用者，代理必须在转发前完成授权。名单外的 HTTP 调用收到 403，gRPC 收到 PermissionDenied。
 
@@ -630,7 +649,7 @@ python3 "$trial/roomdemo/run.py" --player
 在包含同版 Roma、Janus、Lares 源码、各自固定的三个 Fabrica 子模块及父目录 `deploy/`（含 `layout.py`、`registration.py`、`controller.py`、`registry_demo.py`）的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus`、`lares` 和 `deploy`（可通过 `--janus`、`--lares`、`--deploy` 指定），将 Roma 的 `gen/gamedata/json` 数据表复制到 `roomdemo/catalog/`，并将 `deploy/` 上述四个非 Git 文件按精确快照原样复制到 `roomdemo/registry/`。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r49-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r50-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

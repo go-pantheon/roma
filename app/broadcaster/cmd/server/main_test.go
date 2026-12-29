@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"net"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,6 +24,7 @@ import (
 	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/stretchr/testify/require"
+	googlegrpc "google.golang.org/grpc"
 	"google.golang.org/grpc/test/bufconn"
 )
 
@@ -144,5 +147,111 @@ func TestBroadcasterLifecycle(t *testing.T) {
 				t.Fatal("shutdown timed out")
 			}
 		})
+	}
+}
+
+// delayedAddrListener pauses kratos/grpc.Server.Start right before Serve(lis),
+// deterministically reproducing Kratos's wg.Done-before-Start fast-stop race.
+type delayedAddrListener struct {
+	net.Listener
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (l *delayedAddrListener) Addr() net.Addr {
+	l.once.Do(func() {
+		close(l.entered)
+		<-l.release
+	})
+	return l.Listener.Addr()
+}
+
+//nolint:paralleltest // newApp sets the process-wide gRPC endpoint.
+func TestBroadcasterFastStopBeforeGRPCServe(t *testing.T) {
+	node := new(appNode)
+	gate := admission.New(node)
+	reg := &appRegistry{gate: gate, registered: make(chan *registry.ServiceInstance, 1)}
+	web := func(port string) *http.Server {
+		return http.NewServer(http.Listener(bufconn.Listen(1024)), http.Endpoint(&url.URL{Scheme: "http", Host: "10.42.0.2:" + port}))
+	}
+	lis := &delayedAddrListener{
+		Listener: bufconn.Listen(1024),
+		entered:  make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	rpc := grpc.NewServer(grpc.Listener(lis), grpc.Endpoint(&url.URL{Scheme: "grpc", Host: "10.42.0.2:9100"}))
+	hs := &health.Server{Server: web("8000")}
+	label := &conf.Label{Service: server.ServiceName, Version: "v1", Profile: "DEV", Color: "blue", Node: "broadcaster-0"}
+	app, err := newApp(node, web("8100"), rpc, hs, label, reg, gate)
+	require.NoError(t, err)
+
+	result := make(chan error, 1)
+	go func() { result <- app.Run() }()
+
+	select {
+	case <-reg.registered:
+	case err := <-result:
+		t.Fatalf("stopped before registration: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("registration timed out")
+	}
+	select {
+	case <-lis.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("gRPC Start did not reach pre-Serve hook")
+	}
+
+	gate.Refresh(t.Context(), func(context.Context) error { return nil })
+	require.NoError(t, app.Stop())
+
+	// Confirm rpc.GracefulStop() has completed while rpc.Start is still paused
+	// before Serve(lis), then release Start so Serve deterministically hits
+	// grpc.ErrServerStopped.
+	probeLis := bufconn.Listen(1)
+	require.NoError(t, probeLis.Close())
+	require.Eventually(t, func() bool {
+		return errors.Is(rpc.Serve(probeLis), googlegrpc.ErrServerStopped)
+	}, 5*time.Second, time.Millisecond)
+	close(lis.release)
+
+	select {
+	case err := <-result:
+		require.NoError(t, err)
+	case <-time.After(6 * time.Second):
+		t.Fatal("shutdown timed out")
+	}
+	require.NoError(t, gate.Err())
+	require.Equal(t, "drained", reg.stopped.State)
+	require.False(t, gate.Ready())
+	w := httptest.NewRecorder()
+	hs.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), "GET", "/readyz", nil))
+	require.Equal(t, 503, w.Code)
+}
+
+//nolint:paralleltest // newApp sets the process-wide gRPC endpoint.
+func TestBroadcasterPreservesStartupGRPCError(t *testing.T) {
+	node := new(appNode)
+	gate := admission.New(node)
+	reg := &appRegistry{gate: gate, registered: make(chan *registry.ServiceInstance, 1)}
+	web := func(port string) *http.Server {
+		return http.NewServer(http.Listener(bufconn.Listen(1024)), http.Endpoint(&url.URL{Scheme: "http", Host: "10.42.0.2:" + port}))
+	}
+	rpc := grpc.NewServer(grpc.Listener(bufconn.Listen(1024)), grpc.Endpoint(&url.URL{Scheme: "grpc", Host: "10.42.0.2:9100"}))
+	rpc.GracefulStop()
+	hs := &health.Server{Server: web("8000")}
+	label := &conf.Label{Service: server.ServiceName, Version: "v1", Profile: "DEV", Color: "blue", Node: "broadcaster-0"}
+	app, err := newApp(node, web("8100"), rpc, hs, label, reg, gate)
+	require.NoError(t, err)
+
+	result := make(chan error, 1)
+	go func() { result <- app.Run() }()
+
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, googlegrpc.ErrServerStopped)
+		require.Equal(t, "failed", gate.Status().State)
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup failure timed out")
 	}
 }

@@ -13,6 +13,7 @@ import (
 
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc"
 )
 
 const (
@@ -26,6 +27,7 @@ const (
 
 type boot struct {
 	client        *clientv3.Client
+	conn          *grpc.ClientConn
 	id, prefix    string
 	lease         clientv3.LeaseID
 	cluster       uint64
@@ -96,13 +98,41 @@ func RegistrationFor(node Node, profile, service, color, slot string) (BootRecor
 		Lease: n.lease, Cluster: n.cluster, Revision: n.revision}, nil
 }
 
+func prepareRegistry(c *clientv3.Client, conn *grpc.ClientConn, eps []string, slot string) (uint64, error) {
+	if conn == nil {
+		return 0, nil
+	}
+	plan, bound := lookupRegistryConfig(c)
+	if !bound {
+		if slot != "" && (len(eps) != 1 || strings.TrimSpace(eps[0]) == "") {
+			return 0, ErrFenced
+		}
+		return 0, nil
+	}
+	if !slices.Equal(eps, plan.Endpoints) {
+		return 0, ErrFenced
+	}
+	if !plan.HasClusterID {
+		return 0, nil
+	}
+	if err := preflightCluster(c, plan); err != nil {
+		return 0, err
+	}
+	if !slices.Equal(c.Endpoints(), plan.Endpoints) || c.ActiveConnection() != conn {
+		return 0, ErrFenced
+	}
+	return plan.ClusterID, nil
+}
+
 func start(c *clientv3.Client, profile, service, color, slot string) (Node, func(), error) {
 	if c == nil || !segment(profile) || !segment(service) || !segment(color) {
 		return nil, nil, errors.New("invalid boot registry")
 	}
-	eps := c.Endpoints()
-	if slot != "" && c.ActiveConnection() != nil && (len(eps) != 1 || strings.TrimSpace(eps[0]) == "") {
-		return nil, nil, ErrFenced
+	eps := slices.Clone(c.Endpoints())
+	conn := c.ActiveConnection()
+	expectedCluster, err := prepareRegistry(c, conn, eps, slot)
+	if err != nil {
+		return nil, nil, err
 	}
 	ctx, stop := context.WithTimeout(c.Ctx(), 2*rpcLimit)
 	defer stop()
@@ -111,11 +141,14 @@ func start(c *clientv3.Client, profile, service, color, slot string) (Node, func
 	if err != nil {
 		return nil, nil, err
 	}
-	if grant == nil || grant.ID == 0 {
+	if grant == nil || grant.ID == 0 || (expectedCluster != 0 && grant.GetClusterId() != expectedCluster) {
+		return nil, nil, ErrFenced
+	}
+	if conn != nil && (!slices.Equal(c.Endpoints(), eps) || c.ActiveConnection() != conn) {
 		return nil, nil, ErrFenced
 	}
 	run, cancel := context.WithCancel(c.Ctx())
-	n := &boot{client: c, endpoints: eps, done: make(chan struct{}), id: rand.Text(), prefix: "/pantheon/boots/" + profile + "/" + service + "/" + color + "/",
+	n := &boot{client: c, conn: conn, endpoints: eps, done: make(chan struct{}), id: rand.Text(), prefix: "/pantheon/boots/" + profile + "/" + service + "/" + color + "/",
 		lease: grant.ID, cluster: grant.GetClusterId(), slot: slot, cancel: cancel, sent: sent, deadline: expiry(sent, grant.TTL)}
 	if err := n.create(ctx, grant); err != nil {
 		n.Retire()
@@ -209,7 +242,7 @@ func (n *boot) cleanup() {
 }
 
 func (n *boot) sameTarget(c *clientv3.Client) bool {
-	return c == n.client && slices.Equal(c.Endpoints(), n.endpoints)
+	return c == n.client && slices.Equal(c.Endpoints(), n.endpoints) && c.ActiveConnection() == n.conn
 }
 
 func (b BootRecord) BoundTo(c *clientv3.Client) bool {
@@ -270,6 +303,12 @@ func (n *boot) Alive(ctx context.Context, id string) (bool, error) {
 	}
 	if r == nil || r.Header.GetClusterId() != n.cluster || !n.Valid() {
 		n.Retire()
+		return false, ErrFenced
+	}
+	if n.slot != "" && !n.sameTarget(c) {
+		if id == n.id {
+			n.Retire()
+		}
 		return false, ErrFenced
 	}
 	if n.slot != "" && id != n.id && len(r.Kvs) == 0 {

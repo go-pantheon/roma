@@ -10,20 +10,16 @@ import (
 	"github.com/redis/go-redis/v9"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.mongodb.org/mongo-driver/v2/mongo"
-	"google.golang.org/grpc"
 )
 
 func NewEtcdClient(c *conf.Registry) (*clientv3.Client, func(), error) {
-	client, err := clientv3.New(clientv3.Config{
-		MaxUnaryRetries: 1,
-		DialOptions:     []grpc.DialOption{grpc.WithDisableRetry()},
-		Endpoints:       c.Etcd.Endpoints, Username: c.Etcd.Username, Password: c.Etcd.Password,
-	})
+	etcd := c.GetEtcd()
+	client, cleanup, err := ownership.NewRegistryClient(etcd.GetEndpoints(), etcd.GetUsername(), etcd.GetPassword())
 	if err != nil {
 		return nil, nil, err
 	}
 	return client, func() {
-		if err := client.Close(); err != nil {
+		if err := cleanup(); err != nil {
 			slog.Warn("closing player registry failed", "error", err)
 		}
 	}, nil

@@ -17,7 +17,7 @@
 
 ## 服务端对齐条件
 
-- Janus 与 Roma 使用同一可信 etcd 集群，使用相同的 `label.profile`。Janus 的默认本地注册要求 `DEV`。两端的 `label.color` 与客户端 `color` 一致。分片总数 `PANTHEON_SHARDS` 必须一致，默认 1。每个 Room 实例的偏好分片 `PANTHEON_SHARD` 默认 0。
+- Janus、Roma 与 Lares 使用同一可信、地址全寿命稳定的 etcd 集群，使用相同的 `label.profile`。Janus 的默认本地注册要求 `DEV`。两端的 `label.color` 与客户端 `color` 一致。分片总数 `PANTHEON_SHARDS` 必须一致，默认 1。每个 Room 实例的偏好分片 `PANTHEON_SHARD` 默认 0。
 - Lares `secret.yaml` 中的 `token_key` 与 Janus `secret.yaml` 中的 `account_aes_key` 一致。Lares `label.zone` 与已有账号所属区一致。
 - Janus `label.encrypted` 为 `true`。客户端 `client_key`（Ed25519 私钥 PEM）与 Janus `client_cert` 匹配。客户端 `server_cert`（X.509 证书 PEM）与 Janus `server_cert_private_key` 匹配且未过期。
 - 客户端与 Janus 节点的系统时钟偏差在 `±5` 秒内（Janus 握手时间窗）。
@@ -113,3 +113,12 @@ python3 roomdemo/run.py --service /path/to/service.json
 部署时在现有 Janus 配置中设置 label、server 和 `etcd.endpoints`，设置 `PANTHEON_POD_IP` 和 `PANTHEON_GATE_CLUSTER_ID`（可信运维记录的十进制正整数）。六端口必须各不相同，WS 路径为 /ws。只有 IPv4 Pod 的健康监听可绑定 0.0.0.0，实际发布 Pod IP。节点名在整个集群中唯一，原槽和待清理记录继续生效。正常退出后仍由控制器处理待清理记录，请先确认控制器支持目标节点。
 
 只适用于端点稳定的受信网络。注册前每个地址都须能查询 Status，且均属于预期集群，任一无法确认即拒绝注册。运行时不允许将地址指向其他集群。离线检查不验证实际监听、集群可达性、外部客户端适配或生产可用性。
+
+### 多地址 etcd 注册配置
+
+仅面向同一受信、地址全寿命稳定的 etcd 集群扩展多地址注册，不扩副本、不切流，也不自动创建 etcd 集群。
+
+- **五服务配置与兼容规则**：Lares Account / Notice 与 Roma Player / Room / Broadcaster 沿用各自现有 YAML `etcd.endpoints` 数组，采用与 Janus 相同的地址语法限制（1–16 个互不重复的小写 DNS 名或单播 IP 加端口 `host:port`）。单地址且未设置 `PANTHEON_ETCD_CLUSTER_ID` 时保留旧单地址兼容；多地址部署必须显式设置共用环境变量 `PANTHEON_ETCD_CLUSTER_ID`（无前导零的正十进制 `uint64`，显式空值同样拒绝；与 Janus 的 `PANTHEON_GATE_CLUSTER_ID` 取同一集群号）。显式设置该集群 ID 时（包括单地址配置）均按与 Janus 相同的 `host:port` 规则校验端点。
+- **启动预检与运行期切换**：服务在首次 `Grant` 与注册前对全部端点执行有界 `Status` 核验并确认均属于同一预期集群 ID（Roma 覆盖 `ownership.StartForSlot` 中的 boot 与注册两套租约）；混群、超时或任一端点不可确认均零写入并拒绝启动。运行期持续核验 `Grant`、`Txn`、续约与退出响应并防止端点漂移；同集群丢失单点时，由原生客户端沿剩余固定端点切换并保持原租约续存，不盲目重放，失权即拒绝。
+- **共用控制器拓扑前提**：`deploy/` 共用控制器保留原单 etcd 兼容，同时支持显式多地址拓扑，将固定端点组、集群号、进程配置与持久状态绑定一致；写前预检全部端点，所有 `etcdctl` 读写、清理与恢复均共用该固定端点组（不依赖单一失联节点如 `etcd-0` 执行命令）。恢复时拓扑不符立即拒绝；失联、歧义或清理丢回执均不重放，转入只读核对。继续保持原 `DEV`/`local` 与默认 `sim`/`bench` 拓扑，不创建集群。
+- **独立包与回退前提**：独立包保留上方 `janus-registration` 示例，并新增无参入口 `./roomdemo/roma-registry`（输出 `ROMA_REGISTRY_OK`）与 `./roomdemo/lares-registry`（输出 `LARES_REGISTRY_OK`），以及扩展后的 `python3 -B roomdemo/registry/registry_demo.py`（末行 `REGISTRY_OK` 前输出 `MULTI_ENDPOINTS_OK`）。从多地址配置回退至旧单地址前，须先排空在途请求、完成业务对账并确认旧租约与 `pending` 清理记录全部结清，切勿直接切换端点或混用各版程序。
