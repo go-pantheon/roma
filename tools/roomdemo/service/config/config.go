@@ -165,7 +165,7 @@ func validateColor(raw string) bool {
 		return false
 	}
 	for _, r := range raw {
-		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
 			return false
 		}
 	}

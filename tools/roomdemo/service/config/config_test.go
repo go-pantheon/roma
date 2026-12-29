@@ -346,7 +346,7 @@ func TestLoadFieldValidation(t *testing.T) {
 
 	t.Run("color", func(t *testing.T) {
 		t.Parallel()
-		badColors := []string{`""`, `" blue"`, `"blue "`, `"blue 1"`, `"blue\n"`, `"blue\t"`, `123`, `null`, `{}`}
+		badColors := []string{`"bl\u0080ue"`, `"bl\u009fue"`, `""`, `" blue"`, `"blue "`, `"blue 1"`, `"blue\n"`, `"blue\t"`, `123`, `null`, `{}`}
 		for _, v := range badColors {
 			f := validFields()
 			f["color"] = v

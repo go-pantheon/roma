@@ -58,8 +58,8 @@ python3 roomdemo/run.py --service /path/to/service.json
 
 1. 客户端预检本地配置、PEM 密钥证书及两个账号不同。
 2. 房主和访客分别登录 Lares 获取有效票据，核验两个 UID 不同，再分别建立 Janus 加密 TCP 会话。
-3. 建房前，房主使用该 `route_id` 请求 `RoomDetail`。仅当返回 `ErrRoomNotFound` 且 `Room` 为空时才允许发起建房。旧房（包括同房主、同类型）、错误、未知或超时均在发送建房请求前退出。
-4. 房主调用 `CreateRoom`，核验房主、唯一成员、空申请列表、`room_type` 和 `room_id`。
+3. 房主按该 `route_id` 请求 `RoomDetail`。查到开放房间时，即使房主、类型相同也会退出。只有收到 `ErrRoomNotFound` 且 `Room` 为空才继续。这个结果也可能表示房间已关闭。
+4. 房主调用一次 `CreateRoom`。若该房号已关闭，服务端保留关闭记录并拒绝创建，客户端随即退出，不发送申请或审批。创建成功时核验房主、唯一成员、空申请列表、`room_type` 和 `room_id`。
 5. 访客调用 `RequestToJoinRoom` 申请加入。房主调用 `RoomDetail`，核验唯一待审申请且房间基础信息未变化。
 6. 房主调用 `ApproveRequestToJoinRoom` 批准。双方重读 `RoomDetail`，核验完整成员和房间信息完全一致。
 

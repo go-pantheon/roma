@@ -58,6 +58,10 @@ func (p peer) Room(_ context.Context, id int64, op seq.RoomSeq, in, out proto.Me
 		out.(*msg.SCRoomDetail).Code = msg.SCRoomDetail_ErrRoomNotFound
 	case 2:
 		require.Equal(p.t, int64(4), in.(*msg.CSCreateRoom).RoomType)
+		if p.fault == "closed" {
+			out.(*msg.SCCreateRoom).Code = msg.SCCreateRoom_ErrAlreadyInRoom
+			return nil
+		}
 		if p.fault == "wrong creator" {
 			view.Basic.Creator = user(82)
 		}
@@ -99,7 +103,7 @@ func (p peer) Room(_ context.Context, id int64, op seq.RoomSeq, in, out proto.Me
 
 func TestRoomFlow(t *testing.T) {
 	t.Parallel()
-	for fault, count := range map[string]int{"": 7, "same uid": 0, "existing": 1, "unavailable": 1, "wrong creator": 2, "wrong room": 2, "rejected": 3, "wrong request": 4, "unknown": 5, "wrong member": 6, "divergent": 7} {
+	for fault, count := range map[string]int{"": 7, "same uid": 0, "existing": 1, "closed": 2, "unavailable": 1, "wrong creator": 2, "wrong room": 2, "rejected": 3, "wrong request": 4, "unknown": 5, "wrong member": 6, "divergent": 7} {
 		t.Run(fault, func(t *testing.T) {
 			t.Parallel()
 			s := &script{t: t, fault: fault}
