@@ -1,6 +1,8 @@
 package domain
 
 import (
+	"math"
+
 	"github.com/go-pantheon/roma/app/player/internal/app/storage/gate/domain/object"
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	"github.com/go-pantheon/roma/gamedata"
@@ -8,63 +10,97 @@ import (
 	"github.com/pkg/errors"
 )
 
-func (do *StorageDomain) Cost(ctx core.Context, toCosts *gamedata.Costs) (err error) {
-	if err = do.Recover(ctx); err != nil {
+func (do *StorageDomain) Cost(ctx core.Context, toCosts *gamedata.Costs) error {
+	if err := do.Recover(ctx); err != nil {
 		do.log.ErrorContext(ctx, "recover failed before cost", "uid", ctx.UID(), "error", err)
+		return err
 	}
 
-	if err = do.CanCost(ctx, toCosts); err != nil {
+	notify, err := do.Spend(ctx, toCosts)
+	if err != nil {
 		return err
+	}
+
+	if notify != nil {
+		notify()
+	}
+
+	return nil
+}
+
+// Spend uses current balances without triggering recovery. The caller runs
+// the returned notification after applying related changes in this callback.
+func (do *StorageDomain) Spend(ctx core.Context, toCosts *gamedata.Costs) (func(), error) {
+	if err := do.CanCost(ctx, toCosts); err != nil {
+		return nil, err
+	}
+
+	if toCosts == nil || toCosts.IsEmpty() {
+		return nil, nil
 	}
 
 	storage := ctx.User().Storage()
 	updateInfo := object.NewUpdateInfo(ctx.Now(), object.UpdateTypeSub)
 
-	toCosts.Walk(func(itemCost *gamedata.ItemCost) bool {
-		item := storage.Items[itemCost.Data().Id()]
-		if item == nil {
-			err = errors.Wrapf(zerrors.ErrCostInsufficient, "Data=ResourceItemData id=%d", itemCost.Data().Id())
-			return false
+	changed := false
+	for _, cost := range toCosts.ItemList() {
+		if cost.Amount() == 0 {
+			continue
 		}
-
-		item.Sub(itemCost.Amount())
-		updateInfo.AddItem(itemCost.Data(), itemCost.Amount())
-
-		return true
-	})
-
-	if err != nil {
-		return err
+		storage.Items[cost.Data().Id()].Sub(cost.Amount())
+		updateInfo.AddItem(cost.Data(), cost.Amount())
+		changed = true
+	}
+	if !changed {
+		return nil, nil
 	}
 
 	ctx.Changed(object.ModuleKey)
 
-	do.AfterUpdate(ctx, updateInfo, 0, false)
+	notice := do.captureNotice(ctx, updateInfo)
 
-	return nil
+	return func() {
+		notice.notify(ctx, false)
+	}, nil
 }
 
-func (do *StorageDomain) CanCost(ctx core.Context, toCosts *gamedata.Costs) (err error) {
+func (do *StorageDomain) CanCost(ctx core.Context, toCosts *gamedata.Costs) error {
+	if toCosts == nil || toCosts.IsEmpty() {
+		return nil
+	}
+
 	storage := ctx.User().Storage()
+	required := make(map[int64]uint64, len(toCosts.ItemList()))
+
+	var err error
 
 	toCosts.Walk(func(itemCost *gamedata.ItemCost) bool {
-		item, ok := storage.Items[itemCost.Data().Id()]
-		if !ok {
-			err = errors.Wrapf(zerrors.ErrCostInsufficient, "Data=ResourceItemData id=%d", itemCost.Data().Id())
+		if itemCost == nil || itemCost.Data() == nil {
+			err = errors.Wrapf(zerrors.ErrGameDataNotFound, "Data=ResourceItemData")
 			return false
 		}
 
-		if item.Amount() < itemCost.Amount() {
-			err = errors.Wrapf(zerrors.ErrCostInsufficient, "Data=ResourceItemData id=%d", itemCost.Data().Id())
+		id := itemCost.Data().Id()
+		amount := itemCost.Amount()
+		if amount == 0 {
+			return true
+		}
+
+		item := storage.Items[id]
+		if item == nil {
+			err = errors.Wrapf(zerrors.ErrCostInsufficient, "Data=ResourceItemData id=%d", id)
 			return false
 		}
 
+		prev := required[id]
+		if amount > math.MaxUint64-prev || item.Amount() < prev+amount {
+			err = errors.Wrapf(zerrors.ErrCostInsufficient, "Data=ResourceItemData id=%d", id)
+			return false
+		}
+
+		required[id] = prev + amount
 		return true
 	})
 
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return err
 }

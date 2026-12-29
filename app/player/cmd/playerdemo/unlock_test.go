@@ -29,6 +29,8 @@ func TestUnlockRecovery(t *testing.T) {
 	var out bytes.Buffer
 	require.NoError(t, runUnlock(t.Context(), repo, &out))
 	require.Contains(t, out.String(), "还差 1 份")
+	require.Contains(t, out.String(), "升级失败，未扣料")
+	require.Contains(t, out.String(), "角色 1 升到 2 级")
 	require.True(t, strings.HasSuffix(out.String(), "\nUNLOCKED 17 2\n"))
 	s := repo.Snapshot()
 	require.Equal(t, 2, s.acquires)
@@ -47,6 +49,9 @@ func TestUnlockRecovery(t *testing.T) {
 	require.Contains(t, heroes, "2")
 	items := modules["storage"].(bson.M)["storage"].(bson.M)["items"].(bson.M)
 	require.Equal(t, int64(0), items["5"])
+	require.Equal(t, int64(0), items["3"])
+	require.Equal(t, int64(0), items["4"])
+	require.Equal(t, int64(2), heroes["1"].(bson.M)["level"])
 }
 
 func TestUnlockCLI(t *testing.T) {
@@ -152,6 +157,10 @@ func TestUnlockDamagedSave(t *testing.T) {
 			list := r.doc["modules"].(bson.M)["hero"].(bson.M)["hero_list"].(bson.M)
 			delete(list["heroes"].(bson.M), "2")
 		}, "角色列表"},
+		{"lost_upgrade", func(r *memoryUserRepo) {
+			list := r.doc["modules"].(bson.M)["hero"].(bson.M)["hero_list"].(bson.M)
+			list["heroes"].(bson.M)["1"].(bson.M)["level"] = int64(1)
+		}, "等级"},
 		{"wrong_version", func(r *memoryUserRepo) {
 			r.version++
 			r.doc["version"] = r.version

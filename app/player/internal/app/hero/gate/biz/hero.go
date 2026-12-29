@@ -2,6 +2,7 @@ package biz
 
 import (
 	"log/slog"
+	"slices"
 
 	"github.com/go-pantheon/roma/app/player/internal/app/hero/gate/domain"
 	"github.com/go-pantheon/roma/app/player/internal/app/hero/gate/domain/object"
@@ -11,7 +12,6 @@ import (
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
 	climod "github.com/go-pantheon/roma/gen/api/client/module"
 	cliseq "github.com/go-pantheon/roma/gen/api/client/sequence"
-	"github.com/go-pantheon/roma/pkg/universe/life"
 )
 
 func NewHeroUseCase(mgr *core.Manager, logger *slog.Logger,
@@ -20,20 +20,18 @@ func NewHeroUseCase(mgr *core.Manager, logger *slog.Logger,
 ) *HeroUseCase {
 	uc := &HeroUseCase{
 		log:       logger.With("module", "player/hero/gate/biz"),
-		mgr:       mgr,
 		heroDo:    heroDo,
 		storageDo: storageDo,
 	}
 
 	mgr.RegisterOnCreatedEvent(uc.onCreated)
-	mgr.RegisterEvent(core.EventStorageItemUpdated, uc.OnStorageUpdated)
+	storageDo.OnItemsAdded(uc.onItemsAdded)
 
 	return uc
 }
 
 type HeroUseCase struct {
 	log       *slog.Logger
-	mgr       *core.Manager
 	heroDo    *domain.HeroDomain
 	storageDo *storagedo.StorageDomain
 }
@@ -51,68 +49,57 @@ func (uc *HeroUseCase) onCreated(ctx core.Context) error {
 	return nil
 }
 
-func (uc *HeroUseCase) OnStorageUpdated(ctx core.Context, arg *life.EventArg) error {
-	itemIds := life.GetArg[[]int64](arg, core.ArgKeyStorageItemIDs)
-
-	var needUnlock bool
-
-	for _, itemId := range itemIds {
-		if itemData := gamedata.GetResourceItemData(itemId); itemData != nil {
-			if itemData.Type == gamedata.ItemTypeHeroPiece {
-				needUnlock = true
-				break
-			}
-		}
-	}
-
-	if !needUnlock {
+func (uc *HeroUseCase) onItemsAdded(ctx core.Context, itemIDs []int64) func() {
+	if !slices.ContainsFunc(itemIDs, func(id int64) bool {
+		item := gamedata.GetResourceItemData(id)
+		return item != nil && item.Type == gamedata.ItemTypeHeroPiece
+	}) {
 		return nil
 	}
 
-	newHeroes := make([]*object.Hero, 0, len(gamedata.GetHeroBaseDataList()))
-
 	heroes := ctx.User().HeroList().Heroes
-	for _, heroData := range gamedata.GetHeroBaseDataList() {
-		if _, ok := heroes[heroData.ID]; ok {
+	var costs []func()
+	msg := &climsg.SCPushHeroUnlock{}
+	for _, d := range gamedata.GetHeroBaseDataList() {
+		if heroes[d.ID] != nil || uc.storageDo.CanCost(ctx, d.CostCosts) != nil {
 			continue
 		}
-
-		if uc.storageDo.CanCost(ctx, heroData.CostCosts) == nil {
-			if newHero, err := uc.unlockHero(ctx, heroData, heroData.CostCosts); err != nil {
-				uc.log.ErrorContext(ctx, "unlock hero failed", "error", err)
-			} else {
-				newHeroes = append(newHeroes, newHero)
-			}
+		hero, notify, err := uc.unlockHero(ctx, d)
+		if err != nil {
+			uc.log.ErrorContext(ctx, "unlock hero failed", "hero", d.ID, "error", err)
+			continue
 		}
-	}
-
-	msg := &climsg.SCPushHeroUnlock{
-		Heroes: make([]*climsg.HeroProto, 0, len(newHeroes)),
-	}
-
-	for _, hero := range newHeroes {
+		if notify != nil {
+			costs = append(costs, notify)
+		}
 		msg.Heroes = append(msg.Heroes, hero.EncodeClient())
 	}
-
-	_ = ctx.Push(int32(climod.ModuleID_Hero), int32(cliseq.HeroSeq_PushHeroUnlock), ctx.UID(), msg)
-
-	return nil
-}
-
-func (uc *HeroUseCase) unlockHero(ctx core.Context, d *gamedata.HeroBaseData, cost *gamedata.Costs) (*object.Hero, error) {
-	hero, err := uc.heroDo.PrepareUnlockHero(ctx, d)
-	if err != nil {
-		return nil, err
+	if len(msg.Heroes) == 0 {
+		return nil
 	}
 
-	if err := uc.storageDo.Cost(ctx, cost); err != nil {
-		return nil, err
+	// Storage publishes the addition first, then each debit and the unlocks.
+	return func() {
+		for _, notify := range costs {
+			notify()
+		}
+		_ = ctx.Push(int32(climod.ModuleID_Hero), int32(cliseq.HeroSeq_PushHeroUnlock), ctx.UID(), msg)
+	}
+}
+
+func (uc *HeroUseCase) unlockHero(ctx core.Context, d *gamedata.HeroBaseData) (*object.Hero, func(), error) {
+	hero, err := uc.heroDo.PrepareUnlockHero(ctx, d)
+	if err != nil {
+		return nil, nil, err
+	}
+	notify, err := uc.storageDo.Spend(ctx, d.CostCosts)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	uc.heroDo.InstallHero(ctx, hero)
 	ctx.Changed(object.ModuleKey)
-
-	return hero, nil
+	return hero, notify, nil
 }
 
 func (uc *HeroUseCase) HeroLevelUpgrade(ctx core.Context, cs *climsg.CSHeroLevelUpgrade) (*climsg.SCHeroLevelUpgrade, error) {
@@ -136,16 +123,26 @@ func (uc *HeroUseCase) HeroLevelUpgrade(ctx core.Context, cs *climsg.CSHeroLevel
 		return sc, nil
 	}
 
+	var notify func()
 	if len(levelData.Cost) > 0 {
-		if err := uc.storageDo.Cost(ctx, levelData.CostCosts); err != nil {
+		if err := uc.storageDo.Recover(ctx); err != nil {
+			uc.log.ErrorContext(ctx, "recover before hero upgrade failed", "uid", ctx.UID(), "error", err)
+			sc.Code = climsg.SCHeroLevelUpgrade_ErrUnspecified
+			return sc, nil
+		}
+		var err error
+		notify, err = uc.storageDo.Spend(ctx, levelData.CostCosts)
+		if err != nil {
 			sc.Code = climsg.SCHeroLevelUpgrade_ErrCostNotEnough
 			return sc, nil
 		}
 	}
 
 	hero.Level = levelData.Level
-
 	ctx.Changed(object.ModuleKey)
+	if notify != nil {
+		notify()
+	}
 
 	sc.Code = climsg.SCHeroLevelUpgrade_Succeeded
 	sc.Hero = hero.EncodeClient()

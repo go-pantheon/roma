@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/go-pantheon/fabrica-net/xnet"
@@ -18,21 +19,41 @@ import (
 
 // 只在同一玩家的事件队列中记录和检查，停机后再核对最终结果。
 type unlockTrace struct {
-	events   []uint64
-	balances []uint64
-	heroes   []int64
-	err      error
+	upgradeEvents, upgradePushes []map[int64]uint64
+	events                       []uint64
+	balances                     []uint64
+	heroes                       []int64
+	err                          error
 }
 
-func (t *unlockTrace) onItems(c core.Context, arg *life.EventArg) error {
+func (t *unlockTrace) onItems(_ core.Context, arg *life.EventArg) error {
 	ids := life.GetArg[[]int64](arg, core.ArgKeyStorageItemIDs)
-	item := c.User().Storage().Items[5]
-	if !slices.Equal(ids, []int64{5}) || item == nil {
-		t.err = errors.New("材料更新事件未包含道具 5 的余额")
+	amounts := life.GetArg[[]uint64](arg, core.ArgKeyStorageItemBalances)
+	if len(ids) == 0 || len(ids) != len(amounts) {
+		t.err = errors.New("材料更新事件缺少余额快照")
 		return t.err
 	}
-	t.events = append(t.events, item.Amount())
+	if slices.Equal(ids, []int64{5}) {
+		t.events = append(t.events, amounts[0])
+		return nil
+	}
+	event := make(map[int64]uint64, len(ids))
+	for i, id := range ids {
+		event[id] = amounts[i]
+	}
+	t.upgradeEvents = append(t.upgradeEvents, event)
 	return nil
+}
+
+func (t *unlockTrace) checkUpgrade(upgraded bool) error {
+	var want []map[int64]uint64
+	if upgraded {
+		want = []map[int64]uint64{{3: 20}, {4: 2}, {3: 0, 4: 0}}
+	}
+	if !slices.EqualFunc(t.upgradeEvents, want, maps.Equal) || !slices.EqualFunc(t.upgradePushes, want, maps.Equal) {
+		return fmt.Errorf("升级材料事件 %v 或通知 %v 与预期不符", t.upgradeEvents, t.upgradePushes)
+	}
+	return t.err
 }
 
 func (t *unlockTrace) receive(out xnet.TunnelMessage) error {
@@ -55,7 +76,11 @@ func (t *unlockTrace) record(r *intra.TunnelResponse) error {
 			return err
 		}
 		amount, ok := update.Items[5]
-		if !ok || len(update.Items) != 1 || len(update.Packs) != 0 {
+		if !ok && len(update.Packs) == 0 {
+			t.upgradePushes = append(t.upgradePushes, update.Items)
+			return nil
+		}
+		if len(update.Items) != 1 || len(update.Packs) != 0 {
 			return errors.New("材料通知内容异常")
 		}
 		t.balances = append(t.balances, amount)
@@ -64,7 +89,7 @@ func (t *unlockTrace) record(r *intra.TunnelResponse) error {
 		if err := proto.Unmarshal(r.Data, &unlock); err != nil {
 			return err
 		}
-		if len(unlock.Heroes) != 0 && !slices.Equal(t.balances, []uint64{5, 6, 0}) {
+		if len(unlock.Heroes) != 1 || !slices.Equal(t.balances, []uint64{5, 6, 0}) {
 			return errors.New("扣料完成前收到解锁通知")
 		}
 		for _, h := range unlock.Heroes {

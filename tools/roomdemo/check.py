@@ -37,13 +37,15 @@ def check(package):
             if result.returncode != 2 or result.stdout:
                 raise RuntimeError(f"conflicting unlock modes accepted: {result}")
         result = invoke(*launcher, "--unlock")
-        if result.returncode or not result.stdout.endswith("完成 · 玩家 17 · 角色 2 已解锁 · 重载核对通过\n"):
+        if (result.returncode or "升级失败，未扣料" not in result.stdout or
+                "角色 1 升到 2 级" not in result.stdout or
+                not result.stdout.endswith("完成 · 玩家 17 · 角色 2 已解锁 · 重载核对通过\n")):
             raise RuntimeError(f"unlock and reload failed: {result}")
         without_data = shutil.copy(package / "roma-player", empty)
         result = invoke(without_data, "--unlock")
         if result.returncode != 1 or "UNLOCKED" in result.stdout or "panic:" in result.stderr:
             raise RuntimeError(f"unexpected missing catalog behavior: {result}")
-        print("unlock, reload and missing catalog OK")
+        print("unlock, upgrade, reload and missing catalog OK")
 
         for flags in (("--idle",), ("--room", "72")):
             result = invoke(*launcher, "--player", *flags)

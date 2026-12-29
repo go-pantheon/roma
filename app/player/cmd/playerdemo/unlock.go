@@ -18,6 +18,7 @@ import (
 	userobj "github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain/object"
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	"github.com/go-pantheon/roma/gamedata"
+	msg "github.com/go-pantheon/roma/gen/api/client/message"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 )
@@ -58,7 +59,7 @@ func runUnlock(ctx context.Context, repo *memoryUserRepo, out io.Writer) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(out, "重新加载版本 %d，角色 1 和 2 均在，材料余额为 0，未重复扣料、授予或保存。\nUNLOCKED 17 2\n", first.version)
+	_, err = fmt.Fprintf(out, "重新加载版本 %d，角色 1 为 2 级，角色 2 为 1 级，材料余额为 0，未重复扣料、授予或保存。\nUNLOCKED 17 2\n", first.version)
 	return err
 }
 
@@ -68,11 +69,11 @@ func unlockGeneration(ctx context.Context, repo *memoryUserRepo, previous repoSn
 	items := storage.NewStorageDomain(log)
 	var trace unlockTrace
 	mgr.RegisterEvent(core.EventStorageItemUpdated, trace.onItems)
-	herobiz.NewHeroUseCase(mgr, log, hero.NewHeroDomain(log), items)
+	heroes := herobiz.NewHeroUseCase(mgr, log, hero.NewHeroDomain(log), items)
 
 	var err error
 	if !previous.exists {
-		err = earnHero(ctx, mgr, items, &trace, out)
+		err = earnHero(ctx, mgr, heroes, items, &trace, out)
 	} else {
 		// 无开发者身份的离线 Execute 只允许加载现有玩家。
 		err = mgr.Execute(ctx, demoUID, core.NewResponser(trace.receive), func(c life.Context) error {
@@ -80,7 +81,7 @@ func unlockGeneration(ctx context.Context, repo *memoryUserRepo, previous repoSn
 			if u.Version != previous.version || u.ServerVersion != profile.Version() {
 				return fmt.Errorf("重载版本不符：%d，%s", u.Version, u.ServerVersion)
 			}
-			return checkUnlocked(u)
+			return checkUpgraded(u)
 		})
 	}
 	stopCtx, cancel := context.WithTimeout(context.Background(), managerStopBudget)
@@ -93,9 +94,9 @@ func unlockGeneration(ctx context.Context, repo *memoryUserRepo, previous repoSn
 		return repoSnapshot{}, err
 	}
 	if previous.exists {
-		return snap, trace.check(nil, nil)
+		return snap, errors.Join(trace.check(nil, nil), trace.checkUpgrade(false))
 	}
-	return snap, trace.check([]uint64{5, 6, 0}, []int64{2})
+	return snap, errors.Join(trace.check([]uint64{5, 6, 0}, []int64{2}), trace.checkUpgrade(true))
 }
 
 func checkRelease(node ownership.Node, prev, snap repoSnapshot) error {
@@ -113,7 +114,7 @@ func checkRelease(node ownership.Node, prev, snap repoSnapshot) error {
 	return nil
 }
 
-func earnHero(ctx context.Context, mgr *core.Manager, items *storage.StorageDomain, trace *unlockTrace, out io.Writer) error {
+func earnHero(ctx context.Context, mgr *core.Manager, heroes *herobiz.HeroUseCase, items *storage.StorageDomain, trace *unlockTrace, out io.Writer) error {
 	s, err := mgr.Connect(demoGateContext(ctx, "unlock"), demoUID, core.NewResponser(trace.receive))
 	if err != nil {
 		return err
@@ -125,12 +126,18 @@ func earnHero(ctx context.Context, mgr *core.Manager, items *storage.StorageDoma
 			return err
 		}
 		return s.Call(func(c life.Context, _ *ownership.Window) error {
-			return items.Add(c.(core.Context), storage.WithItems(prize))
+			if err := items.Add(c.(core.Context), storage.WithItems(prize)); err != nil {
+				return err
+			}
+			if amount == 1 {
+				return checkUnlocked(c.(core.Context).User())
+			}
+			return nil
 		})
 	}
 	if err := s.Call(func(c life.Context, _ *ownership.Window) error {
 		u := c.(core.Context).User()
-		if err := checkHeroes(u, 1); err != nil {
+		if err := checkHeroes(u, map[int64]int64{1: 1}); err != nil {
 			return err
 		}
 		if u.Storage().Items[5] != nil {
@@ -148,7 +155,7 @@ func earnHero(ctx context.Context, mgr *core.Manager, items *storage.StorageDoma
 		if item := u.Storage().Items[5]; item == nil || item.Amount() != 5 {
 			return errors.New("材料不足时余额应为 5")
 		}
-		return errors.Join(checkHeroes(u, 1), trace.check([]uint64{5}, nil))
+		return errors.Join(checkHeroes(u, map[int64]int64{1: 1}), trace.check([]uint64{5}, nil))
 	}); err != nil {
 		return err
 	}
@@ -158,27 +165,34 @@ func earnHero(ctx context.Context, mgr *core.Manager, items *storage.StorageDoma
 	if err := add(1); err != nil {
 		return err
 	}
-	// Add 的事件会调用 Cost，再排入一次材料更新。等外层事件完成后再排入检查。
-	if err := s.Call(func(life.Context, *ownership.Window) error { return nil }); err != nil {
-		return err
-	}
 	if err := s.Call(func(c life.Context, _ *ownership.Window) error {
 		return errors.Join(checkUnlocked(c.(core.Context).User()), trace.check([]uint64{5, 6, 0}, []int64{2}))
 	}); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintln(out, "再获得 1 份材料，凑齐并消耗 6 份，余额变为 0。收到一次角色 2 解锁通知。")
+	if _, err = fmt.Fprintln(out, "再获得 1 份材料，凑齐并消耗 6 份，余额变为 0。收到一次角色 2 解锁通知。"); err != nil {
+		return err
+	}
+	if err := s.Call(func(c life.Context, _ *ownership.Window) error {
+		return upgrade(c.(core.Context), heroes, items)
+	}); err != nil {
+		return err
+	}
+	if err := s.Call(func(life.Context, *ownership.Window) error { return trace.checkUpgrade(true) }); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(out, "缺少道具 4 时升级失败，未扣料。补齐后消耗道具 3 × 20 和道具 4 × 2，角色 1 升到 2 级。")
 	return err
 }
 
-func checkHeroes(u *userobj.User, ids ...int64) error {
+func checkHeroes(u *userobj.User, levels map[int64]int64) error {
 	heroes := u.HeroList().Heroes
-	if u.ID != demoUID || len(heroes) != len(ids) {
-		return fmt.Errorf("玩家 %d 的角色列表应为 %v", demoUID, ids)
+	if u.ID != demoUID || len(heroes) != len(levels) {
+		return fmt.Errorf("玩家 %d 的角色列表应为 %v", u.ID, levels)
 	}
-	for _, id := range ids {
-		if h := heroes[id]; h == nil || h.Id != id || h.Level != 1 {
-			return fmt.Errorf("角色 %d 缺失或初始等级不符", id)
+	for id, want := range levels {
+		if h := heroes[id]; h == nil || h.Id != id || h.Level != want {
+			return fmt.Errorf("角色 %d 缺失或等级不符", id)
 		}
 	}
 	return nil
@@ -188,5 +202,51 @@ func checkUnlocked(u *userobj.User) error {
 	if item := u.Storage().Items[5]; item == nil || item.Amount() != 0 {
 		return errors.New("材料 5 的零余额记录缺失或数值不符")
 	}
-	return checkHeroes(u, 1, 2)
+	return checkHeroes(u, map[int64]int64{1: 1, 2: 1})
+}
+
+func upgrade(ctx core.Context, heroes *herobiz.HeroUseCase, items *storage.StorageDomain) error {
+	add := func(id int64, n uint64) error {
+		prize, err := gamedata.TryNewItemPrize(id, n)
+		if err != nil {
+			return err
+		}
+		return items.Add(ctx, storage.WithItems(prize))
+	}
+	if err := add(3, 20); err != nil {
+		return err
+	}
+	req := &msg.CSHeroLevelUpgrade{HeroId: 1}
+	res, err := heroes.HeroLevelUpgrade(ctx, req)
+	if err != nil {
+		return err
+	}
+	u := ctx.User()
+	if res == nil || res.Code != msg.SCHeroLevelUpgrade_ErrCostNotEnough || res.Hero != nil ||
+		u.Storage().Items[3] == nil || u.Storage().Items[3].Amount() != 20 || u.Storage().Items[4] != nil {
+		return errors.New("材料不足时升级结果或余额异常")
+	}
+	if err := checkUnlocked(u); err != nil {
+		return err
+	}
+	if err := add(4, 2); err != nil {
+		return err
+	}
+	res, err = heroes.HeroLevelUpgrade(ctx, req)
+	if err != nil {
+		return err
+	}
+	if res == nil || res.Code != msg.SCHeroLevelUpgrade_Succeeded || res.Hero.GetId() != 1 || res.Hero.GetLevel() != 2 {
+		return errors.New("材料齐备后升级应返回角色 1 的新等级")
+	}
+	return checkUpgraded(u)
+}
+
+func checkUpgraded(u *userobj.User) error {
+	for _, id := range []int64{3, 4, 5} {
+		if item := u.Storage().Items[id]; item == nil || item.Amount() != 0 {
+			return fmt.Errorf("材料 %d 的零余额记录缺失或数值不符", id)
+		}
+	}
+	return checkHeroes(u, map[int64]int64{1: 2, 2: 1})
 }

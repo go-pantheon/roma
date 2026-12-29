@@ -3,6 +3,7 @@ package domain
 import (
 	"log/slog"
 	"maps"
+	"slices"
 
 	"github.com/go-pantheon/roma/app/player/internal/app/storage/gate/domain/object"
 	"github.com/go-pantheon/roma/app/player/internal/core"
@@ -24,13 +25,24 @@ func NewStorageDomain(logger *slog.Logger) *StorageDomain {
 
 type StorageDomain struct {
 	log *slog.Logger
+
+	onItemsAdded func(core.Context, []int64) func()
 }
 
-func (do *StorageDomain) AfterUpdate(ctx core.Context, updateInfo *object.UpdateInfo, src adv1.ItemSource, silent bool) {
-	if updateInfo == nil {
-		return
-	}
+// OnItemsAdded is set once during service assembly, before any player starts.
+// The hook mutates this player synchronously and returns only pending notifications.
+func (do *StorageDomain) OnItemsAdded(fn func(core.Context, []int64) func()) {
+	do.onItemsAdded = fn
+}
 
+type updateNotice struct {
+	itemIds      []int64
+	itemBalances []uint64
+	packIds      []int64
+	amountMsg    *climsg.SCPushItemUpdated
+}
+
+func (do *StorageDomain) captureNotice(ctx core.Context, updateInfo *object.UpdateInfo) *updateNotice {
 	var (
 		itemIds   = make([]int64, 0, 16)
 		packIds   = make([]int64, 0, 16)
@@ -53,6 +65,12 @@ func (do *StorageDomain) AfterUpdate(ctx core.Context, updateInfo *object.Update
 		}
 	})
 
+	slices.Sort(itemIds)
+	itemBalances := make([]uint64, len(itemIds))
+	for i, id := range itemIds {
+		itemBalances[i] = amountMsg.Items[id]
+	}
+
 	updateInfo.WalkPack(func(d *gamedata.ResourcePackData, _ uint64) {
 		id := d.Id()
 		packIds = append(packIds, id)
@@ -64,13 +82,53 @@ func (do *StorageDomain) AfterUpdate(ctx core.Context, updateInfo *object.Update
 		}
 	})
 
-	_ = ctx.EmitEvent(core.EventStorageItemUpdated, life.With(core.ArgKeyStorageItemIDs, itemIds))
-	_ = ctx.EmitEvent(core.EventStoragePackUpdated, life.With(core.ArgKeyStoragePackIDs, packIds))
+	slices.Sort(packIds)
+
+	return &updateNotice{
+		itemIds:      itemIds,
+		itemBalances: itemBalances,
+		packIds:      packIds,
+		amountMsg:    amountMsg,
+	}
+}
+
+func (n *updateNotice) notify(ctx core.Context, silent bool) {
+	if len(n.itemIds) > 0 {
+		_ = ctx.EmitEvent(
+			core.EventStorageItemUpdated,
+			life.With(core.ArgKeyStorageItemIDs, n.itemIds),
+			life.With(core.ArgKeyStorageItemBalances, n.itemBalances),
+		)
+	}
+
+	if len(n.packIds) > 0 {
+		_ = ctx.EmitEvent(core.EventStoragePackUpdated, life.With(core.ArgKeyStoragePackIDs, n.packIds))
+	}
+
+	if !silent && (len(n.itemIds) > 0 || len(n.packIds) > 0) {
+		_ = ctx.Push(int32(climod.ModuleID_Storage), int32(cliseq.StorageSeq_PushItemUpdated), ctx.UID(), n.amountMsg)
+	}
+}
+
+func (do *StorageDomain) AfterUpdate(ctx core.Context, updateInfo *object.UpdateInfo, src adv1.ItemSource, silent bool) {
+	if updateInfo == nil {
+		return
+	}
+
+	notice := do.captureNotice(ctx, updateInfo)
+	if len(notice.itemIds) == 0 && len(notice.packIds) == 0 {
+		return
+	}
 
 	ctx.Changed(object.ModuleKey)
 
-	if !silent {
-		_ = ctx.Push(int32(climod.ModuleID_Storage), int32(cliseq.StorageSeq_PushItemUpdated), ctx.UID(), amountMsg)
+	var post func()
+	if updateInfo.Type() == object.UpdateTypeAdd && len(notice.itemIds) > 0 && do.onItemsAdded != nil {
+		post = do.onItemsAdded(ctx, slices.Clone(notice.itemIds))
+	}
+	notice.notify(ctx, silent)
+	if post != nil {
+		post()
 	}
 }
 
@@ -168,10 +226,19 @@ func (do *StorageDomain) Recover(ctx core.Context) error {
 	storage := ctx.User().Storage()
 	ctime := ctx.Now()
 
+	pending := make([]*object.RecoveryInfo, 0, len(storage.RecoveryInfos))
 	prizeList := make([]*gamedata.ItemPrize, 0, len(storage.RecoveryInfos))
 
 	for _, rec := range storage.RecoveryInfos {
-		toAdd := rec.Recover(ctime)
+		if rec == nil {
+			return errors.Wrapf(zerrors.ErrGameDataNotFound, "Data=RecoveryInfo")
+		}
+
+		toAdd, touch := rec.PreviewRecover(ctime)
+		if !touch {
+			continue
+		}
+
 		if toAdd > 0 {
 			prize, err := gamedata.TryNewItemPrize(rec.Id, toAdd)
 			if err != nil {
@@ -180,11 +247,26 @@ func (do *StorageDomain) Recover(ctx core.Context) error {
 
 			prizeList = append(prizeList, prize)
 		}
+
+		pending = append(pending, rec)
 	}
 
-	if len(prizeList) == 0 {
+	if len(pending) == 0 {
 		return nil
 	}
 
-	return do.Add(ctx, WithItems(prizeList...), WithSilent(true))
+	var update *object.UpdateInfo
+	if len(prizeList) > 0 {
+		var err error
+		update, err = do.addItems(ctx, prizeList...)
+		if err != nil {
+			return err
+		}
+	}
+	for _, rec := range pending {
+		rec.CommitRecover(ctime)
+	}
+	ctx.Changed(object.ModuleKey)
+	do.AfterUpdate(ctx, update, 0, true)
+	return nil
 }

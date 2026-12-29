@@ -50,7 +50,7 @@ func (m *eventFuncMap) get(t WorkerEventType) []eventFunc {
 }
 
 type EventArgValue interface {
-	int64 | string | float64 | []int64 | []string | []float64
+	int64 | string | float64 | []int64 | []uint64 | []string | []float64
 }
 
 type WithArg func(arg *EventArg)

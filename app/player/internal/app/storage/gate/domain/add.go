@@ -54,6 +54,7 @@ func WithSilent(silent bool) WithAddArg {
 func (do *StorageDomain) Add(ctx core.Context, opts ...WithAddArg) error {
 	if err := do.Recover(ctx); err != nil {
 		do.log.ErrorContext(ctx, "recover failed before add", "uid", ctx.UID(), "error", err)
+		return err
 	}
 
 	arg := &addArg{}
@@ -78,6 +79,10 @@ func (do *StorageDomain) Add(ctx core.Context, opts ...WithAddArg) error {
 		if err := do.CanAddPackPrizes(arg.packs...); err != nil {
 			return err
 		}
+	}
+
+	if len(arg.prizes) == 0 && len(arg.items) == 0 && len(arg.packs) == 0 {
+		return nil
 	}
 
 	updateInfo := object.NewUpdateInfo(ctx.Now(), object.UpdateTypeAdd)
@@ -140,7 +145,7 @@ func (do *StorageDomain) CanAddItemPrizes(items ...*gamedata.ItemPrize) (err err
 	}
 
 	for _, item := range items {
-		if item.Data() == nil {
+		if item == nil || item.Data() == nil {
 			return errors.Wrapf(zerrors.ErrGameDataNotFound, "Data=ResourceItemData")
 		}
 
@@ -179,7 +184,7 @@ func (do *StorageDomain) CanAddPackPrizes(packs ...*gamedata.PackPrize) error {
 	}
 
 	for _, pack := range packs {
-		if pack.Data() == nil {
+		if pack == nil || pack.Data() == nil {
 			return errors.Wrapf(zerrors.ErrGameDataNotFound, "Data=ResourcePackData")
 		}
 
@@ -219,6 +224,10 @@ func (do *StorageDomain) addPrizes(ctx core.Context, prizes ...*gamedata.Prizes)
 
 func (do *StorageDomain) CanAddPrizes(prizesList ...*gamedata.Prizes) error {
 	for _, prizes := range prizesList {
+		if prizes == nil {
+			return errors.Wrapf(zerrors.ErrEmptyPrize, "Data=Prizes")
+		}
+
 		if err := do.CanAddItemPrizes(prizes.ItemPrizes()...); err != nil {
 			return err
 		}

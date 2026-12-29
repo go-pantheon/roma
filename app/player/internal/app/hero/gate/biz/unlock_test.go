@@ -156,7 +156,8 @@ func TestUnlockHeroConstructionFailurePreservesState(t *testing.T) {
 		beforeItems = maps.Clone(ctx.User().Storage().EncodeClient().Items)
 		beforeHeroIDs = slices.Sorted(maps.Keys(ctx.User().HeroList().Heroes))
 
-		h, callErr := uc.unlockHero(ctx, missingData, missingData.CostCosts)
+		h, notify, callErr := uc.unlockHero(ctx, missingData)
+		assert.Nil(t, notify)
 		unlockedResult = h
 		unlockErr = callErr
 
@@ -217,8 +218,9 @@ func TestUnlockHeroInsufficientCostDoesNotInstall(t *testing.T) {
 	responder := new(unlockRecordingResponder)
 	err := m.Execute(t.Context(), testHeroUID, responder, func(c life.Context) error {
 		ctx := c.(core.Context)
-		h, callErr := uc.unlockHero(ctx, hero2, hero2.CostCosts)
+		h, notify, callErr := uc.unlockHero(ctx, hero2)
 		assert.Nil(t, h)
+		assert.Nil(t, notify)
 		unlockErr = callErr
 		afterItems = maps.Clone(ctx.User().Storage().EncodeClient().Items)
 		afterHeroIDs = slices.Sorted(maps.Keys(ctx.User().HeroList().Heroes))
@@ -266,11 +268,16 @@ func TestUnlockHeroSuccessSemanticsAndDomainSignature(t *testing.T) {
 	responder := new(unlockRecordingResponder)
 	err := m.Execute(t.Context(), testHeroUID, responder, func(c life.Context) error {
 		ctx := c.(core.Context)
-		h, callErr := uc.unlockHero(ctx, hero2, hero2.CostCosts)
+		h, notify, callErr := uc.unlockHero(ctx, hero2)
 		if !assert.NoError(t, callErr) || !assert.NotNil(t, h) {
 			return callErr
 		}
 		assert.Equal(t, testHero2ID, h.Id)
+		assert.Same(t, h, ctx.User().HeroList().Heroes[testHero2ID])
+		assert.Empty(t, responder.snapshot())
+		if assert.NotNil(t, notify) {
+			notify()
+		}
 		gotLevel = h.Level
 
 		// Existing HeroDomain.UnlockHero signature remains intact and guards duplicates & nil data.

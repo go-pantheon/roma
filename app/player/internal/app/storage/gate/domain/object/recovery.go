@@ -46,25 +46,53 @@ func decodeRecoveryInfo(p *dbv1.ItemRecoveryInfoProto, items map[int64]*ItemInfo
 	return o, nil
 }
 
-// Recover calculate the new count based on the current time and the recover per second
-func (o *RecoveryInfo) Recover(ctime time.Time) (toAdd uint64) {
+// PreviewRecover calculates the recoverable amount at ctime without mutating o.
+// touch reports whether updatedAt should advance to ctime when recovery commits.
+func (o *RecoveryInfo) PreviewRecover(ctime time.Time) (toAdd uint64, touch bool) {
 	if o.updatedAt.IsZero() {
-		// something wrong, set the updated time and wait for next recover
-		o.updatedAt = ctime
-		return
+		// something wrong, initialize the updated time on commit and wait for next recover
+		return 0, true
+	}
+
+	if o.max == 0 {
+		return 0, false
 	}
 
 	seconds := int64(ctime.Sub(o.updatedAt).Seconds())
-
-	toAdd = uint64(float64(seconds) * o.recoverPerSec)
-	if toAdd <= 0 {
-		return
+	if seconds <= 0 {
+		return 0, false
 	}
 
-	toAdd = u64.Min(toAdd, o.max)
-	o.updatedAt = ctime
+	raw := float64(seconds) * o.recoverPerSec
+	if raw < 1 {
+		return 0, false
+	}
 
-	return
+	if raw >= float64(o.max) {
+		return o.max, true
+	}
+
+	toAdd = u64.Min(uint64(raw), o.max)
+	if toAdd == 0 {
+		return 0, false
+	}
+
+	return toAdd, true
+}
+
+// CommitRecover advances updatedAt to ctime after recovery preparation succeeds.
+func (o *RecoveryInfo) CommitRecover(ctime time.Time) {
+	o.updatedAt = ctime
+}
+
+// Recover calculate the new count based on the current time and the recover per second
+func (o *RecoveryInfo) Recover(ctime time.Time) (toAdd uint64) {
+	toAdd, touch := o.PreviewRecover(ctime)
+	if touch {
+		o.CommitRecover(ctime)
+	}
+
+	return toAdd
 }
 
 func (o *RecoveryInfo) encodeServer(p *dbv1.ItemRecoveryInfoProto) *dbv1.ItemRecoveryInfoProto {

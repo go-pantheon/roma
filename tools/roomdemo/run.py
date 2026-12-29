@@ -112,7 +112,7 @@ if __name__ == "__main__":
     parser.add_argument("--idle", action="store_true", help="等待空闲释放后让两名用户重新读取房间")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--player", action="store_true", help="运行玩家断开与服务重连流程")
-    mode.add_argument("--unlock", action="store_true", help="使用材料解锁角色，重载玩家核对结果")
+    mode.add_argument("--unlock", action="store_true", help="解锁和升级角色，重载玩家核对结果")
     mode.add_argument("--broadcast", action="store_true", help="观察公开多播的慢消费者、拒绝和断链")
     args = parser.parse_args()
     if (args.player or args.unlock or args.broadcast) and (args.room is not None or args.idle):
