@@ -49,6 +49,9 @@ def check(package):
                 "纯礼包 · 道具 3，礼包 2" not in result.stdout or
                 "合并奖励 · 道具 6，礼包 4" not in result.stdout or
                 "重载后仍为道具 6，礼包 4" not in result.stdout or
+                "容量不足未扣包" not in result.stdout or
+                not re.search(r"开包命中第[ ]?[123][ ]?组", result.stdout) or
+                "开包重载一致" not in result.stdout or
                 "单独清空后重载，库存为空" not in result.stdout or
                 "重载为 0.99" not in result.stdout or result.stdout.count("余额仍为 99999997") != 2 or
                 "请重新登录核对" not in result.stdout or "Add Pack 101 · 成功 · 道具 7，礼包 100" not in result.stdout or

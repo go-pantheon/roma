@@ -11,23 +11,13 @@ var (
 )
 
 func TryNewItemPrizesList(itemSlice []map[int64]uint64) ([]*ItemPrizes, error) {
-	ret := make([]*ItemPrizes, 0, len(itemSlice))
-
-	for _, items := range itemSlice {
-		if len(items) == 0 {
-			continue
-		}
-
+	ret := make([]*ItemPrizes, len(itemSlice))
+	for i, items := range itemSlice {
 		itemPrizes, err := TryNewItemPrizes(items)
 		if err != nil {
-			if errors.Is(err, zerrors.ErrEmptyPrize) {
-				itemPrizes = EmptyItemPrizes
-			} else {
-				return nil, err
-			}
+			return nil, err
 		}
-
-		ret = append(ret, itemPrizes)
+		ret[i] = itemPrizes
 	}
 
 	return ret, nil

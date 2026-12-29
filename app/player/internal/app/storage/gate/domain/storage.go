@@ -27,6 +27,13 @@ type StorageDomain struct {
 	log *slog.Logger
 
 	onItemsAdded func(core.Context, []int64) func()
+	onPackOpened func([]int64)
+}
+
+// OnPackOpened registers an observer at startup. It receives zero-based
+// group indices after a successful inventory change, before persistence.
+func (do *StorageDomain) OnPackOpened(observe func([]int64)) {
+	do.onPackOpened = observe
 }
 
 // OnItemsAdded is set once during service assembly, before any player starts.
@@ -132,34 +139,42 @@ func (do *StorageDomain) AfterUpdate(ctx core.Context, updateInfo *object.Update
 	}
 }
 
-func drawPackPrizes(packData *gamedata.ResourcePackData, count uint64) (*gamedata.ItemPrizes, error) {
+func drawPackPrizes(packData *gamedata.ResourcePackData, count uint64, observe bool) (*gamedata.ItemPrizes, []int64, error) {
 	totals := make(map[int64]uint64)
 
+	var groups []int64
 	for range count {
-		draw := packData.Rand()
+		draw, group, err := packData.Draw()
+		if err != nil {
+			return nil, nil, err
+		}
+		if observe {
+			groups = append(groups, group)
+		}
 		if !gamedata.IsItemPrizesValid(draw) {
-			return nil, errors.Wrapf(zerrors.ErrEmptyPrize, "Data=ResourcePackData id=%d", packData.Id())
+			return nil, nil, errors.Wrapf(zerrors.ErrEmptyPrize, "Data=ResourcePackData id=%d", packData.Id())
 		}
 
 		for _, item := range draw.Items() {
 			if item == nil || item.Data() == nil {
-				return nil, errors.Wrapf(zerrors.ErrGameDataNotFound, "Data=ResourceItemData")
+				return nil, nil, errors.Wrapf(zerrors.ErrGameDataNotFound, "Data=ResourceItemData")
 			}
 			if item.Amount() == 0 {
-				return nil, errors.Wrapf(zerrors.ErrEmptyPrize, "Data=ResourceItemData id=%d, amount=0", item.Data().Id())
+				return nil, nil, errors.Wrapf(zerrors.ErrEmptyPrize, "Data=ResourceItemData id=%d, amount=0", item.Data().Id())
 			}
 
 			d := item.Data()
 			id, maxAmt := d.Id(), d.Max()
 			if item.Amount() > maxAmt-totals[id] {
-				return nil, errors.Errorf("storage item %d prize exceeds max %d", id, maxAmt)
+				return nil, nil, errors.Errorf("storage item %d prize exceeds max %d", id, maxAmt)
 			}
 
 			totals[id] += item.Amount()
 		}
 	}
 
-	return gamedata.TryNewItemPrizes(totals)
+	prizes, err := gamedata.TryNewItemPrizes(totals)
+	return prizes, groups, err
 }
 
 func (do *StorageDomain) UsePack(ctx core.Context, packData *gamedata.ResourcePackData) (*gamedata.ItemPrizes, error) {
@@ -179,7 +194,7 @@ func (do *StorageDomain) UsePack(ctx core.Context, packData *gamedata.ResourcePa
 		return nil, errors.Errorf("storage pack %d amount %d exceeds max %d", packData.Id(), count, packData.Max())
 	}
 
-	prizes, err := drawPackPrizes(packData, count)
+	prizes, groups, err := drawPackPrizes(packData, count, do.onPackOpened != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -218,6 +233,9 @@ func (do *StorageDomain) UsePack(ctx core.Context, packData *gamedata.ResourcePa
 	maps.Copy(storage.Items, staged.Items)
 	maps.Copy(storage.RecoveryInfos, staged.RecoveryInfos)
 	do.AfterUpdate(ctx, updateInfo, 0, false)
+	if do.onPackOpened != nil {
+		do.onPackOpened(groups)
+	}
 
 	return prizes, nil
 }

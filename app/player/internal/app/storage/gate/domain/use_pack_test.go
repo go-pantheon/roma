@@ -90,6 +90,8 @@ func TestUsePackMultiPackCheckpointAndReload(t *testing.T) {
 	do := NewStorageDomain(slog.Default())
 	packData := gamedata.GetResourcePackData(1)
 	bound := fixedPackLowerBound(t, packData, count)
+	var groups []int64
+	do.OnPackOpened(func(indices []int64) { groups = append(groups, indices...) })
 
 	var (
 		prizes           *gamedata.ItemPrizes
@@ -112,6 +114,10 @@ func TestUsePackMultiPackCheckpointAndReload(t *testing.T) {
 	require.True(t, dirty)
 	require.False(t, immediate)
 
+	require.Len(t, groups, int(count))
+	for _, group := range groups {
+		require.Contains(t, []int64{0, 1, 2}, group)
+	}
 	got := prizesMap(prizes)
 	for id, minAmt := range bound {
 		require.GreaterOrEqual(t, got[id], minAmt, "item %d below %d-pack fixed lower bound", id, count)
@@ -362,4 +368,29 @@ func TestUsePackValidationBoundariesAndNoExtraRecover(t *testing.T) {
 		require.Equal(t, uint64(10), reloadItems[3])
 		require.Empty(t, reloadPacks)
 	})
+}
+
+func TestUsePackRejectsMisalignedGroupsBeforeDebit(t *testing.T) {
+	t.Parallel()
+	m, _ := storageManager(t, bson.M{"items": bson.M{"1": int64(25)}, "packs": bson.M{"1": int64(1)}})
+	config := *gamedata.GetResourcePackData(1).ResourcePackDataGen
+	config.GroupRadiosRadioPrizesList = config.GroupRadiosRadioPrizesList[:1]
+	pack := &gamedata.ResourcePackData{ResourcePackDataGen: &config}
+	do := NewStorageDomain(slog.Default())
+	var drawErr error
+	var opened bool
+	do.OnPackOpened(func([]int64) { opened = true })
+	var dirty bool
+	err := m.ExecuteEvent(t.Context(), 17, func(c life.Context) error {
+		_, drawErr = do.UsePack(c.(core.Context), pack)
+		dirty, _ = c.Changes()
+		return nil
+	})
+	require.NoError(t, err)
+	require.Error(t, drawErr)
+	require.False(t, opened)
+	require.False(t, dirty)
+	items, packs := snapshotStorage(t, m)
+	require.Equal(t, map[int64]uint64{1: 25}, items)
+	require.Equal(t, map[int64]uint64{1: 1}, packs)
 }

@@ -12,23 +12,13 @@ var (
 )
 
 func TryNewRadioPrizesList(radioSlice []map[int64]uint64) ([]*RadioPrizes, error) {
-	ret := make([]*RadioPrizes, 0, len(radioSlice))
-
-	for _, radios := range radioSlice {
-		if len(radios) == 0 {
-			continue
-		}
-
+	ret := make([]*RadioPrizes, len(radioSlice))
+	for i, radios := range radioSlice {
 		radioPrizes, err := TryNewRadioPrizes(radios)
 		if err != nil {
-			if errors.Is(err, zerrors.ErrEmptyPrize) {
-				radioPrizes = EmptyRadioPrizes
-			} else {
-				return nil, err
-			}
+			return nil, err
 		}
-
-		ret = append(ret, radioPrizes)
+		ret[i] = radioPrizes
 	}
 
 	return ret, nil
@@ -113,19 +103,57 @@ func (p *RadioPrizes) CloneWith(others ...*RadioPrizes) *RadioPrizes {
 }
 
 func (rs *RadioPrizes) Rand() *ItemPrizes {
-	ret := NewEmptyItemPrizes()
+	totals := make(drawTotals)
+	if rs.validateDraw() != nil || rs.drawInto(totals, (*GroupWeights).Rand) != nil {
+		return nil
+	}
+	prizes, _ := TryNewItemPrizes(totals)
+	return prizes
+}
 
+func (rs *RadioPrizes) validateDraw() error {
+	if rs == nil {
+		return nil
+	}
+	if len(rs.radioList) != len(rs.radios) {
+		return zerrors.ErrGameDataNotFound
+	}
 	for _, r := range rs.radioList {
-		index := r.radioData.GroupWeightsGroupWeights.Rand()
-		if index >= 0 && int(index) < len(r.radioData.GroupItemsItemPrizesList) {
-			prize := r.radioData.GroupItemsItemPrizesList[index]
-			if IsItemPrizesValid(prize) {
-				ret = ret.CloneWith(prize)
+		if r == nil || r.radioData == nil || r.radioData.ResourceRadioDataGen == nil ||
+			r.radioData.RadioDataBaseGen == nil || rs.radios[r.radioData.ID] != r {
+			return zerrors.ErrGameDataNotFound
+		}
+		if r.amount == 0 {
+			return zerrors.ErrEmptyPrize
+		}
+		d := r.radioData
+		if !d.GroupWeightsGroupWeights.matches(len(d.GroupItemsItemPrizesList)) {
+			return errors.Errorf("radio %d group length does not match weights", d.ID)
+		}
+		for _, items := range d.GroupItemsItemPrizesList {
+			if items == nil {
+				return zerrors.ErrGameDataNotFound
+			}
+			if err := items.validate(); err != nil {
+				return err
 			}
 		}
 	}
+	return nil
+}
 
-	return ret
+func (rs *RadioPrizes) drawInto(totals drawTotals, pick func(*GroupWeights) int64) error {
+	if rs == nil {
+		return nil
+	}
+	for _, r := range rs.radioList {
+		d := r.radioData
+		index := pick(d.GroupWeightsGroupWeights)
+		if err := totals.addGroup(d.GroupItemsItemPrizesList, index); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func IsRadioPrizesValid(p *RadioPrizes) bool {
@@ -150,6 +178,9 @@ func TryNewRadioPrize(radioId int64, amount uint64) (*RadioPrize, error) {
 		return nil, errors.Wrapf(zerrors.ErrEmptyPrize, "radioID=%d, amount=%d", radioId, amount)
 	}
 
+	if resourceRadioDatas == nil {
+		return nil, zerrors.ErrGameDataNotFound
+	}
 	radioData := GetResourceRadioData(radioId)
 	if radioData == nil {
 		return nil, errors.Wrapf(zerrors.ErrGameDataNotFound, "radioID=%d", radioId)
