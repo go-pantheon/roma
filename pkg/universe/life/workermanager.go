@@ -82,11 +82,15 @@ func (m *Manager) Connect(ctx context.Context, oid int64, r Responsive) (*Sessio
 }
 
 func (m *Manager) Execute(ctx context.Context, oid int64, r Responsive, f EventFunc) error {
-	w, err := m.worker(ctx, oid, r, IsDevContext(ctx))
+	access, err := m.lookup(ctx, oid, r, IsDevContext(ctx))
 	if err != nil {
 		return err
 	}
-	err = w.call(nil, job{ctx: ctx, reply: r, f: f})
+	w := access.worker
+	queued, err := w.call(nil, job{ctx: ctx, reply: r, f: f, checkCancellation: !access.loaded})
+	if !queued && !access.loaded {
+		return err
+	}
 	w.mu.Lock()
 	unbound := w.session == nil && w.idleUntil.IsZero()
 	if unbound {
@@ -100,16 +104,27 @@ func (m *Manager) Execute(ctx context.Context, oid int64, r Responsive, f EventF
 }
 
 func (m *Manager) worker(ctx context.Context, id int64, r Responsive, create bool) (*Worker, error) {
+	access, err := m.lookup(ctx, id, r, create)
+	return access.worker, err
+}
+
+// Only the caller that performed the load owns the initial offline work.
+type workerAccess struct {
+	worker *Worker
+	loaded bool
+}
+
+func (m *Manager) lookup(ctx context.Context, id int64, r Responsive, create bool) (workerAccess, error) {
 	if id <= 0 {
-		return nil, ownership.ErrMissing
+		return workerAccess{}, ownership.ErrMissing
 	}
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return workerAccess{}, err
 		}
-		w, retry, err := m.admitWorker(ctx, id, r, create)
+		access, retry, err := m.admitWorker(ctx, id, r, create)
 		if !retry {
-			return w, err
+			return access, err
 		}
 	}
 }
@@ -134,17 +149,17 @@ func (f *workerFlight) wait(ctx context.Context) (*Worker, bool, error) {
 }
 
 // Release the read lock between attempts so Stop can take its snapshot.
-func (m *Manager) admitWorker(ctx context.Context, id int64, r Responsive, create bool) (*Worker, bool, error) {
+func (m *Manager) admitWorker(ctx context.Context, id int64, r Responsive, create bool) (workerAccess, bool, error) {
 	// Only shutdown takes the write lock.
 	if !m.admission.TryRLock() {
-		return nil, false, xerrors.ErrLifeStopped
+		return workerAccess{}, false, xerrors.ErrLifeStopped
 	}
 	defer m.admission.RUnlock()
 	if !m.accepting() {
-		return nil, false, xerrors.ErrLifeStopped
+		return workerAccess{}, false, xerrors.ErrLifeStopped
 	}
 	if !m.node.Valid() {
-		return nil, false, ownership.ErrFenced
+		return workerAccess{}, false, ownership.ErrFenced
 	}
 
 	done := ctx.Done()
@@ -152,12 +167,13 @@ func (m *Manager) admitWorker(ctx context.Context, id int64, r Responsive, creat
 	select {
 	case <-done:
 		m.flightMu.Unlock()
-		return nil, false, ctx.Err()
+		return workerAccess{}, false, ctx.Err()
 	default:
 	}
 	if f := m.flights[id]; f != nil {
 		m.flightMu.Unlock()
-		return f.wait(ctx)
+		w, retry, err := f.wait(ctx)
+		return workerAccess{worker: w}, retry, err
 	}
 	f := &workerFlight{done: make(chan struct{})}
 	m.flights[id] = f
@@ -175,15 +191,15 @@ func (m *Manager) admitWorker(ctx context.Context, id int64, r Responsive, creat
 		m.flightMu.Unlock()
 	}()
 
-	// The leader still owns cleanup of a successful offline activation.
-	f.worker, f.skipped, f.err = m.findOrLoad(ctx, id, r, create)
-	return f.worker, false, f.err
+	if w := m.workers.Get(id); w != nil {
+		f.worker = w
+		return workerAccess{worker: w}, false, nil
+	}
+	f.worker, f.skipped, f.err = m.loadCold(ctx, id, r, create)
+	return workerAccess{worker: f.worker, loaded: f.err == nil}, false, f.err
 }
 
-func (m *Manager) findOrLoad(ctx context.Context, id int64, r Responsive, create bool) (*Worker, bool, error) {
-	if w := m.workers.Get(id); w != nil {
-		return w, false, nil
-	}
+func (m *Manager) loadCold(ctx context.Context, id int64, r Responsive, create bool) (*Worker, bool, error) {
 	select {
 	case m.cold <- struct{}{}:
 		defer func() { <-m.cold }()

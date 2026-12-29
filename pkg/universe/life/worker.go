@@ -14,10 +14,11 @@ import (
 )
 
 type job struct {
-	ctx   context.Context
-	reply Responsive
-	f     EventFunc
-	done  chan error
+	ctx               context.Context
+	reply             Responsive
+	f                 EventFunc
+	done              chan error
+	checkCancellation bool
 }
 
 type Worker struct {
@@ -100,14 +101,19 @@ func (s *Session) Close() {
 }
 
 func (s *Session) Call(f func(Context, *ownership.Window) error) error {
-	return s.w.call(s, job{ctx: s.ctx, reply: s.reply, f: func(c Context) error { return f(c, &s.w.window) }})
+	_, err := s.w.call(s, job{ctx: s.ctx, reply: s.reply, f: func(c Context) error { return f(c, &s.w.window) }})
+	return err
 }
 
-func (w *Worker) call(s *Session, j job) error {
+func (w *Worker) call(s *Session, j job) (bool, error) {
 	j.done = make(chan error, 1)
 	if err := w.enqueue(s, j); err != nil {
-		return err
+		return false, err
 	}
+	return true, w.waitResult(j)
+}
+
+func (w *Worker) waitResult(j job) error {
 	select {
 	case err := <-j.done:
 		return err
@@ -132,6 +138,12 @@ func (w *Worker) enqueue(s *Session, j job) error {
 	}
 	if !w.p.Valid() {
 		return ownership.ErrFenced
+	}
+	// Admission commits the job. Cancellation after this point cannot detach it.
+	if j.checkCancellation {
+		if err := j.ctx.Err(); err != nil {
+			return err
+		}
 	}
 	select {
 	case w.events <- j:
