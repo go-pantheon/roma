@@ -78,7 +78,74 @@ func (m *Manager) Connect(ctx context.Context, oid int64, r Responsive) (*Sessio
 	if err != nil {
 		return nil, err
 	}
-	return w.attach(ctx, r)
+	s, err := w.attach(ctx, r)
+	if !errors.Is(err, errWorkerIdleStopping) {
+		return s, err
+	}
+	return m.reconnectAfterIdle(ctx, oid, r, w)
+}
+
+type workerLookupResult struct {
+	w   *Worker
+	err error
+}
+
+func (m *Manager) reconnectAfterIdle(ctx context.Context, oid int64, r Responsive, prev *Worker) (*Session, error) {
+	var (
+		waitCtx context.Context
+		cancel  context.CancelFunc
+	)
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		waitCtx, cancel = context.WithCancel(ctx)
+	} else {
+		waitCtx, cancel = context.WithTimeout(ctx, constants.WorkerPersistTimeout)
+	}
+	defer cancel()
+
+	select {
+	case <-prev.done:
+	case <-m.closed:
+		return nil, xerrors.ErrLifeStopped
+	case <-waitCtx.Done():
+		return nil, waitCtx.Err()
+	}
+	if prev.err != nil {
+		return nil, prev.err
+	}
+	if err := waitCtx.Err(); err != nil {
+		return nil, err
+	}
+	if !m.accepting() {
+		return nil, xerrors.ErrLifeStopped
+	}
+	if !m.node.Valid() {
+		return nil, ownership.ErrFenced
+	}
+
+	// A late load must finish cleanup in its original flight. Only the
+	// waiting caller can attach, so cancellation never leaves a new session.
+	resCh := make(chan workerLookupResult, 1)
+	go func() {
+		w, err := m.worker(waitCtx, oid, r, true)
+		resCh <- workerLookupResult{w: w, err: err}
+	}()
+
+	var res workerLookupResult
+	select {
+	case res = <-resCh:
+	case <-m.closed:
+		return nil, xerrors.ErrLifeStopped
+	case <-waitCtx.Done():
+		return nil, waitCtx.Err()
+	}
+	if res.err != nil {
+		return nil, res.err
+	}
+	s, err := res.w.attach(waitCtx, r)
+	if errors.Is(err, errWorkerIdleStopping) {
+		return nil, xerrors.ErrLifeStopped
+	}
+	return s, err
 }
 
 func (m *Manager) Execute(ctx context.Context, oid int64, r Responsive, f EventFunc) error {

@@ -60,6 +60,16 @@ def check(package):
             if (result.returncode or result.stdout.count("完成 · 玩家") != 1 or
                     not result.stdout.endswith("完成 · 玩家 17 · 第 1 代 · 已保存并释放\n")):
                 raise RuntimeError(f"player reconnect failed: {result}")
+        for flags in (("--idle",), ("--player",), ("--room", "72"), ("--unlock",), ("--broadcast",)):
+            result = invoke(*launcher, "--player-idle", *flags)
+            if result.returncode != 2 or result.stdout:
+                raise RuntimeError(f"conflicting player idle modes accepted: {result}")
+        result = invoke(*launcher, "--player-idle")
+        if (result.returncode or "短期限连接已超时退出" not in result.stdout or
+                "余额为 1" not in result.stdout or
+                not result.stdout.endswith("完成 · 玩家 17 · 第 2 代 · 已重载并释放\n")):
+            raise RuntimeError(f"idle rebind failed: {result}")
+        print("player idle deadline, reactivation and release OK")
         # A successful local activation without any remote bindings must fail.
         result = invoke(package / "roma-player")
         if result.returncode != 1 or "READY " not in result.stdout or "RELEASED" in result.stdout:

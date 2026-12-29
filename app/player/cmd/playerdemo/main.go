@@ -67,11 +67,11 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
-	if len(args) == 1 && args[0] == "--unlock" {
-		return unlock(ctx, stdout)
+	if len(args) == 1 && (args[0] == "--unlock" || args[0] == "--player-idle") {
+		return inventoryDemo(ctx, stdout, args[0] == "--player-idle")
 	}
 	if len(args) != 0 {
-		return errors.New("用法: roma-player [--unlock]")
+		return errors.New("用法: roma-player [--unlock | --player-idle]")
 	}
 	node := newLocalNode(rand.Text())
 	repo := newMemoryUserRepo(node, true)

@@ -111,11 +111,12 @@ if __name__ == "__main__":
     parser.add_argument("--verbose", action="store_true", help="显示网关诊断日志")
     parser.add_argument("--idle", action="store_true", help="等待空闲释放后让两名用户重新读取房间")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--player-idle", action="store_true", help="等待玩家空闲退场，在释放期间重连")
     mode.add_argument("--player", action="store_true", help="运行玩家断开与服务重连流程")
     mode.add_argument("--unlock", action="store_true", help="解锁和升级角色，重载玩家核对结果")
     mode.add_argument("--broadcast", action="store_true", help="观察公开多播的慢消费者、拒绝和断链")
     args = parser.parse_args()
-    if (args.player or args.unlock or args.broadcast) and (args.room is not None or args.idle):
+    if (args.player or args.player_idle or args.unlock or args.broadcast) and (args.room is not None or args.idle):
         parser.error("--room 和 --idle 仅限房间模式")
     signal.signal(signal.SIGTERM, interrupt)
     try:
@@ -125,6 +126,10 @@ if __name__ == "__main__":
         elif args.unlock:
             run_client([HERE / "roma-player", "--unlock"], "UNLOCKED 17 2", args.verbose, 30)
             print("完成 · 玩家 17 · 角色 2 已解锁 · 重载核对通过")
+        elif args.player_idle:
+            print("等待玩家空闲退场与重连（约 16 秒）…", flush=True)
+            run_client([HERE / "roma-player", "--player-idle"], "REACTIVATED 17 2", args.verbose, 40)
+            print("完成 · 玩家 17 · 第 2 代 · 已重载并释放")
         elif args.player:
             run_player(args.verbose)
         else:

@@ -23,7 +23,7 @@ import (
 	"github.com/go-pantheon/roma/pkg/universe/life"
 )
 
-func unlock(ctx context.Context, out io.Writer) error {
+func inventoryDemo(ctx context.Context, out io.Writer, idle bool) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -31,6 +31,9 @@ func unlock(ctx context.Context, out io.Writer) error {
 	initProfile()
 	if err := loadCatalog(filepath.Join(filepath.Dir(exe), "catalog")); err != nil {
 		return err
+	}
+	if idle {
+		return runIdleReconnect(ctx, out)
 	}
 	return runUnlock(ctx, newMemoryUserRepo(newLocalNode(rand.Text()), false), out)
 }

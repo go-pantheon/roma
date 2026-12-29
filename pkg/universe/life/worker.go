@@ -13,6 +13,8 @@ import (
 	"github.com/go-pantheon/roma/pkg/universe/constants"
 )
 
+var errWorkerIdleStopping = errors.New("player worker idle stopping")
+
 type job struct {
 	ctx               context.Context
 	reply             Responsive
@@ -36,6 +38,7 @@ type Worker struct {
 	session   *Session
 	idleUntil time.Time
 	stopping  bool
+	idleStop  bool
 }
 
 type Session struct {
@@ -77,7 +80,19 @@ func (w *Worker) attach(ctx context.Context, r Responsive) (*Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if w.stopping || !w.mgr.accepting() || !w.p.Valid() {
+	if !w.mgr.accepting() {
+		return nil, xerrors.ErrLifeStopped
+	}
+	if !w.mgr.node.Valid() {
+		return nil, ownership.ErrFenced
+	}
+	if w.stopping {
+		if w.idleStop {
+			return nil, errWorkerIdleStopping
+		}
+		return nil, xerrors.ErrLifeStopped
+	}
+	if !w.p.Valid() {
 		return nil, ownership.ErrFenced
 	}
 	if w.session != nil {
@@ -264,7 +279,8 @@ func (w *Worker) tick(f EventFunc) error {
 	ownership.Progress(w.mgr.node)
 	w.mu.Lock()
 	s := w.session
-	if s == nil && !w.idleUntil.IsZero() && !time.Now().Before(w.idleUntil) {
+	if s == nil && !w.idleUntil.IsZero() && !time.Now().Before(w.idleUntil) && !w.stopping {
+		w.idleStop = true
 		w.stopLocked()
 	}
 	w.mu.Unlock()
