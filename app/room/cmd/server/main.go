@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/go-kratos/kratos/v3"
@@ -23,6 +25,7 @@ import (
 	"github.com/go-pantheon/fabrica-util/xtime"
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/biz"
 	"github.com/go-pantheon/roma/app/room/internal/conf"
+	"github.com/go-pantheon/roma/app/room/internal/guild"
 	"github.com/go-pantheon/roma/app/room/internal/placement"
 	"github.com/go-pantheon/roma/app/room/internal/schema"
 	"github.com/go-pantheon/roma/gamedata"
@@ -40,7 +43,7 @@ func init() {
 	flag.StringVar(&gameDataDir, "gamedata", "gen/gamedata/json", "config path, eg: -gamedata json")
 }
 
-func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, shard placement.Shard, node ownership.Node, rooms *biz.RoomUseCase, gate *admission.Gate) (*kratos.App, error) {
+func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, shard placement.Shard, node ownership.Node, rooms *biz.RoomUseCase, guilds *guild.Runtime, gate *admission.Gate) (*kratos.App, error) {
 	health.HandleFunc("/readyz", gate.ReadyHTTP)
 	md := map[string]string{
 		profile.ServiceKey: label.Service,
@@ -59,7 +62,7 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 	profile.SetGRPCEndpoint(url)
 
 	var app *kratos.App
-	app = admission.NewApp(gate, rr, rooms.DrainResult, []admission.Server{health, hs, gs},
+	app = admission.NewApp(gate, rr, drainAll(rooms, guilds), []admission.Server{health, hs, gs},
 		kratos.ID(node.BootID()),
 		kratos.Name(label.Service),
 		kratos.Version(label.Version),
@@ -71,6 +74,33 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 		}),
 	)
 	return app, nil
+}
+
+func drainAll(rooms *biz.RoomUseCase, guilds *guild.Runtime) func() error {
+	return func() error {
+		if guilds == nil {
+			if rooms == nil {
+				return nil
+			}
+			return rooms.DrainResult()
+		}
+		if rooms == nil {
+			return guilds.DrainResult()
+		}
+		var (
+			roomErr  error
+			guildErr error
+			wg       sync.WaitGroup
+		)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			guildErr = guilds.DrainResult()
+		}()
+		roomErr = rooms.DrainResult()
+		wg.Wait()
+		return errors.Join(roomErr, guildErr)
+	}
 }
 
 func stopOnRetirement(ctx context.Context, done <-chan struct{}, node ownership.Node, stop func() error) {

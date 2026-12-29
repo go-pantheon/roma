@@ -19,6 +19,7 @@ import (
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/service"
 	"github.com/go-pantheon/roma/app/room/internal/conf"
 	"github.com/go-pantheon/roma/app/room/internal/data"
+	"github.com/go-pantheon/roma/app/room/internal/guild"
 	"github.com/go-pantheon/roma/app/room/internal/intra/filter"
 	registry2 "github.com/go-pantheon/roma/app/room/internal/intra/registry"
 	service3 "github.com/go-pantheon/roma/app/room/internal/intra/service"
@@ -76,7 +77,16 @@ func initApp(confServer *conf.Server, label *conf.Label, confRegistry *conf.Regi
 	roomUseCase, cleanup5 := biz.NewRoomUseCase(directory, node)
 	roomServiceServer := service.NewRoomService(roomUseCase)
 	roomServices := service2.NewRoomServices(roomServiceServer)
-	tunnelServiceServer := service3.NewTunnelService(logger, roomServices, roomUseCase)
+	runtime, cleanup6, err := guild.NewProduction(database, node)
+	if err != nil {
+		cleanup5()
+		cleanup4()
+		cleanup3()
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
+	tunnelServiceServer := service3.NewGuildTunnelService(logger, roomServices, roomUseCase, runtime)
 	intraRegistrar := registry2.NewIntraRegistrar(tunnelServiceServer)
 	serviceRegistrars := registry.NewServiceRegistrars(servicelessUseCase, intraRegistrar)
 	roomRepo := data3.NewRoomMongoRepo(database)
@@ -89,16 +99,7 @@ func initApp(confServer *conf.Server, label *conf.Label, confRegistry *conf.Regi
 	httpServer := server.NewHTTPServer(confServer, logger, httpFilter, serviceRegistrars, adminRegistrars, gate)
 	grpcFilter := filter.NewGrpcFilter()
 	grpcServer := server.NewGRPCServer(confServer, logger, grpcFilter, serviceRegistrars, adminRegistrars, node, gate)
-	registrar, cleanup6, err := admission.NewRegistrar(client, gate, probe)
-	if err != nil {
-		cleanup5()
-		cleanup4()
-		cleanup3()
-		cleanup2()
-		cleanup()
-		return nil, nil, err
-	}
-	app, err := newApp(httpServer, grpcServer, healthServer, label, registrar, shard, node, roomUseCase, gate)
+	registrar, cleanup7, err := admission.NewRegistrar(client, gate, probe)
 	if err != nil {
 		cleanup6()
 		cleanup5()
@@ -108,7 +109,19 @@ func initApp(confServer *conf.Server, label *conf.Label, confRegistry *conf.Regi
 		cleanup()
 		return nil, nil, err
 	}
+	app, err := newApp(httpServer, grpcServer, healthServer, label, registrar, shard, node, roomUseCase, runtime, gate)
+	if err != nil {
+		cleanup7()
+		cleanup6()
+		cleanup5()
+		cleanup4()
+		cleanup3()
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
 	return app, func() {
+		cleanup7()
 		cleanup6()
 		cleanup5()
 		cleanup4()

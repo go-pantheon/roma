@@ -1,6 +1,6 @@
 # 开发服务房间模式
 
-`python3 roomdemo/run.py --service /path/to/service.json` 面向已部署的可信开发服务，使用两个已有账号完成登录、加密 TCP 握手、建房、入房申请、审批和双方重读。它与 `--inspect` 及 8 种本地模式互斥，不能与 `--room`、`--idle`、`--player`、`--player-idle`、`--unlock`、`--admin`、`--inventory`、`--broadcast` 或 `--verbose` 同时使用。
+`python3 roomdemo/run.py --service /path/to/service.json` 面向已部署的可信开发服务，使用两个已有账号完成登录、加密 TCP 握手、建房、入房申请、审批和双方重读。它与 `--inspect` 及 9 种本地模式互斥，不能与 `--room`、`--idle`、`--player`、`--player-idle`、`--unlock`、`--admin`、`--inventory`、`--broadcast`、`--guild` 或 `--verbose` 同时使用。
 
 此入口不部署服务、不初始化数据库、不注册账号，也不修改服务端配置。该流程不能替代实机或生产验收。
 
@@ -150,3 +150,35 @@ R52 仅扩展全服公开 `Broadcast` 下行通道，使 Broadcaster 在受信�
 - **离线验证与回退顺序**：
   - 独立发行包提供纯回环验证入口 `./roomdemo/janus-room --downlink`（联动同目录 `roma-broadcast --downlink` 与 `--downlink-partial`，末行输出 `DOWNLINK_OK`），用于核对双网关匹配实收、错色错区隔离与部分失败不重发，与旧入口 `python3 roomdemo/run.py --broadcast`（默认 Redis 发布路径）独立；不连接真实外部网络，不替代源仓换代并发/队列满/排空/非法来源/失回执单元测试或生产网络验收。
   - **回退顺序**：回退默认 Redis 发布时，必须**先停 Broadcaster 直发（移除 `PANTHEON_BROADCAST_GATES` 并确认切回 Redis 发布），再停 Janus 接收（移除 `PANTHEON_GATE_BROADCAST_CALLERS`）**；确需回退服务端代码时分别切换至 Roma `166dba3` 与 Janus `9a19fc8`，本地演示包异常时另建空目录整体回退至 R51 独立包，勿混用各版程序。
+
+### 公会独立域与 Room 同宿部署配置
+
+R53 在 Room 服务内新增独立公会域（`app/room/internal/guild`），沿用既有 Room gRPC Tunnel、真实会话、`base.Link`、boot 选择/重定向、guard、容量与联合准入排空机制，与房间（`spaces`）保持同号完全隔离。不修改 `deploy/` 共用控制器，不改动 proto 或 gitlink。
+
+- **双端开关与作用域边界**：
+  - 仅限同一 `profile`/`color` 与全局唯一 `UID`；`SID` 为经认证会话选择的正数服号（非权限凭据），跨服指同色不同 `SID` 玩家间的建会、申请、审批与查看。
+  - 通过环境变量 `PANTHEON_GUILD` 控制：未设置或为 `0` 时关闭（默认），仅设为 `1` 时启用，其他取值或显式空白均拒绝启动。Janus 与 Roma 须协同配置开关；关闭期间 Janus 在解压前直接拒绝 `mod=8` 请求，绝不回落 Player。
+- **独立数据库、手工建表与最小权限**：
+  - Roma `NewProduction` 复用现有 MongoDB 客户端，但写入按 `profile`/`color` 集群隔离的独立数据库 `pantheon_guild`（原数据库严格保持 `user`/`spaces`，不混库）。
+  - 运维须在服务启动前于目标 `pantheon_guild` 库手工预置 `guilds` 集合（主键 `_id` 为正 `int64`，默认写关注 `writeConcern: majority`），并在启动配置中显式传入该集合的 32 位小写十六进制 UUID 环境变量 `PANTHEON_GUILD_UUID`。
+  - 服务启动阶段仅执行只读校验（核验 `guilds` 集合存在、集合 UUID 与 `PANTHEON_GUILD_UUID` 一致、`_id` 主键索引存在）。运行期 MongoDB 角色遵循最小权限原则，**严禁授予 `createCollection`、`createIndex`、`drop` 等 DDL 权限**。
+- **冻结协议与紧凑二进制单帧字段表**：
+  - 独立 Packet `mod=8`（不占用客户端既有 `1..6` 或 R52 公告下行 `mod=7`）；固定正数 `route_id` 为公会 ID（`int64 > 0`）；`Obj` 仅由 Janus 归一化（沿用 Room 外部 `Obj`/`RouteId` 约定）；`data_version=0`；禁止分片与压缩（Janus 在解压前显式拒绝压缩或分片）；`isPush` 恒为 `false`（无下行推送通知）；沿用 `TunnelResponse` 的 `index`/`obj`/`envelope`，客户端原样收到 `mod`/`seq`/`index`。
+  - 操作人 `UID` 与正数 `SID` 严格取自 Janus 已认证会话，客户端不得传递操作人身份字段。
+
+| 方向 / 操作 | `seq` | 载荷结构（大端字节序） | 说明 |
+| --- | --- | --- | --- |
+| 请求：创建公会 | `101` | 严格 1 字节：`[0x01]` | 格式版本 `1`；版本 `0` 仅作不可见保留，首帧 `Save` 提交决定会长 |
+| 请求：申请入会 | `102` | 严格 1 字节：`[0x01]` | 格式版本 `1`；每会最多 32 条待审申请 |
+| 请求：批准申请 | `103` | 严格 9 字节：`[0x01]` + `target_uid`（8B 正 `int64`） | 仅会长可调用；支持申请人离线审批；先提交取得第 2 个成员席位 |
+| 请求：公会详情 | `104` | 严格 1 字节：`[0x01]` | 格式版本 `1`；返回按角色裁剪的当前视图 |
+| 响应：失败（非零 `code`） | 同请求 | 严格 2 字节：`[0x01, code]` | `1` 禁止、`2` 冲突、`3` 已满、`4` 不存在、`5` 不可用、`6` 无效 |
+| 响应：成功（`code=0`） | 同请求 | `[0x01, 0x00]` + `snapshot_version`（8B 正 `int64`）+ `self_role`（1B）+ `member_count`（1B）+ 成员列表（每项 16B：`uid` 8B + `sid` 8B）+ `applicant_count`（1B）+ 申请列表（每项 16B：`uid` 8B + `sid` 8B） | `self_role`：`0` 访客、`1` 会长、`2` 成员、`3` 申请中；会长固定排在成员列表首位 |
+
+- **业务规则、可见性与故障处理**：
+  - 玩家可加入多个公会；单个公会内 `UID` 唯一，上限 2 名成员（含会长）与 32 条待审申请；暂不提供离开、解散、改职或推送通知。同会长重复创建、已入会成员或重复待审申请、重复批准已入会成员均返回 `code=0` 与现状且不写库（`snapshot_version` 不变）；其他玩家重复创建同一公会返回 `code=2`（冲突）；非会长审批返回 `code=1`（禁止）；满 2 人后保留既有待审申请但不可批准，新申请与超额审批均返回 `code=3`（已满）。
+  - 可见性裁剪：未批准申请仅会长可见；普通成员仅见成员列表（`applicant_count=0`）；访客与申请人仅见自身 `self_role`（`member_count=0`、`applicant_count=0`）。
+  - 非创建请求（`102`–`104`）访问不存在或未提交 `v0` 记录时返回 `ownership.ErrMissing` → gRPC `NotFound "guild missing"` → Janus 本地回复 `code=4`（绝不将未知系统错误伪装为不存在）。写入结果未知时立即停止写入并清理内存缓存，转入只读核对，禁止盲目重放。
+- **离线验证边界与回退顺序**：
+  - 独立发行包提供纯回环编排入口 `python3 -B roomdemo/run.py --guild`（依次编排 `roma-room --guild` 与三段全新 `janus-room --guild setup|approve|restore`，核对 `GUILD_IDLE 3/4/4`、`GUILD_SAVED 4` 并以末行 `GUILD_OK` 退出 `0`），另可运行 `./roomdemo/janus-room --help` 确认退出码 `0`。该入口仅使用进程内内存仓替代外部数据库与注册中心，**不构成真实 MongoDB 副本集、多实例接管或生产环境验收**。
+  - **回退顺序**：停用或回退公会功能时，必须**先关闭 Janus 侧 `PANTHEON_GUILD` 路由并排空核对在途请求，再关闭 Roma 侧 `PANTHEON_GUILD`**，全程**保留 `pantheon_guild` 数据库与 `guilds` 集合数据**（严禁删库删表）。确需回退服务端代码时分别切换至 Janus `9e7a136` 与 Roma `8b9a9ca`；仅本地演示包异常时另建空目录整体回退至 R52 独立包，勿混用各版程序。

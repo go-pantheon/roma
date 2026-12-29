@@ -13,6 +13,7 @@ import (
 	"github.com/go-pantheon/fabrica-util/xsync"
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/biz"
 	"github.com/go-pantheon/roma/app/room/internal/core"
+	"github.com/go-pantheon/roma/app/room/internal/guild"
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
 	climod "github.com/go-pantheon/roma/gen/api/client/module"
 	cliseq "github.com/go-pantheon/roma/gen/api/client/sequence"
@@ -38,13 +39,18 @@ type TunnelService struct {
 	log *slog.Logger
 	svc *service.RoomServices
 	uc  *biz.RoomUseCase
+	gr  *guild.Runtime
 	sli *sli.Recorder
 }
 
 func NewTunnelService(logger *slog.Logger, svc *service.RoomServices, uc *biz.RoomUseCase) intrav1.TunnelServiceServer {
+	return NewGuildTunnelService(logger, svc, uc, nil)
+}
+
+func NewGuildTunnelService(logger *slog.Logger, svc *service.RoomServices, uc *biz.RoomUseCase, gr *guild.Runtime) intrav1.TunnelServiceServer {
 	return &TunnelService{
 		log: logger.With("module", "room/intra/tunnel"),
-		svc: svc, uc: uc,
+		svc: svc, uc: uc, gr: gr,
 		sli: sli.DefaultRoom(),
 	}
 }
@@ -82,6 +88,9 @@ func (s *TunnelService) Tunnel(stream intrav1.TunnelService_TunnelServer) error 
 			s.metric().RecordError(sli.OpBind, sli.ClassifyError(err), time.Since(bindStart))
 		}
 		return err
+	}
+	if hello != nil && hello.Mod == guildMod {
+		return s.tunnelGuild(ctx, stream, hello, uid, oid, bindStart)
 	}
 	if !validHello(hello, uid, oid) {
 		s.metric().RecordRejected(sli.OpBind, sli.ReasonInvalidArgument, time.Since(bindStart))

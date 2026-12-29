@@ -1,23 +1,25 @@
-# Go Pantheon R52 · 本地演示与开发服务客户端
+# Go Pantheon R53 · 本地演示与开发服务客户端
 
-预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
+预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。九种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
-附带 [Janus 注册配置检查器](SERVICES.md#自定义网关部署)、Roma/Lares 多地址 etcd 注册预检入口（见 [多地址 etcd 注册配置](SERVICES.md#多地址-etcd-注册配置)）、新结算订单自动兑现离线核对入口（见 [结算订单自动兑现配置](SERVICES.md#结算订单自动兑现配置)）以及双网关全服公开广播直连下行核对入口（见 [全服公开广播直连网关下行配置](SERVICES.md#全服公开广播直连网关下行配置)）。
+附带 [Janus 注册配置检查器](SERVICES.md#自定义网关部署)、Roma/Lares 多地址 etcd 注册预检入口（见 [多地址 etcd 注册配置](SERVICES.md#多地址-etcd-注册配置)）、新结算订单自动兑现离线核对入口（见 [结算订单自动兑现配置](SERVICES.md#结算订单自动兑现配置)）、双网关全服公开广播直连下行核对入口（见 [全服公开广播直连网关下行配置](SERVICES.md#全服公开广播直连网关下行配置)）以及公会独立域同宿本地核对入口（见 [公会独立域与 Room 同宿部署配置](SERVICES.md#公会独立域与-room-同宿部署配置)）。
 
 ## 运行本地演示
 
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r52-darwin-arm64.tar.gz
+tar -xzf roomdemo-r53-darwin-arm64.tar.gz
 ./roomdemo/lares-notice
 ./roomdemo/roma-registry
 ./roomdemo/lares-registry
 ./roomdemo/roma-player --routes
 ./roomdemo/roma-player --check-progression
 ./roomdemo/roma-player --delivery
+./roomdemo/janus-room --help
 ./roomdemo/janus-room --downlink
 python3 -B roomdemo/registry/registry_demo.py
+python3 -B roomdemo/run.py --guild
 python3 roomdemo/run.py --inventory
 python3 roomdemo/run.py --admin
 python3 roomdemo/run.py --admin --verbose
@@ -558,7 +560,7 @@ python3 -B roomdemo/registry/registry_demo.py
 1. `janus-room --downlink` 在本机回环端口自启两套正式 Janus TCP + gRPC Push 网关与加密 TCP 客户端（包含匹配 `blue`/SID `1` 的双网关客户端以及错色、错区对照客户端）。
 2. 调用同目录兄弟程序 `./roomdemo/roma-broadcast --downlink 127.0.0.1:<port1>,127.0.0.1:<port2>` 向 `blue`、SID `1` 发送单条公开公告 UTF-8 正文 `"公告一"`；子程序核对直连发送成功并输出独立行 `DOWNLINK_SENT`（退出码 `0`）。
 3. 将第二个网关地址替换为未监听端口，调用 `./roomdemo/roma-broadcast --downlink-partial 127.0.0.1:<port1>,127.0.0.1:<port3>` 发送 `"公告二"`；子程序核对按网关回执为 `queued,unknown` 且无业务重发，输出独立行 `DOWNLINK_PARTIAL`（退出码 `0`）。
-4. `janus-room --downlink` 独立核对：双网关匹配客户端各实收 `"公告一"` 一次，部分失败时仅首个匹配客户端收到 `"公告二"` 且无重发，错色与错区客户端均不收包；全部通过后末行输出独立行 `DOWNLINK_OK` 且退出码为 `0`。传入多余/混用参数、缺失兄弟程序 `roma-broadcast`，或向 `roma-broadcast --downlink` / `--downlink-partial` 传入缺失、多余或非回环地址时，均以非零状态退出且不输出成功标记。
+4. `janus-room --downlink` 独立核对：双网关匹配客户端各实收 `"公告一"` 一次，部分失败时仅首个匹配客户端收到 `"公告二"` 且无重发，错色与错区客户端均不收包；全部通过后末行输出独立行 `DOWNLINK_OK` 且退出码为 `0`。退出阶段底层网络库日志可能输出 `stop by trigger` 或 `TcpListener use of closed network connection`，均属正常关闭提示，判定仅以退出码 `0` 与末行独立 `DOWNLINK_OK` 为准。传入多余/混用参数、缺失兄弟程序 `roma-broadcast`，或向 `roma-broadcast --downlink` / `--downlink-partial` 传入缺失、多余或非回环地址时，均以非零状态退出且不输出成功标记。
 
 新旧入口与协议约束：
 
@@ -679,6 +681,31 @@ python3 "$trial/roomdemo/run.py" --player
 
 可加 `--verbose` 查看网关诊断日志。连接关闭时底层网络库可能输出 EOF 或监听关闭提示。若出现“演示失败”，检查两个程序是否都存在、可执行且本机允许回环通信。程序不会自动重试业务写入。按 Ctrl+C 可中止演示。重新运行会从空房间目录开始。
 
+### 公会跨服申请、离线审批与空闲回收重载
+
+在空目录解包后运行 `python3 -B roomdemo/run.py --guild`（与 `--room`、`--idle`、`--player`、`--player-idle`、`--unlock`、`--admin`、`--inventory`、`--broadcast`、`--service`、`--inspect` 互斥，可配合 `--verbose` 查看网关诊断日志）。同时 `./roomdemo/janus-room --help` 恢复以退出码 `0` 正常输出帮助信息，不触发业务执行。
+
+```sh
+./roomdemo/janus-room --help
+python3 -B roomdemo/run.py --guild
+```
+
+Python 启动器仅负责编排子进程启停、回环地址核验、阶段顺序衔接与有界超时控制，不代行业务逻辑或协议编解码：
+
+1. 启动同目录 `./roomdemo/roma-room --guild`（固定公会 ID `72`，Room 与 Guild 使用独立进程内内存仓，仅替代外部存储与发现依赖），读取并严格校验其 stdout 首行 `READY 127.0.0.1:<port> <boot>`（仅接受纯数字 IPv4 回环端口，拒绝主机名与非回环地址，禁止外部出站连接）。
+2. 依次运行三个全新的 `janus-room` 子进程，且每阶段均在确认 `roma-room` 输出对应空闲释放行之后才启动下一阶段：
+   - **阶段 1（`janus-room --guild setup --addr <addr> --boot <boot>`）**：在 `blue` 颜色下同时创建同号 Room `72` 与 Guild `72`（验证同号互不干扰）；会长 UID `17`（SID `1`）建会，跨服玩家 UID `18`（SID `2`）与 UID `19`（SID `3`）申请入会；核对非会长审批拒权、他人重复建会冲突、同会长重复建会与重复申请的幂等不重复写，以及按角色裁剪的可见性后全部断开。子进程退出码 `0` 且末行输出 `GUILD_OK`，随后等待 `roma-room` 输出 `GUILD_IDLE 3`。
+   - **阶段 2（`janus-room --guild approve --addr <addr> --boot <boot>`）**：会长 UID `17` 重连，在申请人离线状态下批准 UID `18` 取得第 2 个成员席位；继续批准 UID `19` 返回满员拒绝（`code=3`），再次批准已入会 UID `18` 幂等返回现状且不递增版本；断开后子进程退出码 `0` 且末行输出 `GUILD_OK`，随后等待 `roma-room` 输出 `GUILD_IDLE 4`。
+   - **阶段 3（`janus-room --guild restore --addr <addr> --boot <boot>`）**：空闲释放后重新连接，验证冷恢复读回持久化版本 `4` 以及会长、成员、剩余申请人/访客的成员与申请列表视图；断开后子进程退出码 `0` 且末行输出 `GUILD_OK`，随后等待 `roma-room` 输出 `GUILD_IDLE 4`。
+3. 关闭 `roma-room` 标准输入（EOF）触发正常联合排空，等待 `roma-room` 核验释放与持久化不变量并输出 `GUILD_SAVED 4` 后以退出码 `0` 结束。
+4. 全部步骤通过后，`run.py --guild` 输出摘要并以末行独立 `GUILD_OK` 和退出码 `0` 结束；任一阶段失败、超时或参数错误都会清理子进程并以非零状态退出，绝不输出 `GUILD_OK`。
+
+核心协议与行为契约（无 proto/gitlink 变更，完整部署参数与字段表见 [公会独立域与 Room 同宿部署配置](SERVICES.md#公会独立域与-room-同宿部署配置)）：
+
+- **域规则与隔离**：公会作为独立业务域与 Room 同宿，仅限同一 `profile`/`color` 与全局唯一 `UID`；`SID` 为经认证会话选择的正数服号（非权限凭据），支持同色跨服操作与玩家加入多公会。每会 `UID` 唯一，上限 2 名成员（含会长）与 32 条待审申请，先提交批准者取得最后席位；满员后保留原待审申请但不可批准，新申请返回满员；支持离线审批，无离开、解散、改职或推送通知；未批准申请仅会长可见，普通成员仅见成员列表，访客与申请人仅见自身角色状态。
+- **独立单帧二进制契约**：使用独立 Packet `mod=8`（`seq`：`101` 创建、`102` 申请、`103` 批准、`104` 详情），固定正数 `route_id` 为公会 ID，`Obj` 仅由 Janus 归一化，`data_version=0`，禁止分片与压缩，`isPush` 恒为 `false`，操作人 `UID`/`SID` 严格取自已认证会话。请求 `Data`：`101`/`102`/`104` 严格 1 字节 `[0x01]`，`103` 严格 9 字节 `[0x01]` + `target_uid`（8 字节大端正 `int64`）。响应 `Data`：前 2 字节为 `[0x01, code]`（`0` 成功、`1` 禁止、`2` 冲突、`3` 已满、`4` 不存在、`5` 不可用、`6` 无效）；非零 `code` 严格仅 2 字节；`code=0` 续接 `snapshot_version`（8 字节大端正 `int64`）、`self_role`（1 字节：`0` 访客、`1` 会长、`2` 成员、`3` 申请中）、`member_count`（1 字节 + 若干 16 字节 `uid`/`sid` 条目，会长固定首位）与 `applicant_count`（1 字节 + 若干 16 字节 `uid`/`sid` 条目）。版本 `0` 仅为不可见保留，创建握手断连不建会；非创建访问不存在或未提交 `v0` 记录时由 Roma 返回 `NotFound "guild missing"`，Janus 本地回复 `code=4`（绝不将未知系统错误伪装为不存在）。
+- **边界与回退顺序**：本地 `--guild` 入口使用单进程内存仓替代外部 MongoDB、Redis 与 etcd，不改动 `deploy/` 控制器，**不构成真实 MongoDB 副本集、多实例接管或生产环境验收**。正式环境仅在 Janus 与 Roma 双端均设置 `PANTHEON_GUILD=1`（默认关闭）且完成独立库 `pantheon_guild` 预建集合 `guilds` 与 `PANTHEON_GUILD_UUID` 校验后启用。回退时必须**先关闭 Janus 侧 `PANTHEON_GUILD` 路由并排空核对在途请求，再关闭 Roma 侧 `PANTHEON_GUILD`，全程保留 `pantheon_guild` 数据库数据不删表**；确需回退服务端源码时切换至 Janus `9e7a136` 与 Roma `8b9a9ca`，仅本地演示包异常时另建空目录整体回退至 R52 独立包（`roomdemo-r52-darwin-arm64.tar.gz`），勿混用各版程序。
+
 ### 房间运行范围
 
 `run.py` 负责启动、传递进程地址、限制等待时间及汇总退出结果。`janus-room` 在本机启动 Janus 网关和两名用户的加密 TCP 客户端。客户端使用正式封包和房间号。网关按会话识别用户，经 gRPC 连接独立的 `roma-room`。Roma 执行房间命令、审批、视图过滤和检查点保存。
@@ -690,7 +717,7 @@ python3 "$trial/roomdemo/run.py" --player
 在包含同版 Roma、Janus、Lares 源码、各自固定的三个 Fabrica 子模块及父目录 `deploy/`（含 `layout.py`、`registration.py`、`controller.py`、`registry_demo.py`）的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus`、`lares` 和 `deploy`（可通过 `--janus`、`--lares`、`--deploy` 指定），将 Roma 的 `gen/gamedata/json` 数据表复制到 `roomdemo/catalog/`，并将 `deploy/` 上述四个非 Git 文件按精确快照原样复制到 `roomdemo/registry/`。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r52-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r53-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

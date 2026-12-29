@@ -358,5 +358,150 @@ class VerifyGateDownlinkTests(unittest.TestCase):
                     check.verify_gate_downlink(janus, broadcaster, fake_invoke)
 
 
+class VerifyJanusHelpTests(unittest.TestCase):
+    def test_accepts_zero_exit_help_on_stdout_or_stderr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            janus = Path(tmp) / "janus-room"
+            janus.write_text("#!/bin/sh\n", encoding="utf-8")
+            for stdout, stderr in (
+                ("Usage of janus-room:\n  --guild string\n", ""),
+                ("", "Usage of janus-room:\n  --guild string\n"),
+            ):
+                calls = []
+
+                def fake_invoke(*args, timeout=None, out=stdout, err=stderr):
+                    calls.append((args, timeout))
+                    return subprocess.CompletedProcess(args, 0, out, err)
+
+                with self.subTest(stdout=bool(stdout)):
+                    check.verify_janus_help(janus, fake_invoke)
+                    self.assertEqual(calls, [((janus, "--help"), 15)])
+
+    def test_rejects_bad_help_behavior(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "janus-room"
+            with self.assertRaises(RuntimeError):
+                check.verify_janus_help(missing, lambda *a, **kw: None)
+
+            janus = Path(tmp) / "janus-room"
+            janus.write_text("#!/bin/sh\n", encoding="utf-8")
+            cases = (
+                ("nonzero_exit", 1, "", "Usage\n"),
+                ("empty_output", 0, "", "   \n"),
+                ("panic_stderr", 0, "Usage\n", "panic: bad\n"),
+                ("leaked_guild_ok", 0, "Usage\nGUILD_OK\n", ""),
+                ("leaked_downlink_ok", 0, "DOWNLINK_OK\n", ""),
+            )
+            for name, code, out, err in cases:
+                with self.subTest(case=name), self.assertRaises(RuntimeError):
+                    check.verify_janus_help(
+                        janus,
+                        lambda *a, timeout=None, c=code, o=out, e=err: subprocess.CompletedProcess(a, c, o, e),
+                    )
+
+
+class VerifyGuildDemoTests(unittest.TestCase):
+    VALID_OUTPUT = (
+        "本地公会 72 · 同号房间隔离 · 跨服申请、离线审批与空闲回收重载\n"
+        "阶段 1（setup）：同号房间/公会 72 隔离、跨服建会与申请完成 · 公会空闲释放版本 3\n"
+        "阶段 2（approve）：会长重连离线审批、满员拒绝与幂等复批完成 · 公会空闲释放版本 4\n"
+        "阶段 3（restore）：空闲释放后冷恢复核对版本 4 与可见性完成 · 公会空闲释放版本 4\n"
+        "完成 · 公会 72 · 同号房间隔离、跨服审批与冷恢复核对通过 · 最终保存版本 4\n"
+        "GUILD_OK\n"
+    )
+
+    def test_accepts_valid_guild_output(self):
+        check.verify_guild_demo_output(self.VALID_OUTPUT, "", 0)
+
+    def test_rejects_bad_guild_output(self):
+        cases = (
+            ("nonzero_exit", self.VALID_OUTPUT, "", 1),
+            ("panic_stderr", self.VALID_OUTPUT, "panic: boom\n", 0),
+            ("empty_stdout", "", "", 0),
+            ("missing_newline", self.VALID_OUTPUT[:-1], "", 0),
+            ("crlf", self.VALID_OUTPUT.replace("\n", "\r\n"), "", 0),
+            ("not_final_marker", self.VALID_OUTPUT + "trailing\n", "", 0),
+            ("duplicate_marker", self.VALID_OUTPUT + "GUILD_OK\n", "", 0),
+            ("missing_idle_3", self.VALID_OUTPUT.replace("公会空闲释放版本 3", "公会空闲释放版本 2"), "", 0),
+            ("missing_restore", self.VALID_OUTPUT.replace("阶段 3（restore）", "阶段 3"), "", 0),
+            ("missing_saved_4", self.VALID_OUTPUT.replace("最终保存版本 4", "最终保存版本 3"), "", 0),
+            ("swapped_order", "\n".join(reversed(self.VALID_OUTPUT.splitlines())) + "\n", "", 0),
+        )
+        for name, out, err, code in cases:
+            with self.subTest(case=name), self.assertRaises(RuntimeError):
+                check.verify_guild_demo_output(out, err, code)
+
+    def test_verify_guild_demo_invokes_expected_commands_and_rejects_bad_args(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            roma = pkg / "roma-room"
+            janus = pkg / "janus-room"
+            run_py = pkg / "run.py"
+            roma.write_text("#!/bin/sh\n", encoding="utf-8")
+            janus.write_text("#!/bin/sh\n", encoding="utf-8")
+            run_py.write_text("", encoding="utf-8")
+            launcher = [sys.executable, "-I", run_py]
+
+            def fake_invoke(*args, timeout=None):
+                calls.append((args, timeout))
+                if list(args[:3]) == launcher and len(args) == 4 and args[3] == "--guild":
+                    return subprocess.CompletedProcess(args, 0, self.VALID_OUTPUT, "")
+                if list(args[:3]) == launcher and len(args) > 4:
+                    return subprocess.CompletedProcess(args, 2, "", "usage error\n")
+                return subprocess.CompletedProcess(args, 1, "", "usage error\n")
+
+            check.verify_guild_demo(launcher, pkg, fake_invoke)
+
+        # 10 conflict checks + 1 happy run + 7 bad janus args + 4 bad roma args = 22
+        self.assertEqual(len(calls), 22)
+        happy = calls[10]
+        self.assertEqual(happy[0], (*launcher, "--guild"))
+        self.assertGreaterEqual(happy[1], 180)
+        self.assertEqual(calls[11][0], (janus, "--guild"))
+        self.assertEqual(calls[18][0], (roma, "--guild", "--unexpected"))
+
+    def test_verify_guild_demo_rejects_missing_binaries_and_accepted_bad_args(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            run_py = pkg / "run.py"
+            launcher = [sys.executable, "-I", run_py]
+            with self.assertRaises(RuntimeError):
+                check.verify_guild_demo(launcher, pkg, lambda *a, **kw: None)
+
+            roma = pkg / "roma-room"
+            roma.write_text("#!/bin/sh\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                check.verify_guild_demo(launcher, pkg, lambda *a, **kw: None)
+
+            janus = pkg / "janus-room"
+            janus.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            bad_cases = (
+                ("conflict_exit_1", "conflict", subprocess.CompletedProcess((), 1, "", "err\n")),
+                ("conflict_stdout", "conflict", subprocess.CompletedProcess((), 2, "oops\n", "err\n")),
+                ("janus_exit_0", "janus", subprocess.CompletedProcess((), 0, "", "err\n")),
+                ("janus_stdout", "janus", subprocess.CompletedProcess((), 1, "GUILD_OK\n", "err\n")),
+                ("janus_panic", "janus", subprocess.CompletedProcess((), 1, "", "panic: bad\n")),
+                ("roma_exit_0", "roma", subprocess.CompletedProcess((), 0, "", "err\n")),
+                ("roma_stdout", "roma", subprocess.CompletedProcess((), 1, "READY 127.0.0.1:9 b\n", "err\n")),
+                ("roma_panic", "roma", subprocess.CompletedProcess((), 1, "", "panic: bad\n")),
+            )
+            for name, kind, bad_res in bad_cases:
+                def fake_invoke(*args, timeout=None, target=kind, res=bad_res):
+                    if list(args[:3]) == launcher and len(args) == 4 and args[3] == "--guild":
+                        return subprocess.CompletedProcess(args, 0, self.VALID_OUTPUT, "")
+                    if list(args[:3]) == launcher and len(args) > 4:
+                        return res if target == "conflict" else subprocess.CompletedProcess(args, 2, "", "usage\n")
+                    if args[0] == janus:
+                        return res if target == "janus" else subprocess.CompletedProcess(args, 1, "", "usage\n")
+                    if args[0] == roma:
+                        return res if target == "roma" else subprocess.CompletedProcess(args, 1, "", "usage\n")
+                    raise AssertionError(f"unexpected call {args!r}")
+
+                with self.subTest(case=name), self.assertRaises(RuntimeError):
+                    check.verify_guild_demo(launcher, pkg, fake_invoke)
+
+
 if __name__ == "__main__":
     unittest.main()

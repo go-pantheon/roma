@@ -44,6 +44,7 @@ func TestParseRoomID(t *testing.T) {
 		{name: "idle_after", args: []string{"--room", "901", "--idle"}, want: options{roomID: 901, idle: true}},
 		{name: "idle_before", args: []string{"--idle", "--room", "901"}, want: options{roomID: 901, idle: true}},
 		{name: "idle_false", args: []string{"--room", "72", "--idle=false"}, want: options{roomID: 72, idle: false}},
+		{name: "guild", args: []string{"--guild"}, want: options{roomID: guildDemoID, guild: true}},
 	}
 	for _, tc := range valid {
 		t.Run("valid_"+tc.name, func(t *testing.T) {
@@ -68,6 +69,14 @@ func TestParseRoomID(t *testing.T) {
 		{"--room", "9223372036854775808"},
 		{"--room", "72", "extra"},
 		{"--room", "72", "--idle", "extra"},
+		{"--guild", "--room", "72"},
+		{"--room", "72", "--guild"},
+		{"--guild", "--idle"},
+		{"--guild", "--idle=false"},
+		{"--guild=false"},
+		{"--room", "72", "--guild=false"},
+		{"--guild", "72"},
+		{"--guild", "extra"},
 		{"--unknown", "1"},
 	}
 	for i, args := range invalid {

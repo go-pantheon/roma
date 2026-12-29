@@ -294,6 +294,95 @@ def verify_gate_downlink(janus_bin, broadcast_bin, invoke):
             )
 
 
+def verify_janus_help(janus_bin, invoke):
+    if not janus_bin.is_file():
+        raise RuntimeError(f"missing packaged binary: {janus_bin.name}")
+    res = invoke(janus_bin, "--help", timeout=15)
+    combined = (res.stdout or "") + (res.stderr or "")
+    if res.returncode != 0 or "panic:" in combined or not combined.strip():
+        raise RuntimeError(f"janus-room --help failed: exit={res.returncode}")
+    for forbidden in ("GUILD_OK", "DOWNLINK_OK", "PLAYER OK", "DONE ", "RESUMED "):
+        if forbidden in combined:
+            raise RuntimeError(f"janus-room --help unexpectedly emitted {forbidden!r}")
+
+
+def verify_guild_demo_output(stdout, stderr, returncode):
+    if returncode != 0 or "panic:" in stderr:
+        raise RuntimeError(f"run.py --guild failed: exit={returncode}")
+    if not stdout or "\r" in stdout or not stdout.endswith("\n"):
+        raise RuntimeError("run.py --guild stdout must use LF line endings and end with newline")
+    lines = stdout[:-1].split("\n")
+    if lines[-1] != "GUILD_OK" or lines.count("GUILD_OK") != 1:
+        raise RuntimeError(f"run.py --guild missing final standalone 'GUILD_OK': {lines[-5:]!r}")
+    trace = stdout
+    for marker in (
+        "阶段 1（setup）",
+        "公会空闲释放版本 3",
+        "阶段 2（approve）",
+        "公会空闲释放版本 4",
+        "阶段 3（restore）",
+        "公会空闲释放版本 4",
+        "最终保存版本 4",
+    ):
+        _, found, trace = trace.partition(marker)
+        if not found:
+            raise RuntimeError(f"run.py --guild missing milestone {marker!r}")
+
+
+def verify_guild_demo(launcher, package, invoke):
+    roma_bin = package / "roma-room"
+    janus_bin = package / "janus-room"
+    if not roma_bin.is_file():
+        raise RuntimeError(f"missing packaged binary: {roma_bin.name}")
+    if not janus_bin.is_file():
+        raise RuntimeError(f"missing packaged binary: {janus_bin.name}")
+    example = package / "service.example.json"
+    for flags in (
+        ("--room", "72"),
+        ("--idle",),
+        ("--player",),
+        ("--player-idle",),
+        ("--unlock",),
+        ("--admin",),
+        ("--inventory",),
+        ("--broadcast",),
+        ("--service", example),
+        ("--inspect", example),
+    ):
+        conflict = invoke(*launcher, "--guild", *flags, timeout=15)
+        if conflict.returncode != 2 or conflict.stdout:
+            raise RuntimeError(f"conflicting guild modes accepted {flags!r}: exit={conflict.returncode}")
+    res = invoke(*launcher, "--guild", timeout=180)
+    verify_guild_demo_output(res.stdout, res.stderr, res.returncode)
+    for bad_args in (
+        ("--guild",),
+        ("--guild", "unknown", "--addr", "127.0.0.1:1", "--boot", "b"),
+        ("--guild", "setup", "--addr", "192.0.2.1:9100", "--boot", "b"),
+        ("--guild", "setup", "--addr", "localhost:9100", "--boot", "b"),
+        ("--guild", "setup", "--addr", "127.0.0.1:1"),
+        ("--guild", "setup", "--addr", "127.0.0.1:1", "--boot", "b", "extra"),
+        ("--guild", "setup", "--room", "72", "--addr", "127.0.0.1:1", "--boot", "b"),
+    ):
+        bad = invoke(janus_bin, *bad_args, timeout=15)
+        if (bad.returncode == 0 or bad.stdout or not bad.stderr or
+                "panic:" in bad.stderr or "GUILD_OK" in bad.stdout):
+            raise RuntimeError(
+                f"unexpected janus-room guild arguments accepted {bad_args!r}: exit={bad.returncode}"
+            )
+    for bad_args in (
+        ("--guild", "--unexpected"),
+        ("--guild", "extra"),
+        ("--guild", "--room", "72"),
+        ("--guild", "--idle"),
+    ):
+        bad = invoke(roma_bin, *bad_args, timeout=15)
+        if (bad.returncode == 0 or bad.stdout or not bad.stderr or
+                "panic:" in bad.stderr or "READY" in bad.stdout or "GUILD_" in bad.stdout):
+            raise RuntimeError(
+                f"unexpected roma-room guild arguments accepted {bad_args!r}: exit={bad.returncode}"
+            )
+
+
 def check(package):
     with tempfile.TemporaryDirectory() as empty:
         def invoke(*args, timeout=120, input_text=None):
@@ -363,7 +452,7 @@ def check(package):
         example = package / "service.example.json"
         for mode in ("--service", "--inspect"):
             for flags in (("--idle",), ("--player",), ("--player-idle",), ("--room", "72"),
-                          ("--unlock",), ("--broadcast",), ("--verbose",), ("--admin",),
+                          ("--unlock",), ("--broadcast",), ("--guild",), ("--verbose",), ("--admin",),
                           ("--inventory",), ("--service", example), ("--inspect", example)):
                 result = invoke(*launcher, mode, example, *flags)
                 if result.returncode != 2 or result.stdout:
@@ -464,6 +553,16 @@ def check(package):
                 "panic:" in missing_sibling.stderr or not missing_sibling.stderr):
             raise RuntimeError(f"janus --downlink without sibling roma-broadcast accepted: {missing_sibling}")
         print("dual-gateway direct broadcast downlink, isolation and partial-failure checks OK")
+
+        verify_janus_help(package / "janus-room", invoke)
+        print("janus-room --help exit 0 OK")
+
+        verify_guild_demo(launcher, package, invoke)
+        missing_guild = invoke(sys.executable, "-I", alone, "--guild", timeout=15)
+        if (missing_guild.returncode == 0 or "GUILD_OK" in missing_guild.stdout or
+                "完成" in missing_guild.stdout or not missing_guild.stderr):
+            raise RuntimeError(f"missing guild binaries accepted: {missing_guild}")
+        print("guild cross-server approval, same-ID isolation and cold-recovery checks OK")
 
         for flags in (("--player",), ("--idle",), ("--room", "72")):
             result = invoke(*launcher, "--unlock", *flags)

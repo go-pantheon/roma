@@ -20,6 +20,7 @@ import (
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/biz"
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/service"
+	"github.com/go-pantheon/roma/app/room/internal/guild"
 	tunnels "github.com/go-pantheon/roma/app/room/internal/intra/service"
 	intra "github.com/go-pantheon/roma/gen/api/server/room/intra/v1"
 	services "github.com/go-pantheon/roma/gen/app/room/service"
@@ -57,6 +58,7 @@ func main() {
 type options struct {
 	roomID int64
 	idle   bool
+	guild  bool
 }
 
 func parseOptions(args []string, stderr io.Writer) (options, error) {
@@ -64,12 +66,33 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 	flags.SetOutput(stderr)
 	raw := flags.String("room", "", "正整数房间 ID")
 	idle := flags.Bool("idle", false, "等待首次空闲释放并核验第二代重新激活")
+	guildMode := flags.Bool("guild", false, "运行公会独立演示后端（固定 ID 72）")
 	if err := flags.Parse(args); err != nil {
 		return options{}, err
 	}
+	var roomSet, idleSet, guildSet bool
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "room":
+			roomSet = true
+		case "idle":
+			idleSet = true
+		case "guild":
+			guildSet = true
+		}
+	})
+	if *guildMode {
+		if roomSet || idleSet || flags.NArg() != 0 {
+			return options{}, errors.New("用法: roma-room (--room 正整数 [--idle] | --guild)")
+		}
+		return options{roomID: guildDemoID, guild: true}, nil
+	}
+	if guildSet {
+		return options{}, errors.New("用法: roma-room (--room 正整数 [--idle] | --guild)")
+	}
 	id, err := strconv.ParseInt(*raw, 10, 64)
 	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != *raw || flags.NArg() != 0 {
-		return options{}, errors.New("用法: roma-room --room 正整数 [--idle]")
+		return options{}, errors.New("用法: roma-room (--room 正整数 [--idle] | --guild)")
 	}
 	return options{roomID: id, idle: *idle}, nil
 }
@@ -81,6 +104,10 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	node := newLocalNode(rand.Text())
 	repo := newMemoryDirectory(opts.roomID, node)
+	if opts.guild {
+		guildStore := newMemoryGuildStore(opts.roomID, node)
+		return serveGuild(ctx, opts, node, repo, guildStore, stdin, stdout, stderr)
+	}
 	return serve(ctx, opts, node, repo, stdin, stdout, stderr)
 }
 
@@ -117,7 +144,7 @@ func serve(ctx context.Context, opts options, node *localNode, repo *memoryDirec
 
 	if _, err := fmt.Fprintf(stdout, "READY %s %s\n", addr, node.BootID()); err != nil {
 		hs.Shutdown()
-		stopGRPC(grpcServer, grpcStopTimeout)
+		stopGRPC(grpcServer)
 		return errors.Join(err, <-serveErr, uc.DrainResult())
 	}
 
@@ -132,7 +159,7 @@ func serve(ctx context.Context, opts options, node *localNode, repo *memoryDirec
 
 	hs.Shutdown()
 	if !wait.serveDone {
-		stopGRPC(grpcServer, grpcStopTimeout)
+		stopGRPC(grpcServer)
 		if err := <-serveErr; err != nil && waitErr == nil {
 			waitErr = fmt.Errorf("grpc server stop failed: %w", err)
 		}
@@ -159,6 +186,146 @@ func serve(ctx context.Context, opts options, node *localNode, repo *memoryDirec
 	}
 	_, err = fmt.Fprintf(stdout, "SAVED %d %d\n", state.ID, state.Version)
 	return err
+}
+
+func serveGuild(
+	ctx context.Context,
+	opts options,
+	node *localNode,
+	repo *memoryDirectory,
+	guildStore *memoryGuildStore,
+	stdin io.Reader,
+	stdout, stderr io.Writer,
+) error {
+	initProfile()
+	logger := slog.New(slog.NewTextHandler(stderr, nil))
+	uc, drainRoom := biz.NewRoomUseCase(repo, node)
+	defer drainRoom()
+
+	gr := guild.New(guildStore, node)
+	var guildDrainOnce sync.Once
+	var guildDrainErr error
+	drainGuild := func() error {
+		guildDrainOnce.Do(func() {
+			guildDrainErr = gr.DrainResult()
+		})
+		return guildDrainErr
+	}
+	defer func() { _ = drainGuild() }()
+
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	addr := listener.Addr().String()
+	ap, err := netip.ParseAddrPort(addr)
+	if err != nil || ap.Addr().String() != "127.0.0.1" || ap.Port() == 0 {
+		_ = listener.Close()
+		return fmt.Errorf("invalid listen address %q", addr)
+	}
+
+	grpcServer := grpc.NewServer()
+	hs := health.NewServer()
+	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+	hs.SetServingStatus(roomServiceName, healthpb.HealthCheckResponse_SERVING)
+	healthpb.RegisterHealthServer(grpcServer, hs)
+
+	svc := services.NewRoomServices(service.NewRoomService(uc))
+	intra.RegisterTunnelServiceServer(grpcServer, tunnels.NewGuildTunnelService(logger, svc, uc, gr))
+
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- grpcServer.Serve(listener)
+	}()
+
+	if _, err := fmt.Fprintf(stdout, "READY %s %s\n", addr, node.BootID()); err != nil {
+		hs.Shutdown()
+		stopGRPC(grpcServer)
+		return errors.Join(err, <-serveErr, uc.DrainResult(), drainGuild())
+	}
+
+	eof := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(io.Discard, stdin)
+		eof <- err
+	}()
+
+	wait := waitForGuildShutdown(ctx, opts.roomID, node.BootID(), repo, guildStore, eof, serveErr, stdout)
+	waitErr := wait.err
+
+	hs.Shutdown()
+	if !wait.serveDone {
+		stopGRPC(grpcServer)
+		if err := <-serveErr; err != nil && waitErr == nil {
+			waitErr = fmt.Errorf("grpc server stop failed: %w", err)
+		}
+	}
+
+	drainErr := errors.Join(uc.DrainResult(), drainGuild())
+	if waitErr != nil {
+		return errors.Join(waitErr, drainErr)
+	}
+	if drainErr != nil {
+		return fmt.Errorf("guild drain failed: %w", drainErr)
+	}
+
+	snap, err := guildStore.Load(opts.roomID)
+	if err != nil {
+		return fmt.Errorf("guild not saved: %w", err)
+	}
+	if err := verifyGuildSaved(opts.roomID, node.BootID(), snap, guildStore.Audit(), repo.Audit()); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(stdout, "GUILD_SAVED %d\n", snap.Version)
+	return err
+}
+
+func waitForGuildShutdown(
+	ctx context.Context,
+	guildID int64,
+	bootID string,
+	repo *memoryDirectory,
+	guildStore *memoryGuildStore,
+	eof <-chan error,
+	serveErr <-chan error,
+	stdout io.Writer,
+) waitResult {
+	var res waitResult
+	for {
+		select {
+		case ev := <-guildStore.Releases():
+			if err := verifyGuildRelease(guildID, bootID, ev); err != nil {
+				res.err = fmt.Errorf("invalid guild idle release: %w", err)
+				return res
+			}
+			if ev.Version > 0 {
+				if _, err := fmt.Fprintf(stdout, "GUILD_IDLE %d\n", ev.Version); err != nil {
+					res.err = err
+					return res
+				}
+			}
+		case err := <-guildStore.ReleaseErr():
+			res.err = fmt.Errorf("guild idle release failed: %w", err)
+			return res
+		case err := <-repo.ReleaseErr():
+			res.err = fmt.Errorf("room idle release failed: %w", err)
+			return res
+		case err := <-eof:
+			res.err = err
+			return res
+		case err := <-serveErr:
+			res.serveDone = true
+			if err != nil {
+				res.err = fmt.Errorf("grpc server failed: %w", err)
+			} else {
+				res.err = errors.New("grpc server stopped unexpectedly")
+			}
+			return res
+		case <-ctx.Done():
+			res.err = ctx.Err()
+			return res
+		}
+	}
 }
 
 type waitResult struct {
@@ -221,13 +388,13 @@ func waitForShutdown(
 	}
 }
 
-func stopGRPC(srv *grpc.Server, timeout time.Duration) {
+func stopGRPC(srv *grpc.Server) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		srv.GracefulStop()
 	}()
-	timer := time.NewTimer(timeout)
+	timer := time.NewTimer(grpcStopTimeout)
 	defer timer.Stop()
 	select {
 	case <-done:

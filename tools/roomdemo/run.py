@@ -13,10 +13,55 @@ import time
 HERE = Path(__file__).resolve().parent
 
 
+_GUILD_PHASES = (
+    ("setup", "3", "阶段 1（setup）：同号房间/公会 72 隔离、跨服建会与申请完成"),
+    ("approve", "4", "阶段 2（approve）：会长重连离线审批、满员拒绝与幂等复批完成"),
+    ("restore", "4", "阶段 3（restore）：空闲释放后冷恢复核对版本 4 与可见性完成"),
+)
+
+
 def room_id(value):
     if not re.fullmatch(r"[0-9]{1,19}", value) or not 0 < int(value) < 2**63:
         raise argparse.ArgumentTypeError("房间号必须为 1 到 9223372036854775807 之间的整数")
     return str(int(value))
+
+
+def parse_loopback_addr(addr):
+    match = re.fullmatch(r"127\.0\.0\.1:([1-9][0-9]{0,4})", addr)
+    if not match or int(match.group(1)) > 65535:
+        raise RuntimeError(f"服务监听地址必须为本机回环 IPv4 端口：{addr!r}")
+    return addr
+
+
+def parse_ready_line(raw_line):
+    try:
+        text = raw_line.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise RuntimeError("服务启动输出包含非 ASCII 字符") from exc
+    if not text.endswith("\n") or "\r" in text:
+        raise RuntimeError("服务未确认启动")
+    parts = text[:-1].split(" ")
+    if len(parts) != 3 or parts[0] != "READY":
+        raise RuntimeError("服务未确认启动")
+    addr = parse_loopback_addr(parts[1])
+    boot = parts[2]
+    if not re.fullmatch(r"[\x21-\x7e]+", boot):
+        raise RuntimeError("服务启动标识无效")
+    return addr, boot
+
+
+def read_event_line(proc, timeout, stage):
+    deadline = time.monotonic() + timeout
+    line = bytearray()
+    while len(line) < 256 and not line.endswith(b"\n"):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([proc.stdout], [], [], remaining)[0]:
+            raise TimeoutError(f"等待服务{stage}超时")
+        chunk = proc.stdout.read(1)
+        if not chunk:
+            break
+        line.extend(chunk)
+    return bytes(line)
 
 
 def event(room, pattern, timeout, stage):
@@ -116,6 +161,61 @@ def run_player(verbose):
         print("完成 · 玩家 17 · 第 1 代 · 已保存并释放")
 
 
+def run_guild_phase(janus_bin, phase, addr, boot, verbose, timeout):
+    cmd = [janus_bin, "--guild", phase, "--addr", addr, "--boot", boot]
+    result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
+                            encoding="utf-8", timeout=timeout)
+    stdout = result.stdout or ""
+    stderr = result.stderr or ""
+    valid_lf = bool(stdout) and "\r" not in stdout and stdout.endswith("\n")
+    lines = stdout[:-1].split("\n") if valid_lf else stdout.splitlines()
+    success = (
+        result.returncode == 0
+        and "panic:" not in stderr
+        and valid_lf
+        and bool(lines)
+        and lines[-1] == "GUILD_OK"
+        and lines.count("GUILD_OK") == 1
+    )
+    if verbose or not success:
+        print(stderr, end="", file=sys.stderr)
+    if not success:
+        safe_lines = [line for line in lines if "GUILD_OK" not in line]
+        if safe_lines:
+            print("\n".join(safe_lines), file=sys.stderr)
+        raise RuntimeError(f"网关公会阶段 {phase} 未完成")
+    if lines[:-1]:
+        print("\n".join(lines[:-1]), flush=True)
+
+
+def run_guild(verbose, root=HERE, ready_timeout=15, phase_timeout=30,
+              idle_timeout=45, shutdown_timeout=15):
+    roma_bin = Path(root) / "roma-room"
+    janus_bin = Path(root) / "janus-room"
+    if not roma_bin.is_file():
+        raise FileNotFoundError(f"缺少可执行文件：{roma_bin.name}")
+    if not janus_bin.is_file():
+        raise FileNotFoundError(f"缺少可执行文件：{janus_bin.name}")
+    print("本地公会 72 · 同号房间隔离 · 跨服申请、离线审批与空闲回收重载", flush=True)
+    with server([roma_bin, "--guild"]) as roma:
+        raw_ready = read_event_line(roma, ready_timeout, "启动")
+        if roma.poll() is not None:
+            raise RuntimeError("服务未确认启动")
+        addr, boot = parse_ready_line(raw_ready)
+        for phase, want_idle, summary in _GUILD_PHASES:
+            run_guild_phase(janus_bin, phase, addr, boot, verbose, phase_timeout)
+            raw_idle = read_event_line(roma, idle_timeout, f"公会阶段 {phase} 空闲释放")
+            expected_idle = f"GUILD_IDLE {want_idle}\n".encode("ascii")
+            if roma.poll() is not None or raw_idle != expected_idle:
+                raise RuntimeError(f"服务未确认公会空闲释放（期望 GUILD_IDLE {want_idle}）")
+            print(f"{summary} · 公会空闲释放版本 {want_idle}", flush=True)
+        report, _ = roma.communicate(timeout=shutdown_timeout)
+        if roma.returncode != 0 or report != b"GUILD_SAVED 4\n":
+            raise RuntimeError("服务未确认公会最终保存")
+    print("完成 · 公会 72 · 同号房间隔离、跨服审批与冷恢复核对通过 · 最终保存版本 4", flush=True)
+    print("GUILD_OK", flush=True)
+
+
 def interrupt(*_):
     raise KeyboardInterrupt
 
@@ -134,6 +234,7 @@ if __name__ == "__main__":
     mode.add_argument("--admin", action="store_true", help="查询物品配置并核对未开放的库存写入")
     mode.add_argument("--unlock", action="store_true", help="解锁和升级角色，重载玩家核对结果")
     mode.add_argument("--broadcast", action="store_true", help="观察单推换址、多播部分失败和全服广播丢回复")
+    mode.add_argument("--guild", action="store_true", help="运行公会跨服申请、离线审批、同号隔离与空闲回收重载")
     args = parser.parse_args()
     if args.service is not None or args.inspect is not None:
         paths = args.inspect or args.service
@@ -145,11 +246,13 @@ if __name__ == "__main__":
             os.execv(HERE / "roma-service", ["roma-service", *flags, paths[0]])
         except OSError:
             sys.exit("无法启动服务客户端，请检查 roma-service 是否存在且可执行")
-    if (args.player or args.player_idle or args.unlock or args.admin or args.inventory or args.broadcast) and (args.room is not None or args.idle):
+    if (args.player or args.player_idle or args.unlock or args.admin or args.inventory or args.broadcast or args.guild) and (args.room is not None or args.idle):
         parser.error("--room 和 --idle 仅限房间模式")
     signal.signal(signal.SIGTERM, interrupt)
     try:
-        if args.broadcast:
+        if args.guild:
+            run_guild(args.verbose)
+        elif args.broadcast:
             run_client([HERE / "roma-broadcast"], "BROADCAST OK", args.verbose, 30)
             print("完成 · 公开多播 · 部分失败未重发")
         elif args.inventory:
