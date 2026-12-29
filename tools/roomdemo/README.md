@@ -420,26 +420,26 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="notice-pg-") as tmp:
 
         # 2. 显式 init 建表、写入数据并重复 init（兼容不破坏旧数据）
         run([schema_bin, "init"], input_text=admin_dsn)
-        run(["psql", "-h", tmp, "-U", "postgres", "-d", "notice_demo", "-v", "ON_ERROR_STOP=1", "-c",
+        run(["psql", "-X", "-q", "-h", tmp, "-U", "postgres", "-d", "notice_demo", "-v", "ON_ERROR_STOP=1", "-c",
              "INSERT INTO public.notices (title, content, start_time, end_time) "
              "VALUES ('existing', 'keep', NOW(), NOW() + INTERVAL '1 hour');"])
         run([schema_bin, "init"], input_text=admin_dsn)
-        kept = run(["psql", "-h", tmp, "-U", "postgres", "-d", "notice_demo", "-A", "-t", "-c",
+        kept = run(["psql", "-X", "-q", "-h", tmp, "-U", "postgres", "-d", "notice_demo", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c",
                     "SELECT count(*) FROM public.notices WHERE title = 'existing';"]).stdout.strip()
         assert kept == "1", kept
 
         # 3. 错误旧表拒绝且原样保留
-        run(["psql", "-h", tmp, "-U", "postgres", "-d", "notice_legacy", "-v", "ON_ERROR_STOP=1", "-c",
+        run(["psql", "-X", "-q", "-h", tmp, "-U", "postgres", "-d", "notice_legacy", "-v", "ON_ERROR_STOP=1", "-c",
              "CREATE TABLE public.notices (id BIGINT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL);"
              "INSERT INTO public.notices VALUES (1, 'legacy', 'data', NOW());"])
         assert run([schema_bin, "init"], input_text=legacy_dsn, check=False).returncode != 0
         assert run([schema_bin, "verify"], input_text=legacy_dsn, check=False).returncode != 0
-        legacy_kept = run(["psql", "-h", tmp, "-U", "postgres", "-d", "notice_legacy", "-A", "-t", "-c",
+        legacy_kept = run(["psql", "-X", "-q", "-h", tmp, "-U", "postgres", "-d", "notice_legacy", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c",
                            "SELECT count(*) FROM public.notices WHERE id = 1;"]).stdout.strip()
         assert legacy_kept == "1", legacy_kept
 
         # 4. 运维预置受限运行角色（表 CRUD + 序列 USAGE，禁止 CREATE）
-        run(["psql", "-h", tmp, "-U", "postgres", "-d", "notice_demo", "-v", "ON_ERROR_STOP=1"],
+        run(["psql", "-X", "-q", "-h", tmp, "-U", "postgres", "-d", "notice_demo", "-v", "ON_ERROR_STOP=1"],
             input_text=(
                 "REVOKE CREATE ON SCHEMA public FROM PUBLIC;\n"
                 "CREATE ROLE notice_app LOGIN;\n"
@@ -451,24 +451,24 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="notice-pg-") as tmp:
             ))
 
         # 5. 受限角色 verify 成功且不消耗序列，真实读写成功，CREATE 被拒
-        seq_name = run(["psql", "-h", tmp, "-U", "postgres", "-d", "notice_demo", "-A", "-t", "-c",
+        seq_name = run(["psql", "-X", "-q", "-h", tmp, "-U", "postgres", "-d", "notice_demo", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c",
                         "SELECT pg_get_serial_sequence('public.notices', 'id');"]).stdout.strip()
-        seq_before = run(["psql", "-h", tmp, "-U", "postgres", "-d", "notice_demo", "-A", "-t", "-c",
+        seq_before = run(["psql", "-X", "-q", "-h", tmp, "-U", "postgres", "-d", "notice_demo", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c",
                           f"SELECT last_value, is_called FROM {seq_name};"]).stdout.strip()
         run([schema_bin, "verify"], input_text=app_dsn)
-        seq_after = run(["psql", "-h", tmp, "-U", "postgres", "-d", "notice_demo", "-A", "-t", "-c",
+        seq_after = run(["psql", "-X", "-q", "-h", tmp, "-U", "postgres", "-d", "notice_demo", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c",
                          f"SELECT last_value, is_called FROM {seq_name};"]).stdout.strip()
         assert seq_before == seq_after, (seq_before, seq_after)
 
-        new_id = run(["psql", "-h", tmp, "-U", "notice_app", "-d", "notice_demo", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c",
+        new_id = run(["psql", "-X", "-q", "-h", tmp, "-U", "notice_app", "-d", "notice_demo", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c",
                       "INSERT INTO public.notices (title, content, start_time, end_time) "
                       "VALUES ('app', 'rw', NOW(), NOW() + INTERVAL '1 hour') RETURNING id;"]).stdout.strip()
         assert new_id.isdigit(), new_id
-        run(["psql", "-h", tmp, "-U", "notice_app", "-d", "notice_demo", "-v", "ON_ERROR_STOP=1", "-c",
+        run(["psql", "-X", "-q", "-h", tmp, "-U", "notice_app", "-d", "notice_demo", "-v", "ON_ERROR_STOP=1", "-c",
              f"SELECT title FROM public.notices WHERE id = {new_id};"
              f"UPDATE public.notices SET title = 'app-updated' WHERE id = {new_id};"
              f"DELETE FROM public.notices WHERE id = {new_id};"])
-        assert run(["psql", "-h", tmp, "-U", "notice_app", "-d", "notice_demo", "-c",
+        assert run(["psql", "-X", "-q", "-h", tmp, "-U", "notice_app", "-d", "notice_demo", "-v", "ON_ERROR_STOP=1", "-c",
                     "CREATE TABLE public.should_fail(id int);"], check=False).returncode != 0
         print("NOTICE_SCHEMA_PG_PLAYBACK_OK")
     finally:
