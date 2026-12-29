@@ -19,6 +19,11 @@ import (
 )
 
 func runInventory(ctx context.Context, repo *memoryUserRepo, out io.Writer) error {
+	for _, existing := range []bool{false, true} {
+		if err := runInitialization(ctx, out, existing); err != nil {
+			return err
+		}
+	}
 	var prev repoSnapshot
 	var restored *msg.UserStorageProto
 	for range 2 {

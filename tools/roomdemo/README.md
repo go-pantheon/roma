@@ -1,4 +1,4 @@
-# Go Pantheon R15 · 本地演示与开发服务客户端
+# Go Pantheon R16 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -7,7 +7,7 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r15-darwin-arm64.tar.gz
+tar -xzf roomdemo-r16-darwin-arm64.tar.gz
 python3 roomdemo/run.py --inventory
 python3 roomdemo/run.py --admin
 python3 roomdemo/run.py --broadcast
@@ -25,6 +25,10 @@ python3 roomdemo/run.py --room 901 --idle
 运行 `python3 roomdemo/run.py --inventory`。本机程序在开发模式下调用玩家的四条库存命令。道具 1 和礼包 1 独立计数。增加 101 个礼包时，实际余额为上限 100。继续增加保持 100。扣完礼包后，同号道具仍为 7。再次加到 99 后追加 2，也只到 100。
 
 数量为零或余额不足时应显示“拒绝”。扣礼包不会开奖。程序释放写权后从同一内存仓重载，最终道具余额为 4，礼包余额为 97。该入口仅使用包内数据，不开放管理端发放。
+
+同一入口还会在两个独立内存仓执行开发命令 `Generate Admin Player`。新玩家补齐角色。旧档样例保留 2 级角色、技能、装备和较高的原余额，并模拟退出通知失败。看到“请重新登录核对”时，应重读存档。两组都消费 3 份道具 1，重载后再执行，余额仍为 99999997，存档版本不再增加。
+
+这条命令按存档只执行一次。旧档没有标记，无法判断历史发放，首次执行只补足当前缺额。道具 1、2 的目标各为一亿，道具 3 按上限补到 100。旧版本不识别标记，回退服务后请停用该命令。此功能只供开发环境使用，管理端 AddItem 仍不开放。
 
 ## 查看物品配置和库存写入结果
 
@@ -145,7 +149,7 @@ PY
 在包含同版 Roma、Janus 源码和各自固定的三个 Fabrica 子模块的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器会将 Roma 的 `gen/gamedata/json` 数据表复制到发行包中。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r15-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r16-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

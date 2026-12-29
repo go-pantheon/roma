@@ -19,6 +19,8 @@ type User struct {
 
 	newborn bool
 
+	DevAdminInitialized bool
+
 	Version       int64
 	ServerVersion string
 

@@ -20,6 +20,8 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
+const devAdminInitializedField = "dev_admin_initialized"
+
 type UserPersister struct {
 	uid     int64
 	token   ownership.Token
@@ -70,6 +72,11 @@ func (s *UserPersister) restore(raw bson.Raw, allowCreate bool) (bool, error) {
 	if !ok || p.Version < 0 || born != (p.Version == 0) || (born && (p.Sid != 0 || len(p.Modules) != 0)) {
 		return false, errors.New("invalid player initialization state")
 	}
+	marker := raw.Lookup(devAdminInitializedField)
+	initialized, valid := marker.BooleanOK()
+	if (marker.Type != 0 && !valid) || (born && initialized) {
+		return false, errors.New("invalid player dev_admin_initialized")
+	}
 	if born && !allowCreate {
 		return false, ownership.ErrMissing
 	}
@@ -84,6 +91,7 @@ func (s *UserPersister) restore(raw bson.Raw, allowCreate bool) (bool, error) {
 	if err := s.user.DecodeServer(p); err != nil {
 		return false, err
 	}
+	s.user.DevAdminInitialized = initialized
 	s.user.SetNewborn(born)
 	return born, nil
 }
@@ -134,7 +142,11 @@ func EncodePlayerSnapshot(user *userobj.User, p *dbv1.UserProto) (bson.M, error)
 		}
 		modules[string(key)] = bson.M{string(field.Name()): m.Get(field).Message().Interface()}
 	}
-	return bson.M{"sid": p.Sid, "server_version": p.ServerVersion, "modules": modules, "initializing": false}, nil
+	set := bson.M{"sid": p.Sid, "server_version": p.ServerVersion, "modules": modules, "initializing": false}
+	if user.DevAdminInitialized {
+		set[devAdminInitializedField] = true
+	}
+	return set, nil
 }
 
 func (s *UserPersister) Save(ctx context.Context) error {
