@@ -368,12 +368,28 @@ func TestPublishPipeRESP(t *testing.T) {
 		t.Parallel()
 		rdb, srv := newPipeRedisClient(t, pipeRespScript{
 			expectedPublishes: 1,
+			// A partial frame blocks the pipe writer until the reader starts,
+			// so closing now produces EOF rather than a failed SetReadDeadline.
+			replies:           []string{":"},
 			closeAfterReplies: true,
 		})
 		mgr := NewPubSubManager(rdb, logger)
 		err := mgr.Publish(t.Context(), "gw-a", []byte("a"))
 		require.ErrorIs(t, err, io.EOF)
 		require.ErrorContains(t, err, "publish outcome unknown:")
+		require.Equal(t, int64(1), srv.dialCount.Load())
+		require.Equal(t, int64(1), srv.pubCount.Load())
+	})
+
+	t.Run("closed_before_any_reply", func(t *testing.T) {
+		t.Parallel()
+		rdb, srv := newPipeRedisClient(t, pipeRespScript{
+			expectedPublishes: 1,
+			closeAfterReplies: true,
+		})
+		err := NewPubSubManager(rdb, logger).Publish(t.Context(), "gw-a", []byte("a"))
+		require.ErrorContains(t, err, "publish outcome unknown:")
+		require.True(t, errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe), "missing transport cause: %v", err)
 		require.Equal(t, int64(1), srv.dialCount.Load())
 		require.Equal(t, int64(1), srv.pubCount.Load())
 	})
