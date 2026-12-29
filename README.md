@@ -19,7 +19,7 @@
 
 ## About Roma
 
-Roma is a high-performance game core business service framework based on microservice architecture, developed in Go. Roma is organized as a monorepo, containing multiple independently deployable game services (such as Player, Room, Team, etc.), with each service focusing on specific game business domains. Roma is a core component of the go-pantheon ecosystem, responsible for handling specific game business logic and data management.
+Roma contains three Go services for players, rooms and public message publishing. They share one repository and deploy independently.
 
 For more information, please visit: [deepwiki/go-pantheon/roma](https://deepwiki.com/go-pantheon/roma)
 
@@ -41,7 +41,7 @@ For more information, please visit: [deepwiki/go-pantheon/roma](https://deepwiki
 
 ### ⚡ High-Performance Processing
 - **Async Architecture**: Distributed Worker pattern and event-driven design
-- **Smart Routing**: Dual-layer routing table for precise message delivery
+- **Smart Routing**: Player and room requests use distinct routing keys. Public message reports count Redis replies.
 - **Memory Optimization**: Efficient memory management and object pool design
 
 ### 🛠️ Development Efficiency
@@ -56,141 +56,29 @@ For more information, please visit: [deepwiki/go-pantheon/roma](https://deepwiki
 
 ## Game Module Support
 
-Roma currently supports the following game business modules:
-
-| Module       | Description      | Features                                          |
-| ------------ | ---------------- | ------------------------------------------------- |
-| **Player**   | Player Service   | Player data management, progress sync, attributes |
-| **Room**     | Room Service     | Room creation and management                      |
-| **Team**     | Team Service     | Team creation, joining, and management            |
-| **Fight**    | Combat Service   | Combat system features                            |
-| **Chat**     | Chat Service     | Chat system features                              |
-| **Notice**   | Notice Service   | Notification system features                      |
-| **Activity** | Activity Service | Activity system features                          |
-| **Mail**     | Mail Service     | Mail system features                              |
-| **Guild**    | Guild Service    | Guild system features                             |
+| Service | Responsibilities | Routing and storage |
+| --- | --- | --- |
+| [Player](app/player) | Player state, heroes and inventory | Janus routes by session UID. MongoDB stores snapshots. |
+| [Room](app/room) | Membership, requests and approvals | Janus uses route_id. Redis stores the directory and MongoDB stores snapshots. |
+| [Broadcaster](app/broadcaster) | Public push, multicast and broadcast | Trusted gRPC and HTTP callers publish through Redis. |
 
 ## System Architecture
 
-### System Architecture Overview
-
-**Component Relationship Diagram:**
-
 ```mermaid
-graph TB
-    Client["🎮 Game Client"]
-    Lares["🔐 Lares<br/>(Auth Service)"]
-    Janus["🔰 Janus<br/>(Gateway Service)"]
-    Senate["📊 Senate<br/>(Management Service)"]
-
-    subgraph Roma["⚙️ Roma Monorepo"]
-        direction LR
-        Player["👤 Player Service"]
-        Room["🏠 Room Service"]
-        Team["🤝 Team Service"]
-        Other["... Other Services"]
-    end
-
-    Client -->|"1.Auth Request"| Lares
-    Lares -->|"Return Token"| Client
-    Client -->|"2.Game Connection"| Janus
-    Janus -->|"3.gRPC Call"| Player
-    Janus -->|"gRPC Call"| Room
-    Janus -->|"gRPC Call"| Team
-    Player -->|"Business Response"| Janus
-    Room -->|"Business Response"| Janus
-    Team -->|"Business Response"| Janus
-    Janus -->|"4.Game Data"| Client
-    Roma -.->|"Service Status"| Senate
-
-    classDef clientStyle fill:#e1f5fe,stroke:#01579b,stroke-width:2px
-    classDef serviceStyle fill:#f3e5f5,stroke:#4a148c,stroke-width:2px
-    classDef gatewayStyle fill:#e8f5e8,stroke:#1b5e20,stroke-width:2px
-    classDef romaStyle fill:#fff3e0,stroke:#f57c00,stroke-width:3px
-
-    class Client clientStyle
-    class Lares,Senate serviceStyle
-    class Janus gatewayStyle
-    class Player,Room,Team,Other romaStyle
+flowchart LR
+    Client --> Janus
+    Janus -->|UID| Player
+    Janus -->|route_id| Room
+    Player --> MongoDB
+    Room --> MongoDB
+    Room --> Redis
+    Publisher -->|gRPC / HTTP| Broadcaster
+    Broadcaster -->|PUBLISH| Redis
 ```
 
-### Roma Monorepo Architecture
+[Ownership and recovery](docs/spaces.md) govern player and room writes. Room details are authoritative for membership. Private messages use bound streams.
 
-**Roma Internal Architecture Diagram:**
-
-```mermaid
-graph TB
-    subgraph Roma["⚙️ Roma Monorepo"]
-        direction TB
-
-        subgraph Services["Independently Deployed Game Services"]
-            direction LR
-            subgraph Player["👤 Player Service"]
-                PlayerAPI["API Layer"]
-                PlayerBiz["Business Layer"]
-                PlayerData["Data Layer"]
-            end
-
-            subgraph Room["🏠 Room Service"]
-                RoomAPI["API Layer"]
-                RoomBiz["Business Layer"]
-                RoomData["Data Layer"]
-            end
-
-            subgraph Team["🤝 Team Service"]
-                TeamAPI["API Layer"]
-                TeamBiz["Business Layer"]
-                TeamData["Data Layer"]
-            end
-        end
-
-        subgraph Shared["Shared Component Libraries"]
-            direction LR
-            API["api/<br/>Protocol Definitions"]
-            GameData["gamedata/<br/>Config Processing Lib"]
-            PKG["pkg/<br/>Common Libraries"]
-            Vulcan["vulcan/<br/>Code Generation"]
-        end
-    end
-
-    subgraph Infrastructure["Infrastructure"]
-        direction LR
-        MongoDB["MongoDB<br/>Data Storage"]
-        Redis["Redis<br/>Routing Table"]
-        Etcd["etcd<br/>Service Discovery"]
-        Excel["Excel<br/>Config Files"]
-    end
-
-    PlayerData -.->|"Data Storage"| MongoDB
-    RoomData -.->|"Data Storage"| MongoDB
-    TeamData -.->|"Data Storage"| MongoDB
-
-    PlayerAPI -.->|"Route Management"| Redis
-    RoomAPI -.->|"Route Management"| Redis
-    TeamAPI -.->|"Route Management"| Redis
-
-    PlayerAPI -.->|"Service Registration"| Etcd
-    RoomAPI -.->|"Service Registration"| Etcd
-    TeamAPI -.->|"Service Registration"| Etcd
-
-    PlayerBiz -.->|"Uses"| GameData
-    RoomBiz -.->|"Uses"| GameData
-    TeamBiz -.->|"Uses"| GameData
-
-    GameData -.->|"Read Config"| Excel
-
-    classDef serviceStyle fill:#fff3e0,stroke:#f57c00,stroke-width:2px
-    classDef sharedStyle fill:#e8f5e8,stroke:#388e3c,stroke-width:2px
-    classDef infraStyle fill:#fce4ec,stroke:#c2185b,stroke-width:2px
-
-    class PlayerAPI,PlayerBiz,PlayerData,RoomAPI,RoomBiz,RoomData,TeamAPI,TeamBiz,TeamData serviceStyle
-    class API,GameData,PKG,Vulcan sharedStyle
-    class MongoDB,Redis,Etcd,Excel infraStyle
-```
-
-### Core Architecture Features
-
-Roma provides comprehensive game business process support, adopting distributed Worker pattern and event-driven architecture to achieve high-concurrency, low-latency game business processing. Through dual-layer routing table design, it ensures precise message delivery and supports multi-instance cluster deployment with data consistency guarantees.
+[Public publishing](docs/architecture.md#公开消息) requires network isolation and upstream authorization. Only gRPC exposes multicast reports. Redis can acknowledge a publish with zero subscribers. These acknowledgements cannot establish player delivery. Janus does not consume the legacy Redis feed. Never automatically resend an uncertain publication. See the [local demo and request parameters](tools/roomdemo/README.md#公开消息).
 
 ## Tech Stack
 
@@ -315,6 +203,7 @@ Roma adopts monorepo architecture to manage multiple independently deployable mi
 │   ├── db/             # Database model definitions
 │   └── server/         # Server internal protocols
 ├── app/                # Independent game service cluster
+│   ├── broadcaster/    # Public message publisher
 │   ├── player/         # Player service (independent deployment)
 │   └── room/           # Room service (independent deployment)
 ├── exceldata/          # Shared game configuration data

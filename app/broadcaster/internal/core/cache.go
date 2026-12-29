@@ -7,56 +7,21 @@ import (
 
 	"github.com/go-pantheon/fabrica-kit/router/routetable"
 	"github.com/go-pantheon/fabrica-util/errors"
-	"github.com/go-pantheon/fabrica-util/xsync"
 )
 
+// RouteTableCache provides optional hints that expire on lookup.
 type RouteTableCache struct {
-	xsync.Stoppable
-
-	routeTable  routetable.ReadOnlyRouteTable
-	cache       sync.Map // routeTableKey -> *CacheEntry
-	ticker      *time.Ticker
-	serviceName string
-	cacheTTL    time.Duration
+	routeTable routetable.ReadOnlyRouteTable
+	cache      sync.Map // routeTableKey -> *CacheEntry
+	cacheTTL   time.Duration
 }
 
-func NewRouteTableCache(routeTable routetable.ReadOnlyRouteTable, serviceName string, cacheTTL time.Duration) *RouteTableCache {
-	cache := &RouteTableCache{
-		Stoppable:   xsync.NewStopper(time.Second * 2),
-		routeTable:  routeTable,
-		serviceName: serviceName,
-		cacheTTL:    cacheTTL,
-	}
-
-	cache.ticker = time.NewTicker(cacheTTL * 2)
-
-	xsync.Go("route-table-cache-cleanup", func() error {
-		return cache.cleanupLoop()
-	})
-
-	return cache
+func NewRouteTableCache(routeTable routetable.ReadOnlyRouteTable, _ string, cacheTTL time.Duration) *RouteTableCache {
+	return &RouteTableCache{routeTable: routeTable, cacheTTL: cacheTTL}
 }
 
-func (c *RouteTableCache) cleanupLoop() error {
-	for {
-		select {
-		case <-c.StopTriggered():
-			return xsync.ErrStopByTrigger
-		case <-c.ticker.C:
-			c.cleanupExpiredEntries()
-		}
-	}
-}
-
-func (c *RouteTableCache) cleanupExpiredEntries() {
-	c.cache.Range(func(key, value any) bool {
-		entry := value.(*CacheEntry)
-		if entry.NeedRemove() {
-			c.cache.Delete(key)
-		}
-
-		return true
-	})
+func (*RouteTableCache) Stop(context.Context) error {
+	return nil
 }
 
 func (c *RouteTableCache) buildCacheKey(uid int64, color string) string {
@@ -83,50 +48,6 @@ func (c *RouteTableCache) get(ctx context.Context, uid int64, color string) (str
 	c.updateCache(cacheKey, endpoint)
 
 	return endpoint, nil
-}
-
-// batchGet resolves the full multicast list in one read, independent of the Push cache.
-func (c *RouteTableCache) batchGet(ctx context.Context, uids []int64, color string) (map[string][]int64, error) {
-	if len(uids) == 0 {
-		return nil, errors.New("empty multicast recipient list")
-	}
-
-	seen := make(map[int64]struct{}, len(uids))
-	for _, uid := range uids {
-		if uid <= 0 {
-			return nil, errors.New("invalid multicast uid")
-		}
-		if _, ok := seen[uid]; ok {
-			return nil, errors.New("duplicate multicast uid")
-		}
-		seen[uid] = struct{}{}
-	}
-
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	endpoints, err := c.routeTable.BatchGet(ctx, color, uids)
-	if err != nil {
-		return nil, errors.WithMessage(err, "failed to get route from table")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if len(endpoints) != len(uids) {
-		return nil, errors.New("unexpected multicast route count")
-	}
-
-	ret := make(map[string][]int64)
-	for i, endpoint := range endpoints {
-		if endpoint != "" {
-			ret[endpoint] = append(ret[endpoint], uids[i])
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	return ret, nil
 }
 
 func (c *RouteTableCache) updateCache(cacheKey, endpoint string) {
@@ -178,23 +99,17 @@ func (c *RouteTableCache) ClearCache() {
 }
 
 type CacheEntry struct {
-	Value        string
-	ExpiresAt    time.Time
-	NeedRemoveAt time.Time
+	Value     string
+	ExpiresAt time.Time
 }
 
 func NewCacheEntry(value string, ttl time.Duration) *CacheEntry {
 	return &CacheEntry{
-		Value:        value,
-		ExpiresAt:    time.Now().Add(ttl),
-		NeedRemoveAt: time.Now().Add(ttl * 2),
+		Value:     value,
+		ExpiresAt: time.Now().Add(ttl),
 	}
 }
 
 func (e *CacheEntry) IsExpired() bool {
 	return time.Now().After(e.ExpiresAt)
-}
-
-func (e *CacheEntry) NeedRemove() bool {
-	return time.Now().After(e.NeedRemoveAt)
 }

@@ -21,7 +21,7 @@
 
 ## 关于 Roma
 
-Roma 是基于微服务架构的高性能游戏核心业务服务框架，采用 Go 语言开发。Roma 以 monorepo 形式组织，包含多个独立部署的游戏服务（如 Player、Room、Team 等），每个服务专注于特定的游戏业务领域。Roma 是 go-pantheon 生态系统的核心组件，负责处理具体的游戏业务逻辑和数据管理。
+Roma 用 Go 实现玩家、房间和公开消息发布三个服务。它们在同一仓库中维护，分别部署。
 
 更多信息请查看：[deepwiki/go-pantheon/roma](https://deepwiki.com/go-pantheon/roma)
 
@@ -43,7 +43,7 @@ Roma 是基于微服务架构的高性能游戏核心业务服务框架，采用
 
 ### ⚡ 高性能处理
 - **异步架构**: 分布式Worker模式和事件驱动设计
-- **智能路由**: 双层路由表精确消息投递
+- **智能路由**: 玩家与房间各按业务目标路由，公开发布按 Redis 回复统计结果
 - **内存优化**: 高效内存管理和对象池设计
 
 ### 🛠️ 开发效率
@@ -58,143 +58,29 @@ Roma 是基于微服务架构的高性能游戏核心业务服务框架，采用
 
 ## 游戏模块支持
 
-Roma 当前支持以下游戏业务模块：
-
-| 模块         | 描述     | 功能                             |
-| ------------ | -------- | -------------------------------- |
-| **Player**   | 玩家服务 | 玩家数据管理、进度同步、属性管理 |
-| **Room**     | 房间服务 | 房间创建、管理                   |
-| **Team**     | 队伍服务 | 队伍创建、加入、管理等功能       |
-| **Fight**    | 战斗服务 | 战斗系统相关功能                 |
-| **Chat**     | 聊天服务 | 聊天系统相关功能                 |
-| **Notice**   | 通知服务 | 通知系统相关功能                 |
-| **Activity** | 活动服务 | 活动系统相关功能                 |
-| **Mail**     | 邮件服务 | 邮件系统相关功能                 |
-| **Guild**    | 公会服务 | 公会系统相关功能                 |
+| 服务 | 业务职责 | 入口与存储 |
+| --- | --- | --- |
+| [Player](app/player) | 玩家状态、角色与背包 | Janus 按会话 UID 访问，MongoDB 保存快照 |
+| [Room](app/room) | 房间成员、申请与审批 | Janus 按 route_id 访问，Redis 保存目录，MongoDB 保存快照 |
+| [Broadcaster](app/broadcaster) | 公开单推、多播与广播 | 受信集群的 gRPC 和 HTTP，Redis 发布 |
 
 ## 系统架构
 
-### 系统架构总览
-
-**组件关系图：**
-
 ```mermaid
-graph TB
-    Client["🎮 游戏客户端"]
-    Lares["🔐 Lares<br/>(认证服务)"]
-    Janus["🔰 Janus<br/>(网关服务)"]
-    Senate["📊 Senate<br/>(管理服务)"]
-
-    subgraph Roma["⚙️ Roma Monorepo"]
-        direction LR
-        Player["👤 Player服务"]
-        Room["🏠 Room服务"]
-        Team["🤝 Team服务"]
-        Other["... 其他服务"]
-    end
-
-    Client -->|"1.认证请求"| Lares
-    Lares -->|"返回令牌"| Client
-    Client -->|"2.游戏连接"| Janus
-    Janus -->|"3.gRPC 调用"| Player
-    Janus -->|"gRPC 调用"| Room
-    Janus -->|"gRPC 调用"| Team
-    Player -->|"业务响应"| Janus
-    Room -->|"业务响应"| Janus
-    Team -->|"业务响应"| Janus
-    Janus -->|"4.游戏数据"| Client
-    Roma -.->|"服务状态"| Senate
-
-    classDef clientStyle fill:#e1f5fe,stroke:#01579b,stroke-width:2px
-    classDef serviceStyle fill:#f3e5f5,stroke:#4a148c,stroke-width:2px
-    classDef gatewayStyle fill:#e8f5e8,stroke:#1b5e20,stroke-width:2px
-    classDef romaStyle fill:#fff3e0,stroke:#f57c00,stroke-width:3px
-
-    class Client clientStyle
-    class Lares,Senate serviceStyle
-    class Janus gatewayStyle
-    class Player,Room,Team,Other romaStyle
+flowchart LR
+    Client --> Janus
+    Janus -->|UID| Player
+    Janus -->|route_id| Room
+    Player --> MongoDB
+    Room --> MongoDB
+    Room --> Redis
+    Publisher -->|gRPC / HTTP| Broadcaster
+    Broadcaster -->|PUBLISH| Redis
 ```
 
-### Roma Monorepo 架构
+玩家与房间的状态写入遵循[写权与恢复规则](docs/spaces.md)。房间成员资格以房间详情为准。私密下行使用绑定流。
 
-**Roma 内部架构图：**
-
-```mermaid
-graph TB
-    subgraph Roma["⚙️ Roma Monorepo"]
-        direction TB
-
-        subgraph Services["独立部署的游戏服务"]
-            direction LR
-            subgraph Player["👤 Player 服务"]
-                PlayerAPI["API 层"]
-                PlayerBiz["业务层"]
-                PlayerData["数据层"]
-            end
-
-            subgraph Room["🏠 Room 服务"]
-                RoomAPI["API 层"]
-                RoomBiz["业务层"]
-                RoomData["数据层"]
-            end
-
-            subgraph Team["🤝 Team 服务"]
-                TeamAPI["API 层"]
-                TeamBiz["业务层"]
-                TeamData["数据层"]
-            end
-        end
-
-        subgraph Shared["共享组件库"]
-            direction LR
-            API["api/<br/>协议定义"]
-            GameData["gamedata/<br/>配置处理库"]
-            PKG["pkg/<br/>通用库"]
-            Vulcan["vulcan/<br/>代码生成"]
-        end
-    end
-
-    subgraph Infrastructure["基础设施"]
-        direction LR
-        MongoDB["MongoDB<br/>数据存储"]
-        Redis["Redis<br/>路由表"]
-        Etcd["etcd<br/>服务发现"]
-        Excel["Excel<br/>配置文件"]
-    end
-
-    PlayerData -.->|"数据存储"| MongoDB
-    RoomData -.->|"数据存储"| MongoDB
-    TeamData -.->|"数据存储"| MongoDB
-
-    PlayerAPI -.->|"路由管理"| Redis
-    RoomAPI -.->|"大厅目录"| Redis
-    TeamAPI -.->|"路由管理"| Redis
-
-    PlayerAPI -.->|"服务注册"| Etcd
-    RoomAPI -.->|"服务注册"| Etcd
-    TeamAPI -.->|"服务注册"| Etcd
-
-    PlayerBiz -.->|"使用"| GameData
-    RoomBiz -.->|"使用"| GameData
-    TeamBiz -.->|"使用"| GameData
-
-    GameData -.->|"读取配置"| Excel
-
-    classDef serviceStyle fill:#fff3e0,stroke:#f57c00,stroke-width:2px
-    classDef sharedStyle fill:#e8f5e8,stroke:#388e3c,stroke-width:2px
-    classDef infraStyle fill:#fce4ec,stroke:#c2185b,stroke-width:2px
-
-    class PlayerAPI,PlayerBiz,PlayerData,RoomAPI,RoomBiz,RoomData,TeamAPI,TeamBiz,TeamData serviceStyle
-    class API,GameData,PKG,Vulcan sharedStyle
-    class MongoDB,Redis,Etcd,Excel infraStyle
-```
-
-### 核心架构特性
-
-Roma 提供完整的游戏业务流程支持，采用分布式Worker模式和事件驱动架构，实现高并发低延迟的游戏业务处理。通过双层路由表设计确保消息精确投递，支持多实例集群部署和数据一致性保障。
-
-
+[公开发布](docs/architecture.md#公开消息)要求内网隔离和上游授权。gRPC 可返回多播报告，HTTP 不提供该报告。Redis 确认可能对应零订阅，不能证明玩家收到。Janus 未接入旧 Redis 订阅。结果未知时不要自动重发。参见[本地演示及调用参数](tools/roomdemo/README.md#公开消息)。
 
 ## 技术栈
 
@@ -322,6 +208,7 @@ Roma 采用 monorepo 架构，统一管理多个独立部署的微服务：
 │   ├── db/             # 数据库模型定义
 │   └── server/         # 服务端内部协议
 ├── app/                # 独立游戏服务集群
+│   ├── broadcaster/    # 公开消息发布
 │   ├── player/         # 玩家服务（独立部署）
 │   └── room/           # 房间服务（独立部署）
 ├── exceldata/          # 共享游戏配置数据

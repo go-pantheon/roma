@@ -1,4 +1,4 @@
-# Go Pantheon R18 · 本地演示与开发服务客户端
+# Go Pantheon R19 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -7,7 +7,7 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r18-darwin-arm64.tar.gz
+tar -xzf roomdemo-r19-darwin-arm64.tar.gz
 python3 roomdemo/run.py --inventory
 python3 roomdemo/run.py --admin
 python3 roomdemo/run.py --broadcast
@@ -96,6 +96,20 @@ PY
 
 确认只表示 Redis 回复了发布结果，订阅数可以为 0。演示没有接入 Janus 订阅、真实 Redis 集群或玩家私密下行。慢消费者暂停读取与 Redis 延迟回复也是两种不同的情况。独立 Janus Push 在服务端返回不支持，玩家绑定流仍可使用。
 
+#### 调用已部署的 Broadcaster
+
+`--broadcast` 只演示本机发布，不连接已部署的服务。以下接口供受信集群内部发布公开消息。HTTP 与 gRPC 各自注册同一套 PushService，入口中间件负责异常恢复、元数据、追踪、指标和日志。两端都依赖网络隔离和上游身份及权限检查。调用前确认部署地址、允许的消息类型与接收范围，不能直接向玩家开放。私密下行请走玩家绑定流。
+
+| gRPC 方法 | HTTP JSON | 调用要求 |
+| --- | --- | --- |
+| Push | `POST /push` | 传 `color`、正数 `uid` 和 `bodies`。按当前目录查询单个端点，无路由则不发布。单推不按 `sid` 选路 |
+| Multicast | `POST /multicast` | 传 `color`、非空且不重复的正数 `uids` 和 `bodies`。一次读完整名单，按端点合并发布 |
+| Broadcast | `POST /broadcast` | 传 `color`、目标 `sid` 和 `bodies`。向 `gate.broadcast.message` 发布一次，不查个人路由 |
+
+服务需要 Redis，单推和多播还需要对应颜色下有效的 Janus 路由记录。请求体遵循 `broadcaster.service.push.v1`。每个 PushBody 的模块、操作号、对象、数据版本和序列化内容由调用双方约定。HTTP 按 Protobuf JSON 编码，字节字段用 Base64。颜色用于选路，身份与发布权限由上游核对。
+
+需要区分部分结果时，优先使用 gRPC 客户端的 `MulticastWithReport`，同时检查报告和错误。非空报告通过 `roma-multicast-v1` 尾部元数据传递，依次为缺路由人数、确认端点数、拒绝端点数、未知端点数。HTTP 没有这份报告，成功响应中的 `pushed` 或 `pushed_uids` 也不能作为送达凭据。服务进程内保留原始错误链，跨网络时请按状态和可用报告判断。缺少报告、部分失败或结果未知时均不要自动重发。
+
 ### 角色解锁、升级和重载
 
 运行 `--unlock`，请保留可执行文件旁的 `catalog` 目录。此模式只运行本地 `roma-player`，无需数据库或网关。
@@ -155,7 +169,7 @@ PY
 在包含同版 Roma、Janus 源码和各自固定的三个 Fabrica 子模块的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器会将 Roma 的 `gen/gamedata/json` 数据表复制到发行包中。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r18-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r19-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

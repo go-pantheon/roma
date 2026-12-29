@@ -30,6 +30,12 @@ Clear 先记下要通知的余额，再清空道具、礼包和恢复记录。�
 
 普通单推在发布前直接读取当前目录，不复用缓存提示。没有路由时不发布。单推、全服广播和多播均经专用 Redis 发布管线。普通发布收到明确拒绝时返回错误，发布回执丢失时返回带 `publish outcome unknown` 的错误，客户端不得据此补发。目录可能滞后，确认只表示 Redis 回复，不保证在线送达。
 
+### 受信集群内调用
+
+[HTTP](../app/broadcaster/internal/server/http.go) 和 [gRPC](../app/broadcaster/internal/server/grpc.go) 同时注册 [PushService](../api/server/broadcaster/service/push/v1/push.proto)。两端的异常恢复、元数据、追踪、指标和日志中间件均不承担调用方认证。部署方负责网络隔离与上游授权。HTTP 的三个 POST 入口与 gRPC 共用发布逻辑，HTTP 无多播尾部报告。具体参数见[调用说明](../tools/roomdemo/README.md#调用已部署的-broadcaster)。
+
+正式路由管理器不启动缓存清理任务。单推直接查询，公开多播用一次完整名单查询，广播将颜色和 SID 写入消息后发往 `gate.broadcast.message`。服务进程内三条路径都会保留原始错误链。当前 Janus 未接入旧的 Redis 订阅路径，发布仅限公开内容，不能依靠该通道向在线玩家可靠送达。
+
 ### 公开多播
 
 调用方通过 `pkg/client/broadcaster.Publisher` 按请求的 Color 发现 `roma.broadcaster.service`。广播服务在 `janus.gate.interface` 名下查询完整名单的路由，同一端点只发一条 Redis PUBLISH。私密消息和玩家状态沿用[绑定流](spaces.md#绑定内的推送)。

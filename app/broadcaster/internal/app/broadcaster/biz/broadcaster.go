@@ -38,7 +38,7 @@ func (uc *BroadcasterUsecase) Multicast(ctx context.Context, uids []int64, color
 func (uc *BroadcasterUsecase) MulticastWithReport(ctx context.Context, uids []int64, color string, bodies []*v1.PushBody) (multicast.Report, error) {
 	report, err := uc.pubDo.MulticastWithReport(ctx, uids, color, bodies)
 	if err != nil {
-		return report, xerrors.APIDBFailed(err.Error())
+		return report, xerrors.APIDBFailed(err.Error()).WithCause(err)
 	}
 	return report, nil
 }

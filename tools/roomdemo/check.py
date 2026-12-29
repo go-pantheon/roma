@@ -71,6 +71,7 @@ def check(package):
                     "单推和全服广播各只发布一次，结果未知" not in result.stdout or
                     "无路由 5 人，未发布" not in result.stdout or
                     "确认 2，拒绝 1，未知 0" not in result.stdout or
+                    "服务端保留 Redis 拒绝原因" not in result.stdout or
                     "确认 1，拒绝 0，未知 2" not in result.stdout or
                     not result.stdout.endswith("完成 · 公开多播 · 部分失败未重发\n")):
                 raise RuntimeError(f"broadcast failed: {result}")

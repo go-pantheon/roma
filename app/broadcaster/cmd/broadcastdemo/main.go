@@ -25,7 +25,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// 路由缓存正常停机也会由 xsync.Go 记录一条错误。仅过滤这条预期日志。
+// 仅过滤旧缓存明确的正常停机记录。其他错误仍须输出。
 type demoLog struct{ slog.Handler }
 
 func (l demoLog) Handle(ctx context.Context, r slog.Record) error {
@@ -96,7 +96,7 @@ func showReport(out io.Writer, mode scenario, r result.Report) error {
 		_, err := fmt.Fprintf(out, "无路由 %d 人，未发布。\n", r.Missing)
 		return err
 	case partial:
-		detail = "慢端暂停时正常端收到 17 和 18 的合并消息。慢端恢复后读取 19 的消息，20 所在端点明确拒绝。"
+		detail = "慢端暂停时正常端收到 17 和 18 的合并消息。慢端恢复后读取 19 的消息，20 所在端点明确拒绝，服务端保留 Redis 拒绝原因。"
 	case lostReply:
 		detail = "代理只回复第一条就断开。三个模拟消费端均读到消息，未重发。"
 	case zeroThenLost:
@@ -201,6 +201,15 @@ func checkReport(mode scenario, report result.Report, rpcErr error) error {
 	}
 	if !errors.Is(rpcErr, xerrors.ErrAPIDBFailed) {
 		return errors.Join(errors.New("未收到明确的失败状态"), rpcErr)
+	}
+	if errors.Unwrap(rpcErr) == nil {
+		return errors.New("多播错误丢失原始原因")
+	}
+	if mode == partial {
+		var rejected redis.Error
+		if !errors.As(rpcErr, &rejected) {
+			return errors.New("多播错误丢失 Redis 拒绝原因")
+		}
 	}
 	return nil
 }

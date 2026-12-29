@@ -42,24 +42,6 @@ func (p *PubSubManager) Publish(ctx context.Context, topic string, data []byte) 
 	return err
 }
 
-func (p *PubSubManager) BatchPublish(ctx context.Context, topics []string, data []byte) error {
-	pipe := p.redis.Pipeline()
-	for _, topic := range topics {
-		pipe.Publish(ctx, topic, data)
-	}
-	_, err := pipe.Exec(ctx)
-	return err
-}
-
-func (p *PubSubManager) BatchPublishForEach(ctx context.Context, f func(pipe redis.Pipeliner) error) error {
-	pipe := p.redis.Pipeline()
-	if err := f(pipe); err != nil {
-		return err
-	}
-	_, err := pipe.Exec(ctx)
-	return err
-}
-
 // PublishBatch publishes one message per endpoint in a single pure PUBLISH
 // pipeline and returns per-endpoint confirmation counts (leaving Missing zero).
 func (p *PubSubManager) PublishBatch(ctx context.Context, payloads map[string][]byte) (multicast.Report, error) {
