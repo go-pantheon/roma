@@ -3,6 +3,7 @@ package data
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"slices"
@@ -31,7 +32,14 @@ func NewPubSubManager(rdb redis.UniversalClient, logger *slog.Logger) *PubSubMan
 }
 
 func (p *PubSubManager) Publish(ctx context.Context, topic string, data []byte) error {
-	return p.redis.Publish(ctx, topic, data).Err()
+	report, err := p.PublishBatch(ctx, map[string][]byte{topic: data})
+	if err == nil {
+		return nil
+	}
+	if report.Unknown == 1 {
+		return fmt.Errorf("publish outcome unknown: %w", err)
+	}
+	return err
 }
 
 func (p *PubSubManager) BatchPublish(ctx context.Context, topics []string, data []byte) error {

@@ -69,6 +69,9 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			return err
 		}
 	}
+	if err := direct(ctx, out); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}

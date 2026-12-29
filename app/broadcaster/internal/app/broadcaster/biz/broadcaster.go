@@ -25,7 +25,7 @@ func NewBroadcasterUsecase(pubDomain *domain.PubDomain, logger *slog.Logger) *Br
 func (uc *BroadcasterUsecase) Push(ctx context.Context, uid int64, color string, bodies []*v1.PushBody) error {
 	err := uc.pubDo.Push(ctx, uid, color, bodies)
 	if err != nil {
-		return xerrors.APIDBFailed(err.Error())
+		return xerrors.APIDBFailed(err.Error()).WithCause(err)
 	}
 	return nil
 }
@@ -45,7 +45,7 @@ func (uc *BroadcasterUsecase) MulticastWithReport(ctx context.Context, uids []in
 
 func (uc *BroadcasterUsecase) Broadcast(ctx context.Context, color string, sid int64, bodies []*v1.PushBody) error {
 	if err := uc.pubDo.Broadcast(ctx, color, sid, bodies); err != nil {
-		return xerrors.APIDBFailed(err.Error())
+		return xerrors.APIDBFailed(err.Error()).WithCause(err)
 	}
 	return nil
 }

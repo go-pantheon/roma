@@ -41,6 +41,8 @@ def check(package):
         for _ in range(2):
             result = invoke(*launcher, "--broadcast")
             if (result.returncode or
+                    "单推从 A 切到 B" not in result.stdout or
+                    "单推和全服广播各只发布一次，结果未知" not in result.stdout or
                     "无路由 5 人，未发布" not in result.stdout or
                     "确认 2，拒绝 1，未知 0" not in result.stdout or
                     "确认 1，拒绝 0，未知 2" not in result.stdout or

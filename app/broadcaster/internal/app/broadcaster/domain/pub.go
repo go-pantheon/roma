@@ -31,7 +31,7 @@ func NewPubDomain(pubsub *data.PubSubManager, routeTable *core.RouteTableManager
 }
 
 func (r *PubDomain) Push(ctx context.Context, uid int64, color string, bodies []*v1.PushBody) error {
-	endpoint, err := r.routeTable.GetEndpoint(ctx, uid, color)
+	endpoint, err := r.routeTable.CurrentEndpoint(ctx, uid, color)
 	if err != nil {
 		return errors.Wrap(err, "failed to get endpoints")
 	}

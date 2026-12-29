@@ -52,6 +52,22 @@ func multicastManager(t *testing.T, table *multicastTable, warm ...int64) *Route
 	return m
 }
 
+func TestCurrentEndpointBypassesCachedHint(t *testing.T) {
+	t.Parallel()
+	table := &multicastTable{single: "old"}
+	m := multicastManager(t, table, 17)
+	for _, current := range []string{"", "A", "B"} {
+		table.single = current
+		got, err := m.CurrentEndpoint(t.Context(), 17, "blue")
+		require.NoError(t, err)
+		require.Equal(t, current, got)
+	}
+	hint, err := m.GetEndpoint(t.Context(), 17, "blue")
+	require.NoError(t, err)
+	require.Equal(t, "old", hint)
+	require.Equal(t, 4, table.gets)
+}
+
 func TestMulticastFullLookup(t *testing.T) {
 	t.Parallel()
 	for name, warm := range map[string][]int64{

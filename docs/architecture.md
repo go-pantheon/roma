@@ -12,7 +12,11 @@
 
 用户快照、物品配置和订单管理按各自请求中的业务条件处理，无需指定玩家 OID，也不会加载玩家。旧订单状态变更沿用原来的条件更新，带权益的订单由[结算域](settlement.md)处理。库存管理 AddItem 暂不开放，内部调用返回 Unimplemented。玩家自己的背包请求仍按原写权规则执行。
 
-## 公开多播
+## 公开消息
+
+普通单推在发布前直接读取当前目录，不复用缓存提示。没有路由时不发布。单推、全服广播和多播均经专用 Redis 发布管线。普通发布收到明确拒绝时返回错误，发布回执丢失时返回带 `publish outcome unknown` 的错误，客户端不得据此补发。目录可能滞后，确认只表示 Redis 回复，不保证在线送达。
+
+### 公开多播
 
 调用方通过 `pkg/client/broadcaster.Publisher` 按请求的 Color 发现 `roma.broadcaster.service`。广播服务在 `janus.gate.interface` 名下查询完整名单的路由，同一端点只发一条 Redis PUBLISH。私密消息和玩家状态沿用[绑定流](spaces.md#绑定内的推送)。
 

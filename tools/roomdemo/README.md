@@ -1,4 +1,4 @@
-# Go Pantheon R11 · 本地演示与开发服务客户端
+# Go Pantheon R12 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。七种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。只有显式指定 `--service` 才会登录已部署的开发服务并写入房间数据。
 
@@ -7,7 +7,7 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r11-darwin-arm64.tar.gz
+tar -xzf roomdemo-r12-darwin-arm64.tar.gz
 python3 roomdemo/run.py --admin
 python3 roomdemo/run.py --broadcast
 python3 roomdemo/run.py --unlock
@@ -47,9 +47,9 @@ PY
 
 ## 本地模式详解
 
-### 公开多播
+### 公开消息
 
-单独运行 `--broadcast`。程序只启动 `roma-broadcast`，在本机临时回环端口模拟 Redis 对端。实际使用 Roma 的多播服务、路由分组、消息编码和 Redis 客户端，无需安装 Redis。
+单独运行 `--broadcast`。程序只启动 `roma-broadcast`，在本机临时回环端口模拟 Redis 对端。实际使用 Roma 的广播服务、路由分组、消息编码和 Redis 客户端，无需安装 Redis。
 
 服务端先统计无路由的人数，再按端点合并发布。下面每行都是同一份 5 人名单的一次独立调用。17 和 18 共享一个端点。请区分人数与端点数。
 
@@ -60,7 +60,9 @@ PY
 | 只收到第一个回复就断开 | 1 | 1 | 0 | 2 |
 | 首条回复为零订阅，随后断开 | 1 | 1 | 0 | 2 |
 
-全部无路由时不发布。部分失败和回复未知时不会整批重发。看到“完成 · 公开多播 · 部分失败未重发”且退出码为 0 表示实际服务汇总与本地观察相符。若失败，可退回 R8 整包。
+全部无路由时不发布。部分失败和回复未知时不会整批重发。随后演示单推和全服广播。
+
+同一个客户端先查到空地址，再把目录从 A 切到 B，单推会跟随切换。C 明确拒绝，Z 回复零订阅。最后分别丢弃一次单推和一次全服广播的回复，程序会显示结果未知，并核对各次只发出一条发布命令。看到“完成 · 公开多播 · 部分失败未重发”且退出码为 0 表示全部场景符合预期。
 
 确认只表示 Redis 回复了发布结果，订阅数可以为 0。演示没有接入 Janus 订阅、真实 Redis 集群或玩家私密下行。慢消费者暂停读取与 Redis 延迟回复也是两种不同的情况。独立 Janus Push 在服务端返回不支持，玩家绑定流仍可使用。
 
@@ -121,7 +123,7 @@ PY
 在包含同版 Roma、Janus 源码和各自固定的三个 Fabrica 子模块的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器会将 Roma 的 `gen/gamedata/json` 数据表复制到发行包中。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r11-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r12-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

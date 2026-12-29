@@ -32,6 +32,11 @@ func (m *RouteTableManager) GetEndpoint(ctx context.Context, uid int64, color st
 	return m.cache.get(ctx, uid, color)
 }
 
+// CurrentEndpoint bypasses cached hints before a non-replayable publication.
+func (m *RouteTableManager) CurrentEndpoint(ctx context.Context, uid int64, color string) (string, error) {
+	return m.routeTable.Get(ctx, color, uid)
+}
+
 func (m *RouteTableManager) GetEndpoints(ctx context.Context, uids []int64, color string) (map[string][]int64, error) {
 	return m.cache.batchGet(ctx, uids, color)
 }

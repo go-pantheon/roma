@@ -66,6 +66,8 @@ func TestBroadcastDemo(t *testing.T) {
 	require.NoError(t, run(t.Context(), nil, &out))
 	require.Contains(t, out.String(), "明确拒绝")
 	require.Contains(t, out.String(), "未知")
+	require.Contains(t, out.String(), "单推从 A 切到 B")
+	require.Contains(t, out.String(), "单推和全服广播各只发布一次")
 	require.True(t, bytes.HasSuffix(out.Bytes(), []byte("\nBROADCAST OK\n")))
 }
 

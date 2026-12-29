@@ -358,3 +358,78 @@ func TestPublishBatchStub(t *testing.T) {
 		require.Equal(t, multicast.Report{Unknown: 2}, report)
 	})
 }
+
+func TestPublishPipeRESP(t *testing.T) {
+	t.Parallel()
+
+	logger := slog.New(slog.DiscardHandler)
+
+	t.Run("lost_reply_eof_no_retry_unknown", func(t *testing.T) {
+		t.Parallel()
+		rdb, srv := newPipeRedisClient(t, pipeRespScript{
+			expectedPublishes: 1,
+			closeAfterReplies: true,
+		})
+		mgr := NewPubSubManager(rdb, logger)
+		err := mgr.Publish(t.Context(), "gw-a", []byte("a"))
+		require.ErrorIs(t, err, io.EOF)
+		require.ErrorContains(t, err, "publish outcome unknown:")
+		require.Equal(t, int64(1), srv.dialCount.Load())
+		require.Equal(t, int64(1), srv.pubCount.Load())
+	})
+
+	t.Run("zero_subscribers_confirmed", func(t *testing.T) {
+		t.Parallel()
+		rdb, srv := newPipeRedisClient(t, pipeRespScript{
+			expectedPublishes: 1,
+			replies:           []string{":0\r\n"},
+		})
+		mgr := NewPubSubManager(rdb, logger)
+		err := mgr.Publish(t.Context(), "gw-a", []byte("a"))
+		require.NoError(t, err)
+		require.Equal(t, int64(1), srv.dialCount.Load())
+		require.Equal(t, int64(1), srv.pubCount.Load())
+	})
+
+	t.Run("explicit_redis_rejection_preserves_error", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name  string
+			reply string
+			want  string
+		}{
+			{name: "noperm", reply: "-NOPERM no permission\r\n", want: "NOPERM no permission"},
+			{name: "readonly_no_retry", reply: "-READONLY replica\r\n", want: "READONLY replica"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				rdb, srv := newPipeRedisClient(t, pipeRespScript{
+					expectedPublishes: 1,
+					replies:           []string{tc.reply},
+				})
+				mgr := NewPubSubManager(rdb, logger)
+				err := mgr.Publish(t.Context(), "gw-a", []byte("a"))
+				require.Error(t, err)
+				var redisErr redis.Error
+				require.ErrorAs(t, err, &redisErr)
+				require.Equal(t, tc.want, err.Error())
+				require.Equal(t, int64(1), srv.dialCount.Load())
+				require.Equal(t, int64(1), srv.pubCount.Load())
+			})
+		}
+	})
+
+	t.Run("redis_nil_unknown_wraps_error_chain", func(t *testing.T) {
+		t.Parallel()
+		rdb, srv := newPipeRedisClient(t, pipeRespScript{
+			expectedPublishes: 1,
+			replies:           []string{"$-1\r\n"},
+		})
+		mgr := NewPubSubManager(rdb, logger)
+		err := mgr.Publish(t.Context(), "gw-a", []byte("a"))
+		require.ErrorIs(t, err, redis.Nil)
+		require.ErrorContains(t, err, "publish outcome unknown:")
+		require.Equal(t, int64(1), srv.dialCount.Load())
+		require.Equal(t, int64(1), srv.pubCount.Load())
+	})
+}

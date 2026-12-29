@@ -117,7 +117,7 @@ if __name__ == "__main__":
     mode.add_argument("--player", action="store_true", help="运行玩家断开与服务重连流程")
     mode.add_argument("--admin", action="store_true", help="查询物品配置并核对未开放的库存写入")
     mode.add_argument("--unlock", action="store_true", help="解锁和升级角色，重载玩家核对结果")
-    mode.add_argument("--broadcast", action="store_true", help="观察公开多播的慢消费者、拒绝和断链")
+    mode.add_argument("--broadcast", action="store_true", help="观察单推换址、多播部分失败和全服广播丢回复")
     args = parser.parse_args()
     if args.service is not None:
         if len(args.service) != 1 or not args.service[0] or args.room is not None or args.idle or args.verbose:

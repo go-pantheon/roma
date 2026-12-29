@@ -35,6 +35,7 @@ type proxy struct {
 	values      map[string]string
 	inbox       map[string]chan string
 	zeroFirst   bool
+	emptyTopic  string
 	reject      string
 	batch       int
 	connections int
@@ -115,7 +116,7 @@ func (p *proxy) handle(conn net.Conn, id int) error {
 			_, err = io.WriteString(conn, "+OK\r\n")
 		case "ping":
 			_, err = io.WriteString(conn, "+PONG\r\n")
-		case "mget", "publish":
+		case "get", "mget", "publish":
 			p.mu.Lock()
 			drop := op == p.drop
 			if drop {
@@ -169,6 +170,9 @@ func (p *proxy) respond(conn net.Conn, r *bufio.Reader, id int, args []string, d
 		}
 		replies[i] = reply
 	}
+	if drop && n == 1 {
+		return nil
+	}
 	for i, reply := range replies {
 		if _, err := io.WriteString(conn, reply); err != nil {
 			return err
@@ -182,6 +186,15 @@ func (p *proxy) respond(conn net.Conn, r *bufio.Reader, id int, args []string, d
 }
 
 func (p *proxy) execute(op string, args []string) (string, error) {
+	if op == "get" && len(args) == 2 {
+		p.mu.Lock()
+		value, ok := p.values[args[1]]
+		p.mu.Unlock()
+		if !ok {
+			return "$-1\r\n", nil
+		}
+		return fmt.Sprintf("$%d\r\n%s\r\n", len(value), value), nil
+	}
 	if op == "mget" {
 		var b strings.Builder
 		fmt.Fprintf(&b, "*%d\r\n", len(args)-1)
@@ -199,6 +212,9 @@ func (p *proxy) execute(op string, args []string) (string, error) {
 	}
 	if args[1] == p.reject {
 		return refused, nil
+	}
+	if args[1] == p.emptyTopic {
+		return zeroSubscribers, nil
 	}
 	select {
 	case p.inbox[args[1]] <- args[2]:
