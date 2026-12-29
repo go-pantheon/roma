@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -146,8 +147,10 @@ type mockEtcdState struct {
 	nextLease      int64
 	revision       int64
 	grants         int
+	revokes        int
 	writes         int
 	grantCluster   uint64
+	onChallengeTxn func(ctx context.Context) error
 	writesByMember map[string]int
 	renewByMember  map[string]map[int64]int
 }
@@ -287,6 +290,7 @@ func (m *mockEtcdMember) LeaseTimeToLive(_ context.Context, req *pb.LeaseTimeToL
 func (m *mockEtcdMember) LeaseRevoke(_ context.Context, req *pb.LeaseRevokeRequest) (*pb.LeaseRevokeResponse, error) {
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
+	m.state.revokes++
 	if !m.state.leases[req.ID] {
 		return nil, rpctypes.ErrLeaseNotFound
 	}
@@ -334,7 +338,21 @@ func matchOwnershipCmp(row *mvccpb.KeyValue, cmp *pb.Compare) bool {
 	}
 }
 
-func (m *mockEtcdMember) Txn(_ context.Context, req *pb.TxnRequest) (*pb.TxnResponse, error) {
+func (m *mockEtcdMember) Txn(ctx context.Context, req *pb.TxnRequest) (*pb.TxnResponse, error) {
+	var hook func(context.Context) error
+	for _, op := range req.Success {
+		if p := op.GetRequestPut(); p != nil && strings.HasPrefix(string(p.Key), "/pantheon/challenges/") {
+			m.state.mu.Lock()
+			hook = m.state.onChallengeTxn
+			m.state.mu.Unlock()
+			break
+		}
+	}
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			return nil, err
+		}
+	}
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
 	for _, cmp := range req.Compare {
@@ -587,4 +605,63 @@ func TestMultiEndpointPreflightAndFailover(t *testing.T) {
 		require.True(t, m1.authHadDeadline.Load())
 		require.Less(t, elapsed, 4500*time.Millisecond)
 	})
+}
+
+func TestReleaseBootConcurrentDriftRace(t *testing.T) {
+	t.Parallel()
+	s := newMockEtcdState()
+	m1 := newMockEtcdMember(t, "a", 42, s)
+	m2 := newMockEtcdMember(t, "b", 42, s)
+	m3 := newMockEtcdMember(t, "unplanned", 42, s)
+	cfg := RegistryConfig{Endpoints: []string{"10.0.0.1:2379", "10.0.0.2:2379"}, ClusterID: 42, HasClusterID: true}
+	client, cleanup, err := NewRegistryClientWithConfig(cfg, "", "", dialMembers(map[string]*mockEtcdMember{
+		"10.0.0.1:2379": m1,
+		"10.0.0.2:2379": m2,
+		"10.0.0.3:2379": m3,
+	}))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cleanup()) })
+
+	probeEntered := make(chan struct{})
+	driftDone := make(chan struct{})
+	var enterOnce sync.Once
+	var nodePtr atomic.Pointer[Node]
+	s.onChallengeTxn = func(ctx context.Context) error {
+		enterOnce.Do(func() { close(probeEntered) })
+		<-ctx.Done()
+		// ReleaseBoot has retired the boot and is waiting on <-n.done.
+		// Mutate endpoints and concurrently call Valid() as n.done closes.
+		client.SetEndpoints("10.0.0.3:2379")
+		if np := nodePtr.Load(); np != nil {
+			go func(n Node) {
+				defer close(driftDone)
+				for range 64 {
+					_ = n.Valid()
+				}
+			}(*np)
+		} else {
+			close(driftDone)
+		}
+		return ctx.Err()
+	}
+
+	node, stop, err := StartForSlot(client, "prod", "roma.room.service", "blue", "room-0")
+	require.NoError(t, err)
+	defer stop()
+	nodePtr.Store(&node)
+
+	rec, err := RegistrationFor(node, "prod", "roma.room.service", "blue", "room-0")
+	require.NoError(t, err)
+
+	<-probeEntered
+	err = ReleaseBoot(node)
+	<-driftDone
+	require.ErrorIs(t, err, ErrFenced)
+	require.False(t, node.Valid())
+
+	s.mu.Lock()
+	require.Zero(t, s.revokes)
+	require.True(t, s.leases[int64(rec.Lease)])
+	require.Zero(t, s.writesByMember["unplanned"])
+	s.mu.Unlock()
 }

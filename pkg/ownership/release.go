@@ -56,7 +56,10 @@ func ReleaseBoot(node Node) error {
 	if err != nil {
 		return err
 	}
-	if !alive || !valid || n.lost || !n.sameTarget(n.client) {
+	n.mu.Lock()
+	lost := n.lost
+	n.mu.Unlock()
+	if !alive || !valid || lost || !n.sameTarget(n.client) {
 		return ErrFenced
 	}
 	return n.revokeLease(n.lease)
