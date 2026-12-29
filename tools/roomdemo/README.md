@@ -1,4 +1,4 @@
-# Go Pantheon R23 · 本地演示与开发服务客户端
+# Go Pantheon R24 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -7,7 +7,7 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r23-darwin-arm64.tar.gz
+tar -xzf roomdemo-r24-darwin-arm64.tar.gz
 python3 roomdemo/run.py --inventory
 python3 roomdemo/run.py --admin
 python3 roomdemo/run.py --broadcast
@@ -144,16 +144,24 @@ PY
 
 这是同一进程内的交接。要查看 Janus 与 Roma 之间的绑定，请使用下一个模式。若电脑休眠或调度长时间暂停，可重跑或退回 R8 整包。
 
-### 玩家加载和服务重连
+### 玩家登录、调时与服务重连
 
-运行 `--player`。此选项不能与 `--room` 或 `--idle` 同用。
+运行 `python3 roomdemo/run.py --player`。此选项不能与 `--room` 或 `--idle` 同用。
+
+第一段使用独立内存存档。演示程序签发临时票据，通过本机 TCP 连接 Janus 网关，再由 Player 隧道送至 Roma。保留 `catalog`，无需接入 Lares 或外部数据库。
+
+1. 玩家 17 登录，看到道具 3 初始余额 10。这里执行正式新玩家初始化。单独的 `--unlock` 从零准备材料，两个模式的起始余额不同。
+2. 开发时间加快 30 分钟，查询应显示偏移后的时间。登录与心跳仍使用实际时间。连续两次正常心跳成功后，偏快 120 秒的请求应被拒绝，再发正常心跳应当成功。
+3. 改名为 Nova17 后断开。服务保存并释放，再由新管理器从同一存档重载。再次登录能读到新昵称，开发时间偏移仍为 30 分钟。连续心跳成功后调时归零，查询和心跳都应恢复到实际时间。服务重新保存并核对偏移。
+
+第二段使用另一份空存档，单独演示加载与服务发现。
 
 1. 玩家 17 首次加载时，第二条连接加入等待。第二条连接超时退出后，首条才继续完成加载并关闭。
 2. Janus 通过服务发现选择 Roma，在原玩家仍处于重连宽限期时绑定。随后把该节点从候选中移出。旧流必须先断开，空列表时的新绑定必须失败。
 3. 原节点重新加入。同一玩家用新会话再次绑定，仍使用最初的激活和写权，旧流保持失效。
 4. 看到“完成 · 玩家 17 · 第 1 代 · 已保存并释放”且退出码为 0 表示成功。若电脑休眠或进程长时间被挂起，可能超出 15 秒宽限期。重新运行可从头开始。
 
-`roma-player` 使用正式玩家管理器、用户持久化逻辑和 Player 隧道。它在进程内模拟仓库读取阻塞，以内存保存 BSON 快照。`janus-player` 使用 Janus 路由和 gRPC 客户端，进程内发布服务列表。此模式只演示服务间的会话绑定，未接入客户端登录、玩法请求、真实服务注册中心或数据库。
+`roma-player` 使用正式玩家管理器、用户持久化逻辑和 Player 隧道，内存保存 BSON 快照。第一段由 `janus-room` 的玩家模式复用 TCP 客户端与网关。第二段由 `janus-player` 使用 Janus 路由和 gRPC 客户端，进程内发布服务列表并模拟仓库读取阻塞。两段均不接入真实服务注册中心。
 
 ### 双人房间
 
@@ -181,7 +189,7 @@ PY
 在包含同版 Roma、Janus 源码和各自固定的三个 Fabrica 子模块的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器会将 Roma 的 `gen/gamedata/json` 数据表复制到发行包中。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r23-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r24-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

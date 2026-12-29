@@ -1,6 +1,7 @@
 package system
 
 import (
+	"fmt"
 	"time"
 
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
@@ -15,6 +16,13 @@ func NewHeartbeatTask() *system.HeartbeatTask {
 	}, assertHeartBeatExec)
 }
 
-func assertHeartBeatExec(ctx core.Worker, cs, sc proto.Message) (err error) {
+func assertHeartBeatExec(_ core.Worker, _, sc proto.Message) error {
+	resp, ok := sc.(*climsg.SCHeartbeat)
+	if !ok || resp == nil {
+		return fmt.Errorf("invalid heartbeat response: %T", sc)
+	}
+	if resp.Code != climsg.SCHeartbeat_Succeeded {
+		return fmt.Errorf("heartbeat failed: code=%s", resp.Code)
+	}
 	return nil
 }

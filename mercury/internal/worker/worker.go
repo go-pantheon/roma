@@ -74,7 +74,10 @@ func NewWorker(userId int64, logger *slog.Logger) *Worker {
 	return w
 }
 
-func (w *Worker) Start(ctx context.Context, jobs []*job.Job) (err error) {
+func (w *Worker) RunSession(ctx context.Context, jobs []*job.Job) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	w.hsInfo, err = newHandshakeInfo(w.userId)
 	if err != nil {
 		return err
@@ -87,7 +90,23 @@ func (w *Worker) Start(ctx context.Context, jobs []*job.Job) (err error) {
 		return w.handshakePack(ctx, w.hsInfo.token, w.hsInfo.cliPub[:])
 	}, client.WithAuthFunc(w.Auth))
 
-	if err := w.tcpCli.Start(ctx); err != nil {
+	// The TCP dialer sets the connection deadline when this context ends.
+	session, cancel := context.WithCancel(ctx)
+	defer func() {
+		cancel()
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer stop()
+		stopErr := w.Stop(cleanup)
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err == nil {
+			err = stopErr
+		}
+	}()
+
+	w.startTime = time.Now()
+	if err := w.tcpCli.Start(session); err != nil {
 		return err
 	}
 
@@ -98,39 +117,29 @@ func (w *Worker) Start(ctx context.Context, jobs []*job.Job) (err error) {
 
 	w.dialog = dialog
 
-	w.GoAndStop(fmt.Sprintf("worker.%d.work", w.userId), func() error {
-		return w.Run(ctx, jobs)
-	}, func() error {
-		return w.Stop(ctx)
-	})
-
-	return nil
+	w.log.InfoContext(ctx, "connect to gate", "uid", w.UID(), "bind", w.tcpCli.Bind())
+	return w.Run(session, jobs)
 }
 
 func (w *Worker) Run(ctx context.Context, jobs []*job.Job) error {
-	w.startTime = time.Now()
-
-	w.log.InfoContext(ctx, "connect to gate", "uid", w.UID(), "bind", w.tcpCli.Bind())
-
-	eg, ctx := errgroup.WithContext(ctx)
+	eg, workCtx := errgroup.WithContext(ctx)
 	eg.Go(func() error {
-		select {
-		case <-w.StopTriggered():
-			return xsync.ErrStopByTrigger
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	})
-	eg.Go(func() error {
-		return w.assign(ctx, jobs)
+		return w.assign(workCtx, jobs)
 	})
 	eg.Go(func() error {
 		heartbeat := time.NewTicker(core.AppConf().HeartbeatInterval.AsDuration())
 		defer heartbeat.Stop()
-		return w.work(ctx, heartbeat.C)
+		return w.work(workCtx, heartbeat.C)
 	})
 
-	return eg.Wait()
+	if err := eg.Wait(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	w.complete()
+	return nil
 }
 
 func (w *Worker) assign(ctx context.Context, jobs []*job.Job) error {
@@ -169,17 +178,24 @@ func (w *Worker) work(ctx context.Context, heartbeat <-chan time.Time) error {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
+			case <-w.StopTriggered():
+				return xsync.ErrStopByTrigger
 			case <-tick:
 				t = system.NewHeartbeatTask()
 			case next, ok := <-w.taskChan:
 				if !ok {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 					if w.partial != nil {
 						return errors.New("incomplete fragment sequence")
 					}
-					w.complete()
-					return w.Stop(ctx)
+					return nil
 				}
 				t = next
+			}
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 			if err := w.exchange(ctx, t); err != nil {
 				return err

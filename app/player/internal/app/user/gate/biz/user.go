@@ -60,10 +60,10 @@ func (uc *UserUseCase) onCreated(ctx core.Context) error {
 	return nil
 }
 
-func advanceOnline(ctx core.Context, login bool) bool {
+func advanceOnline(ctx core.Context, at time.Time, login bool) bool {
 	s := ctx.User().Status()
 	// Match the whole seconds stored in the player snapshot.
-	now := ctx.Now().Truncate(time.Second)
+	now := at.Truncate(time.Second)
 	latest := s.LatestOnlineAt.Truncate(time.Second)
 	if now.Before(latest) {
 		return false
@@ -109,7 +109,7 @@ func advanceOnline(ctx core.Context, login bool) bool {
 }
 
 func (uc *UserUseCase) SecondTick(ctx core.Context) error {
-	if advanceOnline(ctx, false) {
+	if advanceOnline(ctx, ctx.Now(), false) {
 		ctx.Changed(statusobj.ModuleKey)
 	}
 	return nil
@@ -120,7 +120,8 @@ func (uc *UserUseCase) Login(ctx core.Context, cs *climsg.CSLogin) (*climsg.SCLo
 	user := ctx.User()
 
 	ip := ctx.ClientIP()
-	if advanceOnline(ctx, true) || user.Status().ClientIP != ip {
+	now := ctx.Now()
+	if advanceOnline(ctx, now, true) || user.Status().ClientIP != ip {
 		user.Status().ClientIP = ip
 		ctx.Changed(statusobj.ModuleKey)
 	}
@@ -132,7 +133,7 @@ func (uc *UserUseCase) Login(ctx core.Context, cs *climsg.CSLogin) (*climsg.SCLo
 
 	sc.Code = climsg.SCLogin_Succeeded
 	sc.User = userProto
-	sc.ServerTime = time.Now().Unix()
+	sc.ServerTime = now.Unix()
 	sc.Newborn = user.GetAndResetNewborn()
 
 	return sc, nil

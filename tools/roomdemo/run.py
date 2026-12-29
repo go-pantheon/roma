@@ -89,6 +89,15 @@ def run(number, verbose, idle):
 
 
 def run_player(verbose):
+    print("本地玩家 17 · TCP 登录、通信校时与存档重载", flush=True)
+    with server([HERE / "roma-player", "--journey"]) as player:
+        addr, boot = event(player, r"READY (127\.0\.0\.1:[0-9]{1,5}) (\S+)", 10, "玩家登录")
+        run_client([HERE / "janus-room", "--player-journey", "--addr", addr,
+                    "--boot", boot], "PLAYER OK", verbose, 22)
+        report, _ = player.communicate(timeout=15)
+        if player.returncode or report != b"SAVED 17 2\n":
+            raise RuntimeError("玩家服务未确认两次保存和释放")
+        print("两次登录均已保存并释放。下面使用另一份空存档。")
     print("本地玩家 17 · 加载取消与服务重连 · 进程内存储", flush=True)
     with server([HERE / "roma-player"]) as player:
         addr, boot, activation = event(
@@ -115,7 +124,7 @@ if __name__ == "__main__":
     mode.add_argument("--inspect", metavar="FILE", action="append", help="登录原账号，只查询配置中的原房间")
     mode.add_argument("--service", metavar="FILE", action="append", help="使用指定配置登录两个已有账号并操作开发服务")
     mode.add_argument("--player-idle", action="store_true", help="等待玩家空闲退场，在释放期间重连")
-    mode.add_argument("--player", action="store_true", help="运行玩家断开与服务重连流程")
+    mode.add_argument("--player", action="store_true", help="运行玩家登录、心跳、存档重载与服务重连")
     mode.add_argument("--inventory", action="store_true", help="按开发命令增减同号道具和礼包并重载玩家")
     mode.add_argument("--admin", action="store_true", help="查询物品配置并核对未开放的库存写入")
     mode.add_argument("--unlock", action="store_true", help="解锁和升级角色，重载玩家核对结果")

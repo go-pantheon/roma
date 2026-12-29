@@ -106,6 +106,12 @@ def check(package):
                 raise RuntimeError(f"conflicting modes accepted: {result}")
         for _ in range(2):
             result = invoke(*launcher, "--player")
+            if result.stdout.count("连续心跳成功（2 次）") != 2:
+                raise RuntimeError(f"heartbeat before or after reload missing: {result}")
+            for marker in ("初始道具 3 余额 10", "超差拒绝后正常心跳成功", "重载昵称 Nova17",
+                           "重载后核对偏移 +30 分钟", "调时归零", "两次登录均已保存并释放"):
+                if marker not in result.stdout:
+                    raise RuntimeError(f"missing player journey step {marker}: {result}")
             if (result.returncode or result.stdout.count("完成 · 玩家") != 1 or
                     not result.stdout.endswith("完成 · 玩家 17 · 第 1 代 · 已保存并释放\n")):
                 raise RuntimeError(f"player reconnect failed: {result}")

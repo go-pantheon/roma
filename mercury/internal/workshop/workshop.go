@@ -2,35 +2,30 @@ package workshop
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"math/rand"
-	"sync"
 	"time"
 
-	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/fabrica-util/xsync"
 	"github.com/go-pantheon/roma/mercury/internal/core"
 	"github.com/go-pantheon/roma/mercury/internal/job"
 	"github.com/go-pantheon/roma/mercury/internal/worker"
+	"golang.org/x/sync/errgroup"
 )
 
 type Workshop struct {
-	xsync.Stoppable
-
-	logger  *slog.Logger
-	Name    string
-	Jobs    []*job.Job
-	WIDs    []int64
-	Workers map[int64]*worker.Worker
+	logger *slog.Logger
+	Name   string
+	Jobs   []*job.Job
+	WIDs   []int64
 }
 
 func NewWorkshop(name string, logger *slog.Logger) *Workshop {
 	ws := &Workshop{
-		Stoppable: xsync.NewStopper(10 * time.Second),
-		logger:    logger,
-		Name:      name,
-		Jobs:      make([]*job.Job, 0, 16),
-		Workers:   make(map[int64]*worker.Worker, core.AppConf().WorkerCount),
+		logger: logger,
+		Name:   name,
+		Jobs:   make([]*job.Job, 0, 16),
 	}
 
 	firstWID := core.AppConf().FirstUid
@@ -51,77 +46,42 @@ func (ws *Workshop) AddJob(js ...*job.Job) {
 }
 
 func (ws *Workshop) Run(ctx context.Context) error {
-	var wg sync.WaitGroup
-
-	for _, wid := range ws.WIDs {
-		if _, ok := ws.Workers[wid]; ok {
-			continue
-		}
-
-		w := worker.NewWorker(wid, ws.logger)
-		ws.Workers[w.UID()] = w
-
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			wg.Add(1)
-
-			xsync.Go("workshop.Run", func() error {
-				defer wg.Done()
-
-				st := time.Now()
-
-				if err := w.Start(ctx, ws.Jobs); err != nil {
-					return errors.Wrapf(err, "[worker-%d] start failed", w.UID())
-				}
-
-				w.Log().InfoContext(ctx, "worker started", "uid", w.UID(), "start_at", st.Format("15:04:05"))
-
-				w.WaitStopped()
-
-				w.Log().InfoContext(ctx, "worker completed", "uid", w.UID(), "duration", time.Since(st))
-
-				return nil
-			})
-
-			time.Sleep(core.AppConf().LoginInterval.AsDuration() + time.Duration(rand.Int63n(2000)*int64(time.Millisecond)))
-		}
+	delay := func() time.Duration {
+		return core.AppConf().LoginInterval.AsDuration() + time.Duration(rand.Int63n(2000))*time.Millisecond
 	}
-
-	wg.Wait()
-
-	return nil
+	return runSessions(ctx, ws.WIDs, delay, func(session context.Context, uid int64) error {
+		w := worker.NewWorker(uid, ws.logger)
+		start := time.Now()
+		if err := w.RunSession(session, ws.Jobs); err != nil {
+			return err
+		}
+		w.Log().InfoContext(session, "worker completed", "uid", uid, "duration", time.Since(start))
+		return nil
+	})
 }
 
-func (ws *Workshop) Stop(ctx context.Context) (err error) {
-	return ws.TurnOff(func() error {
-		var wg sync.WaitGroup
-
-		var (
-			safeErr = errors.NewSafeJoinError()
-		)
-
-		for _, w := range ws.Workers {
-			wg.Add(1)
-
-			xsync.Go("workshop.Stop", func() error {
-				defer wg.Done()
-
-				if werr := w.Stop(ctx); werr != nil {
-					safeErr.Join(werr)
-				}
-
-				return nil
-			})
+func runSessions(ctx context.Context, ids []int64, delay func() time.Duration, run func(context.Context, int64) error) error {
+	group, batch := errgroup.WithContext(ctx)
+	for i, id := range ids {
+		if i > 0 {
+			select {
+			case <-batch.Done():
+			case <-time.After(delay()):
+			}
 		}
-
-		wg.Wait()
-
-		if safeErr.HasError() {
-			err = errors.Join(err, safeErr)
+		if batch.Err() != nil {
+			break
 		}
-
+		group.Go(func() error {
+			err := xsync.Run(func() error { return run(batch, id) })
+			if err != nil {
+				return fmt.Errorf("worker %d: %w", id, err)
+			}
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
 		return err
-	})
+	}
+	return ctx.Err()
 }

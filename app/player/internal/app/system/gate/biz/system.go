@@ -2,6 +2,7 @@ package biz
 
 import (
 	"log/slog"
+	"math"
 
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
@@ -25,15 +26,13 @@ func (uc *SystemUseCase) Heartbeat(ctx core.Context, cs *climsg.CSHeartbeat) (*c
 	sc := &climsg.SCHeartbeat{}
 
 	u := ctx.User()
-	t := ctx.User().Now().Unix()
+	t := ctx.Now().Unix()
 
-	if u.System().FirstHeartBeatCompleted() {
-		if cs.ClientTime+MaxOffsetSec < t || cs.ClientTime-MaxOffsetSec > t {
-			sc.Code = climsg.SCHeartbeat_ErrTime
-			sc.ServerTime = t
+	if u.System().FirstHeartBeatCompleted() && heartbeatOffsetExceeded(cs.ClientTime, t) {
+		sc.Code = climsg.SCHeartbeat_ErrTime
+		sc.ServerTime = t
 
-			return sc, nil
-		}
+		return sc, nil
 	}
 
 	u.System().SetFirstHeartBeatCompleted()
@@ -42,4 +41,14 @@ func (uc *SystemUseCase) Heartbeat(ctx core.Context, cs *climsg.CSHeartbeat) (*c
 	sc.Code = climsg.SCHeartbeat_Succeeded
 
 	return sc, nil
+}
+
+func heartbeatOffsetExceeded(clientTime, serverTime int64) bool {
+	if serverTime >= math.MinInt64+MaxOffsetSec && clientTime < serverTime-MaxOffsetSec {
+		return true
+	}
+	if serverTime <= math.MaxInt64-MaxOffsetSec && clientTime > serverTime+MaxOffsetSec {
+		return true
+	}
+	return false
 }

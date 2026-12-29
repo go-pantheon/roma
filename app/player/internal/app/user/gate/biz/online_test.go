@@ -83,8 +83,9 @@ func TestOnlineAcrossMidnight(t *testing.T) {
 			require.Equal(t, want, c.writes)
 			before := *s
 			writes := c.writes
-			_, err := uc.Login(c, &climsg.CSLogin{})
+			login, err := uc.Login(c, &climsg.CSLogin{})
 			require.NoError(t, err)
+			require.Equal(t, c.now.Unix(), login.ServerTime)
 			require.NoError(t, uc.SecondTick(c))
 			require.Equal(t, before, *s)
 			require.Equal(t, writes, c.writes)

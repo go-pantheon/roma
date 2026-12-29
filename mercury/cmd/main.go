@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"flag"
-	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -18,8 +17,6 @@ import (
 	"github.com/go-pantheon/roma/mercury/internal/conf"
 	"github.com/go-pantheon/roma/mercury/internal/core"
 	"github.com/go-pantheon/roma/mercury/internal/core/security"
-	"github.com/pkg/errors"
-	"golang.org/x/sync/errgroup"
 )
 
 var (
@@ -77,34 +74,15 @@ func main() {
 
 	logger.Info("[" + Name + "] is running")
 
-	if err = run(logger); err != nil {
-		if errors.Is(err, workshopCompletedFlag) {
-			logger.Info("[" + Name + "] is completed")
-			return
-		}
-
-		panic(err)
+	if err = run(context.Background(), newNormalWorkshop(logger).Run); err != nil {
+		logger.Error("mercury stopped before completion", "error", err)
+		os.Exit(1)
 	}
+	logger.Info("[" + Name + "] is completed")
 }
 
-var workshopCompletedFlag = errors.Errorf("mercury completed")
-
-func run(logger *slog.Logger) error {
-	ws := newNormalWorkshop(logger)
-
-	eg, ctx := errgroup.WithContext(context.Background())
-
-	eg.Go(func() error {
-		return ws.Run(ctx)
-	})
-
-	c := make(chan os.Signal, 1)
-	signal.Notify(c, syscall.SIGTERM, syscall.SIGQUIT, syscall.SIGINT)
-
-	eg.Go(func() error {
-		<-c
-		return ws.Stop(ctx)
-	})
-
-	return eg.Wait()
+func run(parent context.Context, execute func(context.Context) error) error {
+	ctx, stop := signal.NotifyContext(parent, syscall.SIGTERM, syscall.SIGQUIT, syscall.SIGINT)
+	defer stop()
+	return execute(ctx)
 }
