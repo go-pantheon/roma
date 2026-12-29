@@ -14,6 +14,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func unsetPrefixedEnv(t *testing.T, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		for _, key := range []string{profile.OrgPrefix + name, profile.OrgPrefix + "_" + name} {
+			if _, exists := os.LookupEnv(key); exists {
+				t.Setenv(key, "")
+				require.NoError(t, os.Unsetenv(key))
+			}
+		}
+	}
+}
+
 func TestRoomConfigExcludesGuildEnvKeysFromCache(t *testing.T) {
 	const (
 		syntheticSource = "pantheon_guild:synthetic-secret@127.0.0.1:27017/pantheon_guild?authSource=admin&replicaSet=rs0&readPreference=primary&readConcernLevel=majority&w=majority&retryWrites=false"
@@ -55,11 +67,14 @@ guild_probe:
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			unsetPrefixedEnv(t,
+				"SERVICE", "PROFILE", "VERSION", "COLOR", "NODE", "LANGUAGE", "MONGO_SOURCE",
+				"GUILD", "GUILD_MONGO_SOURCE", "GUILD_UUID", "GUILD_OTHER_KEY",
+				"LABEL", "DATA", "GUILD_PROBE",
+				guild.EnvMongoSource, guild.EnvCollectionUUID,
+			)
 			if tc.set {
 				t.Setenv(guild.EnvEnabled, tc.value)
-			} else if _, exists := os.LookupEnv(guild.EnvEnabled); exists {
-				t.Setenv(guild.EnvEnabled, "")
-				require.NoError(t, os.Unsetenv(guild.EnvEnabled))
 			}
 			t.Setenv(guild.EnvMongoSource, syntheticSource)
 			t.Setenv(guild.EnvCollectionUUID, syntheticUUID)
@@ -151,6 +166,7 @@ label:
 	confDir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(confDir, "config.yaml"), []byte(yamlContent), 0o600))
 
+	unsetPrefixedEnv(t, "COLOR", "GUILD_MONGO_SOURCE", "GUILD_UUID", "GUILD_MONGO_SOURCE_EXTRA", "LABEL")
 	t.Setenv("PANTHEON_COLOR", "env-color")
 	t.Setenv(guild.EnvMongoSource, syntheticSource)
 	t.Setenv(guild.EnvCollectionUUID, syntheticUUID)
