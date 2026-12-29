@@ -1,15 +1,12 @@
 package gamedata
 
+import "github.com/go-pantheon/roma/gen/gamedata/base"
+
 func Load(dir string) {
 	ready := false
 	defer func() {
 		if !ready {
-			heroConstantData = nil
-			heroBaseDatas = &HeroBaseDatas{}
-			heroLevelDatas = &HeroLevelDatas{}
-			resourceItemDatas = &ResourceItemDatas{}
-			resourcePackDatas = &ResourcePackDatas{}
-			resourceRadioDatas = &ResourceRadioDatas{}
+			resetLoadedGlobals()
 		}
 	}()
 	loadGen(dir)
@@ -26,4 +23,30 @@ func Load(dir string) {
 		panic(err)
 	}
 	ready = true
+}
+
+func resetLoadedGlobals() {
+	heroBaseDatas = &HeroBaseDatas{}
+	heroConstantData = nil
+	heroLevelDatas = &HeroLevelDatas{}
+	heroSkillDatas = &HeroSkillDatas{}
+	propertyAttributeData = nil
+	propertyFormulaDatas = &PropertyFormulaDatas{}
+	rechargeProductDatas = &RechargeProductDatas{}
+	resourceConstantData = nil
+	resourceItemDatas = &ResourceItemDatas{}
+	resourceRadioDatas = &ResourceRadioDatas{}
+	resourcePackDatas = &ResourcePackDatas{}
+
+	base.HeroBaseDataBaseGens = nil
+	base.HeroLevelDataBaseGens = nil
+	base.HeroSkillDataBaseGens = nil
+	base.PropertyFormulaDataBaseGens = nil
+	base.RechargeProductDataBaseGens = nil
+	base.ResourceItemDataBaseGens = nil
+	base.ResourcePackDataBaseGens = nil
+	base.ResourceRadioDataBaseGens = nil
+	base.HeroConstantDataBaseGen = nil
+	base.PropertyAttributeDataBaseGen = nil
+	base.ResourceConstantDataBaseGen = nil
 }

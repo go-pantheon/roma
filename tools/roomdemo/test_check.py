@@ -124,5 +124,67 @@ class VerifyAdminVerboseStderrTests(unittest.TestCase):
             check.verify_admin_verbose_stderr("\r\n".join(VALID_LINES) + "\r\n")
 
 
+class VerifyInvalidPackStderrTests(unittest.TestCase):
+    CATALOG = Path("/demo/trial/catalog")
+    EMPTY_REASON = "prize is empty"
+    OVER_REASON = "pack prize for item 3 exceeds max 100"
+
+    def _load_line(self, reason, catalog=None):
+        target = self.CATALOG if catalog is None else catalog
+        return f"roma-player: 加载游戏数据 {target} 失败：ResourcePack ID=1: {reason}"
+
+    def test_accepts_exact_direct_and_player_stderr(self):
+        for reason in (self.EMPTY_REASON, self.OVER_REASON):
+            load_line = self._load_line(reason)
+            with self.subTest(reason=reason):
+                check.verify_invalid_pack_direct_stderr(load_line + "\n", self.CATALOG, reason)
+                check.verify_invalid_pack_player_stderr(
+                    f"{load_line}\n演示失败 · 服务未确认玩家登录\n", self.CATALOG, reason
+                )
+
+    def test_rejects_room_startup_and_loopback_failures(self):
+        load_line = self._load_line(self.EMPTY_REASON)
+        cases = (
+            ("room_start_stage", f"{load_line}\n演示失败 · 服务未确认房间启动\n"),
+            (
+                "loopback_and_room_stage",
+                f"{load_line}\nroma-room: listen tcp4 127.0.0.1:0: bind: operation not permitted\n"
+                "演示失败 · 服务未确认房间启动\n",
+            ),
+            (
+                "swallowed_extra_error",
+                f"{load_line}\nroma-room: listen tcp4 127.0.0.1:0: bind: operation not permitted\n"
+                "演示失败 · 服务未确认玩家登录\n",
+            ),
+            ("only_player_stage", "演示失败 · 服务未确认玩家登录\n"),
+            ("missing_final_line", f"{load_line}\n"),
+            ("reversed_order", f"演示失败 · 服务未确认玩家登录\n{load_line}\n"),
+        )
+        for name, stderr in cases:
+            with self.subTest(case=name), self.assertRaises(RuntimeError):
+                check.verify_invalid_pack_player_stderr(stderr, self.CATALOG, self.EMPTY_REASON)
+
+    def test_rejects_scattered_hits_wrong_reason_and_noise(self):
+        cases = (
+            ("scattered_lines", "other: ResourcePack ID=1\nother: prize is empty\n演示失败 · 服务未确认玩家登录\n"),
+            ("wrong_catalog", f"{self._load_line(self.EMPTY_REASON, Path('/other/catalog'))}\n演示失败 · 服务未确认玩家登录\n"),
+            ("wrong_reason", f"{self._load_line(self.OVER_REASON)}\n演示失败 · 服务未确认玩家登录\n"),
+            ("wrong_id", f"roma-player: 加载游戏数据 {self.CATALOG} 失败：ResourcePack ID=10: {self.EMPTY_REASON}\n演示失败 · 服务未确认玩家登录\n"),
+            ("extra_panic_line", f"{self._load_line(self.EMPTY_REASON)}\npanic: boom\n演示失败 · 服务未确认玩家登录\n"),
+            ("crlf", f"{self._load_line(self.EMPTY_REASON)}\r\n演示失败 · 服务未确认玩家登录\r\n"),
+            ("missing_newline", f"{self._load_line(self.EMPTY_REASON)}\n演示失败 · 服务未确认玩家登录"),
+        )
+        for name, stderr in cases:
+            with self.subTest(case=name), self.assertRaises(RuntimeError):
+                check.verify_invalid_pack_player_stderr(stderr, self.CATALOG, self.EMPTY_REASON)
+
+        with self.assertRaises(RuntimeError):
+            check.verify_invalid_pack_direct_stderr(
+                f"{self._load_line(self.EMPTY_REASON)}\nREADY 127.0.0.1:9000 boot\n",
+                self.CATALOG,
+                self.EMPTY_REASON,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

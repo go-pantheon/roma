@@ -59,6 +59,39 @@ _PLAYER_HTTP_ADMIN_ROUTES = (
     "PATCH /admin/orders/{store}/{trans_id}/ack/update",
     "POST /admin/storage/items/add",
 )
+_PLAYER_START_FAILURE_LINE = "演示失败 · 服务未确认玩家登录"
+
+
+def _expected_pack_load_error_lines(catalog_dir, reason):
+    path = Path(catalog_dir)
+    return frozenset(
+        f"roma-player: 加载游戏数据 {d} 失败：ResourcePack ID=1: {reason}"
+        for d in (str(path), str(path.resolve()))
+    )
+
+
+def verify_invalid_pack_direct_stderr(stderr, catalog_dir, reason):
+    if not stderr or "\r" in stderr or not stderr.endswith("\n"):
+        raise RuntimeError("invalid ResourcePack direct stderr must use LF and end with newline")
+    lines = stderr[:-1].split("\n")
+    expected = _expected_pack_load_error_lines(catalog_dir, reason)
+    if len(lines) != 1 or lines[0] not in expected:
+        raise RuntimeError(
+            f"invalid ResourcePack direct stderr mismatch: got {lines!r}, "
+            f"expected [load error for {reason!r}]"
+        )
+
+
+def verify_invalid_pack_player_stderr(stderr, catalog_dir, reason):
+    if not stderr or "\r" in stderr or not stderr.endswith("\n"):
+        raise RuntimeError("invalid ResourcePack player stderr must use LF and end with newline")
+    lines = stderr[:-1].split("\n")
+    expected = _expected_pack_load_error_lines(catalog_dir, reason)
+    if len(lines) != 2 or lines[0] not in expected or lines[1] != _PLAYER_START_FAILURE_LINE:
+        raise RuntimeError(
+            f"invalid ResourcePack player stderr mismatch: got {lines!r}, "
+            f"expected [load error for {reason!r}, {_PLAYER_START_FAILURE_LINE!r}]"
+        )
 
 
 def verify_player_http_routes(stdout):
@@ -431,23 +464,20 @@ def check(package):
                         result = invoke(trial / "roma-player", mode, timeout=15)
                     except subprocess.TimeoutExpired as exc:
                         raise RuntimeError(f"invalid ResourcePack ({label}) hung on {mode}: {exc}") from exc
-                    if (result.returncode == 0 or result.stdout or "READY" in result.stderr or
-                            "panic:" in result.stderr or not pack_diag.search(result.stderr) or
-                            reason not in result.stderr):
+                    if result.returncode == 0 or result.stdout:
                         raise RuntimeError(
                             f"invalid ResourcePack ({label}) not rejected before READY on {mode}: {result}"
                         )
+                    verify_invalid_pack_direct_stderr(result.stderr, trial / "catalog", reason)
                 try:
                     result = invoke(sys.executable, "-I", trial / "run.py", "--player", timeout=20)
                 except subprocess.TimeoutExpired as exc:
                     raise RuntimeError(f"invalid ResourcePack ({label}) hung on run.py --player: {exc}") from exc
-                if (result.returncode == 0 or result.stdout != player_banner or
-                        "演示失败" not in result.stderr or "READY" in result.stderr or
-                        "panic:" in result.stderr or not pack_diag.search(result.stderr) or
-                        reason not in result.stderr):
+                if result.returncode == 0 or result.stdout != player_banner:
                     raise RuntimeError(
                         f"invalid ResourcePack ({label}) not rejected before READY on run.py --player: {result}"
                     )
+                verify_invalid_pack_player_stderr(result.stderr, trial / "catalog", reason)
 
             for label, patch in (
                 ("exact max item 3", {"Items": {"3": 100}}),
