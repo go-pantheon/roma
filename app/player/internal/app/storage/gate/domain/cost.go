@@ -40,14 +40,20 @@ func (do *StorageDomain) Spend(ctx core.Context, toCosts *gamedata.Costs) (func(
 	}
 
 	storage := ctx.User().Storage()
-	updateInfo := object.NewUpdateInfo(ctx.Now(), object.UpdateTypeSub)
+	now := ctx.Now()
+	updateInfo := object.NewUpdateInfo(now, object.UpdateTypeSub)
 
 	changed := false
 	for _, cost := range toCosts.ItemList() {
 		if cost.Amount() == 0 {
 			continue
 		}
-		storage.Items[cost.Data().Id()].Sub(cost.Amount())
+		id := cost.Data().Id()
+		item := storage.Items[id]
+		if rec := storage.RecoveryInfos[id]; rec != nil {
+			rec.StartAfterSpend(now, item.Amount())
+		}
+		item.Sub(cost.Amount())
 		updateInfo.AddItem(cost.Data(), cost.Amount())
 		changed = true
 	}

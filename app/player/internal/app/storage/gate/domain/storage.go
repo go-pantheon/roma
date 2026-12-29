@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/go-pantheon/roma/app/player/internal/app/storage/gate/domain/object"
 	"github.com/go-pantheon/roma/app/player/internal/core"
@@ -204,7 +205,8 @@ func (do *StorageDomain) UsePack(ctx core.Context, packData *gamedata.ResourcePa
 		Items:         make(map[int64]*object.ItemInfo, len(items)),
 		RecoveryInfos: make(map[int64]*object.RecoveryInfo),
 	}
-	updateInfo := object.NewUpdateInfo(ctx.Now(), object.UpdateTypeAdd)
+	now := ctx.Now()
+	updateInfo := object.NewUpdateInfo(now, object.UpdateTypeAdd)
 
 	for _, prize := range items {
 		d, amount := prize.Data(), prize.Amount()
@@ -218,7 +220,7 @@ func (do *StorageDomain) UsePack(ctx core.Context, packData *gamedata.ResourcePa
 		if current > maxAmt || amount > maxAmt-current {
 			return nil, errors.Errorf("storage item %d exceeds max %d", id, maxAmt)
 		}
-		if err := staged.AddItem(d, amount); err != nil {
+		if err := staged.AddItemAt(d, amount, now); err != nil {
 			return nil, err
 		}
 
@@ -244,7 +246,11 @@ func (do *StorageDomain) Recover(ctx core.Context) error {
 	storage := ctx.User().Storage()
 	ctime := ctx.Now()
 
-	pending := make([]*object.RecoveryInfo, 0, len(storage.RecoveryInfos))
+	type checkpoint struct {
+		rec *object.RecoveryInfo
+		at  time.Time
+	}
+	pending := make([]checkpoint, 0, len(storage.RecoveryInfos))
 	prizeList := make([]*gamedata.ItemPrize, 0, len(storage.RecoveryInfos))
 
 	for _, rec := range storage.RecoveryInfos {
@@ -252,7 +258,11 @@ func (do *StorageDomain) Recover(ctx core.Context) error {
 			return errors.Wrapf(zerrors.ErrGameDataNotFound, "Data=RecoveryInfo")
 		}
 
-		toAdd, touch := rec.PreviewRecover(ctime)
+		var balance uint64
+		if item := storage.Items[rec.Id]; item != nil {
+			balance = item.Amount()
+		}
+		toAdd, next, touch := rec.PreviewBalance(ctime, balance)
 		if !touch {
 			continue
 		}
@@ -266,7 +276,7 @@ func (do *StorageDomain) Recover(ctx core.Context) error {
 			prizeList = append(prizeList, prize)
 		}
 
-		pending = append(pending, rec)
+		pending = append(pending, checkpoint{rec, next})
 	}
 
 	if len(pending) == 0 {
@@ -281,8 +291,8 @@ func (do *StorageDomain) Recover(ctx core.Context) error {
 			return err
 		}
 	}
-	for _, rec := range pending {
-		rec.CommitRecover(ctime)
+	for _, change := range pending {
+		change.rec.CommitRecover(change.at)
 	}
 	ctx.Changed(object.ModuleKey)
 	do.AfterUpdate(ctx, update, 0, true)

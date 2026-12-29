@@ -1,6 +1,7 @@
 package object
 
 import (
+	"math"
 	"time"
 
 	"github.com/go-pantheon/fabrica-kit/xerrors"
@@ -46,38 +47,67 @@ func decodeRecoveryInfo(p *dbv1.ItemRecoveryInfoProto, items map[int64]*ItemInfo
 	return o, nil
 }
 
-// PreviewRecover calculates the recoverable amount at ctime without mutating o.
-// touch reports whether updatedAt should advance to ctime when recovery commits.
-func (o *RecoveryInfo) PreviewRecover(ctime time.Time) (toAdd uint64, touch bool) {
+// PreviewRecover previews recovery without a pre-existing balance.
+func (o *RecoveryInfo) PreviewRecover(ctime time.Time) (uint64, bool) {
+	amount, _, touch := o.PreviewBalance(ctime, 0)
+	return amount, touch
+}
+
+// PreviewBalance returns the grant and its next checkpoint without modifying the timer.
+func (o *RecoveryInfo) PreviewBalance(ctime time.Time, balance uint64) (uint64, time.Time, bool) {
 	if o.updatedAt.IsZero() {
-		// something wrong, initialize the updated time on commit and wait for next recover
-		return 0, true
+		return 0, ctime, true
+	}
+	if o.max == 0 {
+		return 0, o.updatedAt, false
 	}
 
-	if o.max == 0 {
-		return 0, false
+	// Use the same second precision as the stored checkpoint, even before reload.
+	period := 1 / o.recoverPerSec
+	if period >= 1 && period < math.MaxInt64 && period == math.Trunc(period) {
+		now, start := ctime.Unix(), o.updatedAt.Unix()
+		if now <= start {
+			return 0, o.updatedAt, false
+		}
+		elapsed := uint64(now) - uint64(start)
+		count := elapsed / uint64(period)
+		if count == 0 {
+			return 0, o.updatedAt, false
+		}
+		// Keep due grants on the normal validation path. ItemInfo.Add caps the balance.
+		if balance >= o.max || count >= o.max-balance {
+			return min(count, o.max), ctime, true
+		}
+		return count, time.Unix(now-int64(elapsed%uint64(period)), 0), true
 	}
 
 	seconds := int64(ctime.Sub(o.updatedAt).Seconds())
 	if seconds <= 0 {
-		return 0, false
+		return 0, o.updatedAt, false
 	}
 
 	raw := float64(seconds) * o.recoverPerSec
 	if raw < 1 {
-		return 0, false
+		return 0, o.updatedAt, false
 	}
 
 	if raw >= float64(o.max) {
-		return o.max, true
+		return o.max, ctime, true
 	}
 
-	toAdd = u64.Min(uint64(raw), o.max)
+	toAdd := u64.Min(uint64(raw), o.max)
 	if toAdd == 0 {
-		return 0, false
+		return 0, o.updatedAt, false
 	}
 
-	return toAdd, true
+	return toAdd, ctime, true
+}
+
+// StartAfterSpend discards time spent at or above capacity without rewinding the clock.
+func (o *RecoveryInfo) StartAfterSpend(ctime time.Time, before uint64) {
+	if before >= o.max && ctime.After(o.updatedAt) {
+		o.updatedAt = ctime
+	}
 }
 
 // CommitRecover advances updatedAt to ctime after recovery preparation succeeds.
@@ -87,9 +117,9 @@ func (o *RecoveryInfo) CommitRecover(ctime time.Time) {
 
 // Recover calculate the new count based on the current time and the recover per second
 func (o *RecoveryInfo) Recover(ctime time.Time) (toAdd uint64) {
-	toAdd, touch := o.PreviewRecover(ctime)
+	toAdd, next, touch := o.PreviewBalance(ctime, 0)
 	if touch {
-		o.CommitRecover(ctime)
+		o.CommitRecover(next)
 	}
 
 	return toAdd

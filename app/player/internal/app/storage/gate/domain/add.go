@@ -150,7 +150,8 @@ func (do *StorageDomain) addItems(ctx core.Context, prizes ...*gamedata.ItemPriz
 	}
 
 	storage := ctx.User().Storage()
-	updateInfo = object.NewUpdateInfo(ctx.Now(), object.UpdateTypeAdd)
+	now := ctx.Now()
+	updateInfo = object.NewUpdateInfo(now, object.UpdateTypeAdd)
 
 	for _, prize := range prizes {
 		data := prize.Data()
@@ -158,7 +159,7 @@ func (do *StorageDomain) addItems(ctx core.Context, prizes ...*gamedata.ItemPriz
 		if item := storage.Items[data.Id()]; item != nil {
 			before = item.Amount()
 		}
-		if err := storage.AddItem(data, prize.Amount()); err != nil {
+		if err := storage.AddItemAt(data, prize.Amount(), now); err != nil {
 			return nil, err
 		}
 		if after := storage.Items[data.Id()].Amount(); after > before {

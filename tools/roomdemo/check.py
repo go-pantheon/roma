@@ -46,6 +46,8 @@ def check(package):
                 raise RuntimeError(f"conflicting inventory modes accepted: {result}")
         result = invoke(*launcher, "--inventory")
         if (result.returncode or "纯道具 · 道具 3，礼包 0" not in result.stdout or
+                "道具 3 从 10 个开始，20 秒、11+9 秒、19+1 秒重载后均为 12 个" not in result.stdout or
+                "满额扣料后第 9 秒为 99，第 10 秒为 100" not in result.stdout or
                 "纯礼包 · 道具 3，礼包 2" not in result.stdout or
                 "合并奖励 · 道具 6，礼包 4" not in result.stdout or
                 "重载后仍为道具 6，礼包 4" not in result.stdout or

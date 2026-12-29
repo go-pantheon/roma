@@ -158,6 +158,10 @@ func (o *Storage) EncodeClient() *climsg.UserStorageProto {
 }
 
 func (o *Storage) AddItem(d *gamedata.ResourceItemData, amount uint64) (err error) {
+	return o.AddItemAt(d, amount, time.Now())
+}
+
+func (o *Storage) AddItemAt(d *gamedata.ResourceItemData, amount uint64, now time.Time) (err error) {
 	if d == nil {
 		err = errors.Wrapf(zerrors.ErrGameDataNotFound, "Data=ResourceItemData")
 		return
@@ -173,7 +177,7 @@ func (o *Storage) AddItem(d *gamedata.ResourceItemData, amount uint64) (err erro
 		item = NewItemInfo(d, 0)
 		o.Items[d.Id()] = item
 		if d.Type == gamedata.ItemTypeRecovery {
-			o.RecoveryInfos[d.Id()] = newRecoveryInfo(d, time.Now())
+			o.RecoveryInfos[d.Id()] = newRecoveryInfo(d, now)
 		}
 	}
 	item.Add(amount)
