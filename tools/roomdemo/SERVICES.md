@@ -160,7 +160,7 @@ R53 在 Room 服务内新增独立公会域（`app/room/internal/guild`），沿
   - 通过环境变量 `PANTHEON_GUILD` 控制：未设置或为 `0` 时关闭（默认），仅设为 `1` 时启用，其他取值或显式空白均拒绝启动。Janus 与 Roma 须协同配置开关；关闭期间 Janus 在解压前直接拒绝 `mod=8` 请求，绝不回落 Player。
 - **独立专用连接、账号隔离与启动校验**：
   - **主账号保持不变**：原有 `schema.Verify` 仅允许 Player/Room 主账号 `admin.pantheon` 持有 `pantheon` 库（`user`/`spaces`）的固定精确最小权限，不能复用该账号访问公会库。原有 Player/Room 账号、`schema.Verify`、`pantheon` 库配置及 `deploy/` 部署控制器全部保持不变；Roma `app/room/internal/guild` 的 `NewProduction` 保留原签名以核验原 `db.Name()` 仍为 `pantheon`，且绝不使用原客户端访问 `pantheon_guild`。
-  - **按开关懒加载与专用参数**：当 `PANTHEON_GUILD` 未设置或为 `0` 时，服务不读取公会库环境变量，也不建立公会库连接。当 `PANTHEON_GUILD=1` 时，必须同时配置按 `profile`/`color` 隔离的独立专用连接源 `PANTHEON_GUILD_MONGO_SOURCE` 与 32 位小写十六进制集合 UUID `PANTHEON_GUILD_UUID`：
+  - **按开关懒加载、Room 配置缓存隔离与专用参数**：Room 正式入口在载入 Kratos 通用配置源去前缀前仅精确过滤 `PANTHEON_GUILD_MONGO_SOURCE` 与 `PANTHEON_GUILD_UUID` 两个原键（不修改进程环境，仅针对 Room 通用配置缓存与占位符展开，不宣称未枚举 `os.Environ`），无论 `PANTHEON_GUILD` 未设置、`0` 还是 `1`，这两个键均不进入 Room 通用配置缓存。当 `PANTHEON_GUILD` 未设置或为 `0` 时，不解析这两项、不进入通用配置缓存、不建立公会库连接。当 `PANTHEON_GUILD=1` 时，仅由 `guild.NewProduction` 专门读取校验按 `profile`/`color` 隔离的独立专用连接源 `PANTHEON_GUILD_MONGO_SOURCE` 与 32 位小写十六进制集合 UUID `PANTHEON_GUILD_UUID`：
     - `PANTHEON_GUILD_MONGO_SOURCE` 沿用 Roma 既有无协议前缀格式，**禁止**携带 `mongodb://`、`mongodb+srv://` 等协议前缀，禁止重复或歧义查询参数，禁止 `directConnection`。
     - 认证用户必须为独立专用账号 `admin.pantheon_guild`（`authSource=admin`，非空密码），数据库路径严格为 `/pantheon_guild`，查询参数严格限定 `replicaSet=rs0`、`readPreference=primary`、`readConcernLevel=majority`、`w=majority`、`retryWrites=false`；专用客户端内部同时强制 `retryReads=false`。
     - 服务端日志与错误返回严格禁止输出原始 URI、凭据或底层驱动原始错误文本。

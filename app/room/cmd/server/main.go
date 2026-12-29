@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -117,6 +118,62 @@ func stopOnRetirement(ctx context.Context, done <-chan struct{}, node ownership.
 	}
 }
 
+func newRoomConfig(confPath string) config.Config {
+	return config.New(
+		config.WithSource(
+			newRoomEnvSource(profile.OrgPrefix),
+			file.NewSource(confPath),
+		),
+	)
+}
+
+type roomEnvSource struct {
+	prefix  string
+	environ func() []string
+}
+
+func newRoomEnvSource(prefix string) config.Source {
+	return &roomEnvSource{
+		prefix:  prefix,
+		environ: os.Environ,
+	}
+}
+
+func (e *roomEnvSource) Load() ([]*config.KeyValue, error) {
+	return e.load(e.environ()), nil
+}
+
+// Filter only the two exact raw guild env keys before prefix stripping so they
+// never enter Room's Kratos general config cache or placeholder expansion,
+// without mutating the process environment or removing any other keys.
+func (e *roomEnvSource) load(envs []string) []*config.KeyValue {
+	var kvs []*config.KeyValue
+	for _, item := range envs {
+		k, v, _ := strings.Cut(item, "=")
+		if k == "" || k == guild.EnvMongoSource || k == guild.EnvCollectionUUID {
+			continue
+		}
+		if e.prefix != "" {
+			if !strings.HasPrefix(k, e.prefix) || k == e.prefix {
+				continue
+			}
+			k = strings.TrimPrefix(k, e.prefix)
+			k = strings.TrimPrefix(k, "_")
+		}
+		if k != "" {
+			kvs = append(kvs, &config.KeyValue{
+				Key:   k,
+				Value: []byte(v),
+			})
+		}
+	}
+	return kvs
+}
+
+func (e *roomEnvSource) Watch() (config.Watcher, error) {
+	return env.NewWatcher()
+}
+
 func main() {
 	if handled, err := admission.Command(os.Args[1:], os.Stdout); handled {
 		if err != nil {
@@ -143,12 +200,7 @@ func main() {
 		panic(err)
 	}
 
-	c := config.New(
-		config.WithSource(
-			env.NewSource(profile.OrgPrefix),
-			file.NewSource(flagConf),
-		),
-	)
+	c := newRoomConfig(flagConf)
 	defer func() {
 		if err := c.Close(); err != nil {
 			slog.Error("close config", "error", err)
