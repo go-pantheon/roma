@@ -39,6 +39,21 @@ func TryNewPackPrizes(packs map[int64]uint64) (*PackPrizes, error) {
 	}, nil
 }
 
+func (pack *PackPrize) Validate() error {
+	if pack == nil || pack.packData == nil {
+		return zerrors.ErrGameDataNotFound
+	}
+	data := pack.packData
+	if data.ResourcePackDataGen == nil || data.PackDataBaseGen == nil ||
+		resourcePackDatas == nil || GetResourcePackData(data.ID) != data {
+		return zerrors.ErrGameDataNotFound
+	}
+	if pack.amount == 0 {
+		return zerrors.ErrEmptyPrize
+	}
+	return nil
+}
+
 func (p *PackPrizes) validate() error {
 	if p == nil {
 		return nil
@@ -48,21 +63,15 @@ func (p *PackPrizes) validate() error {
 	}
 	seen := make(map[int64]bool, len(p.packList))
 	for _, pack := range p.packList {
-		if pack == nil || pack.packData == nil {
-			return zerrors.ErrGameDataNotFound
+		if err := pack.Validate(); err != nil {
+			return err
 		}
 		data := pack.packData
-		if data.ResourcePackDataGen == nil || data.PackDataBaseGen == nil ||
-			resourcePackDatas == nil || GetResourcePackData(data.ID) != data {
-			return zerrors.ErrGameDataNotFound
-		}
+
 		if seen[data.ID] || p.packs[data.ID] != pack {
 			return zerrors.ErrGameDataNotFound
 		}
 		seen[data.ID] = true
-		if pack.amount == 0 {
-			return zerrors.ErrEmptyPrize
-		}
 	}
 	return nil
 }

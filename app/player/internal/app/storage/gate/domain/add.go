@@ -14,6 +14,7 @@ import (
 type WithAddArg func(o *addArg)
 
 type addArg struct {
+	replacedErr  error
 	items        []*gamedata.ItemPrize
 	packs        []*gamedata.PackPrize
 	prizeBatches [][]*gamedata.Prizes
@@ -21,14 +22,30 @@ type addArg struct {
 	silent       bool
 }
 
+// Replacing a part changes what is granted, but cannot hide an invalid entry.
+func validateParts[T interface{ Validate() error }](parts []T) error {
+	for _, part := range parts {
+		if err := part.Validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func WithItems(items ...*gamedata.ItemPrize) WithAddArg {
 	return func(o *addArg) {
+		if o.replacedErr == nil {
+			o.replacedErr = validateParts(o.items)
+		}
 		o.items = slices.Clone(items)
 	}
 }
 
 func WithPacks(packs ...*gamedata.PackPrize) WithAddArg {
 	return func(o *addArg) {
+		if o.replacedErr == nil {
+			o.replacedErr = validateParts(o.packs)
+		}
 		o.packs = slices.Clone(packs)
 	}
 }
@@ -52,6 +69,9 @@ func WithSilent(silent bool) WithAddArg {
 }
 
 func (do *StorageDomain) validateAdd(arg *addArg) error {
+	if arg.replacedErr != nil {
+		return arg.replacedErr
+	}
 	for _, batch := range arg.prizeBatches {
 		if err := do.CanAddPrizes(batch...); err != nil {
 			return err
@@ -154,17 +174,7 @@ func (do *StorageDomain) CanAddItemPrizes(items ...*gamedata.ItemPrize) (err err
 		return errors.Wrapf(zerrors.ErrEmptyPrize, "Data=ResourceItemData")
 	}
 
-	for _, item := range items {
-		if item == nil || item.Data() == nil {
-			return errors.Wrapf(zerrors.ErrGameDataNotFound, "Data=ResourceItemData")
-		}
-
-		if item.Amount() == 0 {
-			return errors.Wrapf(zerrors.ErrEmptyPrize, "Data=ResourceItemData id=%d, amount=%d", item.Data().Id(), item.Amount())
-		}
-	}
-
-	return nil
+	return validateParts(items)
 }
 
 func (do *StorageDomain) addPacks(ctx core.Context, packs ...*gamedata.PackPrize) (updateInfo *object.UpdateInfo, err error) {
@@ -197,17 +207,7 @@ func (do *StorageDomain) CanAddPackPrizes(packs ...*gamedata.PackPrize) error {
 		return errors.Wrapf(zerrors.ErrEmptyPrize, "Data=ResourcePackData")
 	}
 
-	for _, pack := range packs {
-		if pack == nil || pack.Data() == nil {
-			return errors.Wrapf(zerrors.ErrGameDataNotFound, "Data=ResourcePackData")
-		}
-
-		if pack.Amount() == 0 {
-			return errors.Wrapf(zerrors.ErrEmptyPrize, "Data=ResourcePackData id=%d, amount=%d", pack.Data().Id(), pack.Amount())
-		}
-	}
-
-	return nil
+	return validateParts(packs)
 }
 
 func (do *StorageDomain) addPrizes(ctx core.Context, prizes ...*gamedata.Prizes) (updateInfo *object.UpdateInfo, err error) {

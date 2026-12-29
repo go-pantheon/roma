@@ -69,21 +69,28 @@ func NewItemPrizes(items ...*ItemPrize) *ItemPrizes {
 	}
 }
 
+func (item *ItemPrize) Validate() error {
+	if item == nil || item.itemData == nil {
+		return zerrors.ErrGameDataNotFound
+	}
+	data := item.itemData
+	if data.ResourceItemDataGen == nil || data.ItemDataBaseGen == nil ||
+		resourceItemDatas == nil || GetResourceItemData(data.ID) != data {
+		return zerrors.ErrGameDataNotFound
+	}
+	if item.amount == 0 {
+		return zerrors.ErrEmptyPrize
+	}
+	return nil
+}
+
 func (p *ItemPrizes) validate() error {
 	if p == nil {
 		return nil
 	}
 	for _, item := range p.items {
-		if item == nil || item.itemData == nil {
-			return zerrors.ErrGameDataNotFound
-		}
-		data := item.itemData
-		if data.ResourceItemDataGen == nil || data.ItemDataBaseGen == nil ||
-			resourceItemDatas == nil || GetResourceItemData(data.ID) != data {
-			return zerrors.ErrGameDataNotFound
-		}
-		if item.amount == 0 {
-			return zerrors.ErrEmptyPrize
+		if err := item.Validate(); err != nil {
+			return err
 		}
 	}
 	return nil

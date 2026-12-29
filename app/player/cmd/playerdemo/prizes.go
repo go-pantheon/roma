@@ -86,7 +86,13 @@ func applyPrizes(ctx core.Context, out io.Writer) error {
 			return err
 		}
 	}
-	return nil
+	// A separate option must not bypass validation of the complete batch.
+	copyItem := *gamedata.GetResourceItemData(1)
+	foreign := gamedata.NewItemPrize(&copyItem, 5)
+	if err := inventory.Add(ctx, storage.WithPrizes(packOnly), storage.WithItems(foreign)); !errors.Is(err, zerrors.ErrGameDataNotFound) {
+		return errors.Join(errors.New("未拒绝非目录道具"), err)
+	}
+	return prizeBalance(ctx, 6, 4)
 }
 
 func prizeBalance(ctx core.Context, items, packs uint64) error {
