@@ -13,18 +13,18 @@
 | `roma/app/player` | `roma.player.service` | 响应正式网关的就绪探测 | MongoDB、PostgreSQL、Redis、etcd 和游戏数据表 |
 | `roma/app/room` | `roma.room.service` | 执行单键串行房间业务并维护目录 | MongoDB 副本集（`spaces` 集合与启动期 schema 校验）、Redis（房间目录）、etcd（注册与 `/pantheon/boots/...` 租约）、游戏数据表（`-gamedata`） |
 
-客户端只调用账号与房间业务。正式 Janus 的健康端点 `/readyz` 必须返回 200。网关检查自身注册以及 Player 和 Room 的探测结果，三者都有效才接受新握手。这条流程不发送 Player 登录、广播或公告请求。
+客户端只调用账号与房间业务。正式 Janus 的健康端点 `/readyz` 必须返回 200。网关检查自身注册以及 Player 和 Room 的探测结果，同时要求 Redis 发布探测有效才接受新握手。这条流程不发送 Player 登录、广播或公告请求。
 
 ## 服务端对齐条件
 
-- Janus 与 Roma 使用同一可信 etcd 集群，使用相同的 `label.profile`。当前 Janus 注册要求 `DEV`。两端的 `label.color` 与客户端 `color` 一致。分片总数 `PANTHEON_SHARDS` 必须一致，默认 1。每个 Room 实例的偏好分片 `PANTHEON_SHARD` 默认 0。
+- Janus 与 Roma 使用同一可信 etcd 集群，使用相同的 `label.profile`。Janus 的默认本地注册要求 `DEV`。两端的 `label.color` 与客户端 `color` 一致。分片总数 `PANTHEON_SHARDS` 必须一致，默认 1。每个 Room 实例的偏好分片 `PANTHEON_SHARD` 默认 0。
 - Lares `secret.yaml` 中的 `token_key` 与 Janus `secret.yaml` 中的 `account_aes_key` 一致。Lares `label.zone` 与已有账号所属区一致。
 - Janus `label.encrypted` 为 `true`。客户端 `client_key`（Ed25519 私钥 PEM）与 Janus `client_cert` 匹配。客户端 `server_cert`（X.509 证书 PEM）与 Janus `server_cert_private_key` 匹配且未过期。
 - 客户端与 Janus 节点的系统时钟偏差在 `±5` 秒内（Janus 握手时间窗）。
 
 ### 当前 Janus 服务端注册限制
 
-随包的开发服务客户端连接已部署的服务。下列条件由当前 Janus 服务端检查。只改客户端地址或颜色不能改变服务端的注册条件。
+随包的开发服务客户端连接已部署的服务。未设置 `PANTHEON_GATE_CLUSTER_ID` 时使用以下本地契约。只改客户端地址或颜色不能改变服务端的注册条件。
 
 - 网关只接受一个非空的 etcd 端点。注册时要求同一目标连接、有效租约和可确认的注册归属。
 - 服务名为 `janus.gate.interface`，版本为 `v0.0.1`。实例 ID 由 26 个大写字母 A–Z 或数字 2–7 组成。元数据恰有六项，`svc` 和 `ver` 与服务名和版本一致，`profile=DEV`、`color=local`，`node` 为 `gate-a`、`gate-b`、`gate-c` 或 `gate-d`，`pantheon.boot` 等于实例 ID。
@@ -39,7 +39,7 @@ ws://H:7002/ws
 kcp://H:7003
 ```
 
-公开目录单次登记遇到暂时连接错误，已生效的会话仍可继续操作。正式网关还会核对注册归属、Redis PING、Player 和 Room 的探测结果。整体不可用时，已连接的普通业务请求也会被拒绝。健康恢复只允许新请求，不能推定此前未确认的写入一定失败。排空或失去归属时不能靠恢复健康报告重新取得权限。
+公开目录单次登记遇到暂时连接错误，已生效的会话仍可继续操作。正式网关还会核对注册归属、Redis PING、Player 和 Room 的探测结果。仅 Redis 探测失败时暂停新握手和新绑定，原有效绑定仍可处理普通业务。整体不可用时，已连接的普通业务请求也会被拒绝。健康恢复只允许新请求，不能推定此前未确认的写入一定失败。排空或失去归属时不能靠恢复健康报告重新取得权限。
 
 ## 配置与账号准备
 
@@ -98,3 +98,18 @@ python3 roomdemo/run.py --service /path/to/service.json
 
 - **写前失败**　配置、环境变量、PEM、登录、握手或建房前 `RoomDetail` 未通过时，未发起房间写入。修正问题或更换未使用 `room_id` 后可重新运行。
 - **写后失败或未决写入**　在 `CreateRoom`、`RequestToJoinRoom` 或 `ApproveRequestToJoinRoom` 期间超时、断连、丢回复，或后续重读失败、结果不一致时，服务端可能已经写入。**禁止直接用原 `room_id` 重跑**。先用 `--inspect` 查询原房间，必要时再核对开发库 `spaces` 集合记录，确认实际状态后再人工处置。需要重新验证完整流程时，必须换用新的独占未使用 `room_id`。
+
+### 自定义网关部署
+
+解包后在空目录运行下面两条命令。第一条应显示 `gate-east-7`、`192.0.2.8:18000` 和两个地址。第二条因地址重复退出。可修改 `roomdemo/gateway.example.json` 中的节点名或端口后重试。
+
+```sh
+./roomdemo/janus-registration roomdemo/gateway.example.json 192.0.2.8 42 etcd-a:2379 etcd-b:2379
+./roomdemo/janus-registration roomdemo/gateway.example.json 192.0.2.8 42 etcd-a:2379 etcd-a:2379
+```
+
+检查器使用与服务相同的配置校验逻辑。参数依次为只含 label、server 的 Bootstrap JSON、Pod IP、预期集群 ID 和 1–16 个互不重复的 etcd 地址（小写 DNS 名或单播 IP 加端口）。只检查注册配置格式和一致性，不读取凭证、不连接网络。示例地址和 42 仅供演示。
+
+部署时在现有 Janus 配置中设置 label、server 和 `etcd.endpoints`，设置 `PANTHEON_POD_IP` 和 `PANTHEON_GATE_CLUSTER_ID`（可信运维记录的十进制正整数）。六端口必须各不相同，WS 路径为 /ws。只有 IPv4 Pod 的健康监听可绑定 0.0.0.0，实际发布 Pod IP。节点名在整个集群中唯一，原槽和待清理记录继续生效。正常退出后仍由控制器处理待清理记录，请先确认控制器支持目标节点。
+
+只适用于端点稳定的受信网络。注册前每个地址都须能查询 Status，且均属于预期集群，任一无法确认即拒绝注册。运行时不允许将地址指向其他集群。离线检查不验证实际监听、集群可达性、外部客户端适配或生产可用性。

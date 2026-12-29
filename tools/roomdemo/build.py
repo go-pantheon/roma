@@ -19,6 +19,7 @@ def build(janus, output):
         for repo, source, name in [
             (ROMA, "./app/room/cmd/roomdemo", "roma-room"),
             (janus, "./app/gate/cmd/roomdemo", "janus-room"),
+            (janus, "./app/gate/cmd/registration", "janus-registration"),
             (ROMA, "./app/player/cmd/playerdemo", "roma-player"),
             (janus, "./app/gate/cmd/playerdemo", "janus-player"),
             (ROMA, "./app/broadcaster/cmd/broadcastdemo", "roma-broadcast"),
@@ -29,7 +30,7 @@ def build(janus, output):
                  "-o", package / name, source],
                 cwd=repo, env=env, check=True,
             )
-        for name in ["run.py", "README.md", "SERVICES.md", "service.example.json"]:
+        for name in ["run.py", "README.md", "SERVICES.md", "service.example.json", "gateway.example.json"]:
             shutil.copyfile(HERE / name, package / name)
         catalog = package / "catalog"
         catalog.mkdir()

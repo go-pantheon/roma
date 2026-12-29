@@ -17,6 +17,15 @@ def check(package):
                                   stdin=subprocess.DEVNULL, capture_output=True,
                                   encoding="utf-8", timeout=120)
 
+        config = [package / "janus-registration", package / "gateway.example.json", "192.0.2.8", "42"]
+        ep = "etcd-a:2379"
+        result = invoke(*config, ep, "etcd-b:2379")
+        if result.returncode or "健康端点 192.0.2.8:18000 · etcd 地址 2 个" not in result.stdout:
+            raise RuntimeError(f"custom gateway registration: {result}")
+        bad = invoke(*config, ep, ep)
+        if bad.returncode != 1 or bad.stdout or not bad.stderr:
+            raise RuntimeError(f"duplicate registry accepted: {bad}")
+        print("custom gateway config OK, duplicate registry rejected")
         launcher = [sys.executable, "-I", package / "run.py"]
         example = package / "service.example.json"
         for mode in ("--service", "--inspect"):

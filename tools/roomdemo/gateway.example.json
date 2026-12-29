@@ -1,0 +1,18 @@
+{
+  "label": {
+    "service": "janus.gate.interface",
+    "profile": "STAGING",
+    "color": "blue",
+    "node": "gate-east-7",
+    "version": "v1.2.3",
+    "encrypted": true
+  },
+  "server": {
+    "health": "0.0.0.0:18000",
+    "http": {"addr": "192.0.2.8:18100"},
+    "grpc": {"addr": "192.0.2.8:19100"},
+    "tcp": {"addr": "192.0.2.8:17001"},
+    "ws": {"addr": "192.0.2.8:17002", "path": "/ws"},
+    "kcp": {"addr": "192.0.2.8:17003"}
+  }
+}
