@@ -167,7 +167,7 @@ func drawPackPrizes(packData *gamedata.ResourcePackData, count uint64, observe b
 			d := item.Data()
 			id, maxAmt := d.Id(), d.Max()
 			if item.Amount() > maxAmt-totals[id] {
-				return nil, nil, errors.Errorf("storage item %d prize exceeds max %d", id, maxAmt)
+				return nil, nil, errors.Wrapf(zerrors.ErrStorageItemCapacity, "storage item %d prize exceeds max %d", id, maxAmt)
 			}
 
 			totals[id] += item.Amount()

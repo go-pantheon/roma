@@ -170,6 +170,7 @@ func TestUsePackRejectsOverflowWithoutCapping(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Error(t, useErr)
+		require.ErrorIs(t, useErr, zerrors.ErrStorageItemCapacity)
 		require.Nil(t, prizes)
 		require.False(t, dirty)
 		require.False(t, immediate)
@@ -333,6 +334,7 @@ func TestUsePackValidationBoundariesAndNoExtraRecover(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Error(t, useErr)
+		require.ErrorIs(t, useErr, zerrors.ErrStorageItemCapacity)
 		require.False(t, dirty)
 		require.Equal(t, int64(1), row.raw.Lookup("version").Int64())
 
@@ -388,6 +390,7 @@ func TestUsePackRejectsMisalignedGroupsBeforeDebit(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Error(t, drawErr)
+	require.NotErrorIs(t, drawErr, zerrors.ErrStorageItemCapacity)
 	require.False(t, opened)
 	require.False(t, dirty)
 	items, packs := snapshotStorage(t, m)
