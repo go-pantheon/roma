@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -232,6 +233,89 @@ func TestSettlePaymentDeliverySameTxCommitRollbackAndScope(t *testing.T) {
 	var outboxDelivered int
 	require.NoError(t, db.QueryRowContext(ctx, "SELECT count(*) FROM settlement_outbox WHERE delivered").Scan(&outboxDelivered))
 	require.Zero(t, outboxDelivered)
+}
+
+func TestSettleInvalidPrizeFreezesAndCommitsWithoutRollback(t *testing.T) {
+	t.Parallel()
+
+	db := localSettleDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	scope, err := settlement.DeliveryScope("prod", "blue", "player")
+	require.NoError(t, err)
+	require.NoError(t, pkg.EnsureOrders(db))
+	require.NoError(t, settlement.Init(ctx, db, scope))
+
+	payOn := payments{db: db, scope: scope, deliver: true}
+
+	cases := []struct {
+		name     string
+		uid      int64
+		transID  string
+		prize    map[int64]uint64
+		wantJSON string
+	}{
+		{
+			name:     "combo with zero qty",
+			uid:      501,
+			transID:  "tx-bad-zero",
+			prize:    map[int64]uint64{1: 1000, 2: 0},
+			wantJSON: `{"1":1000,"2":0}`,
+		},
+		{
+			name:     "overflow max int64",
+			uid:      502,
+			transID:  "tx-bad-overflow",
+			prize:    map[int64]uint64{1: uint64(math.MaxInt64) + 1},
+			wantJSON: `{"1":9223372036854775808}`,
+		},
+		{
+			name:     "empty prize",
+			uid:      503,
+			transID:  "tx-bad-empty",
+			prize:    map[int64]uint64{},
+			wantJSON: `{}`,
+		},
+	}
+
+	store, err := settlement.OpenDelivery(ctx, db, scope)
+	require.NoError(t, err)
+
+	for _, tc := range cases {
+		_, err = payOn.change(ctx, intent{orderKey{UID: tc.uid, Store: "GooglePlay", Transaction: tc.transID}, 1}, false)
+		require.NoError(t, err, tc.name)
+		ord := verifiedOrder(pkg.StoreGoogle, tc.transID, tc.uid, 1, 99, tc.prize)
+		require.NoError(t, payOn.InsertIfAbsent(ctx, ord), tc.name)
+		// Replay stays idempotent.
+		require.NoError(t, payOn.InsertIfAbsent(ctx, ord), tc.name)
+
+		var intentState, deliveryState, storedPrize string
+		var orderCount, outboxCount, deliveryCount int
+		require.NoError(t, db.QueryRowContext(ctx, `SELECT
+ (SELECT state FROM payment_intents WHERE trans_id=$1),
+ (SELECT count(*) FROM orders WHERE trans_id=$1),
+ (SELECT count(*) FROM settlement_outbox WHERE business_id=$1),
+ (SELECT count(*) FROM payment_deliveries WHERE trans_id=$1),
+ (SELECT state FROM payment_deliveries WHERE trans_id=$1),
+ (SELECT prize::text FROM payment_deliveries WHERE trans_id=$1)`, tc.transID).Scan(
+			&intentState, &orderCount, &outboxCount, &deliveryCount, &deliveryState, &storedPrize,
+		), tc.name)
+		require.Equal(t, settlement.Settled, intentState, tc.name)
+		require.Equal(t, []int{1, 1, 1}, []int{orderCount, outboxCount, deliveryCount}, tc.name)
+		require.Equal(t, "pending", deliveryState, tc.name)
+		require.JSONEq(t, tc.wantJSON, storedPrize, tc.name)
+
+		// Settle a later valid order for the same UID; delivery must remain blocked on the invalid head order.
+		laterID := tc.transID + "-valid"
+		_, err = payOn.change(ctx, intent{orderKey{UID: tc.uid, Store: "GooglePlay", Transaction: laterID}, 2}, false)
+		require.NoError(t, err, tc.name)
+		require.NoError(t, payOn.InsertIfAbsent(ctx, verifiedOrder(pkg.StoreGoogle, laterID, tc.uid, 2, 999, map[int64]uint64{1: 12000})), tc.name)
+
+		next, err := store.NextPending(ctx, tc.uid)
+		require.ErrorIs(t, err, settlement.ErrInvalid, tc.name)
+		require.Nil(t, next, tc.name)
+	}
 }
 
 //nolint:paralleltest // Exercises process-level PANTHEON_PAYMENT_DELIVERY lookup via execute.

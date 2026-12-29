@@ -16,17 +16,15 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/go-pantheon/fabrica-util/data/db/pg"
 	"github.com/jackc/pgx/v5"
 )
 
 const (
-	DeliveryEnv      = "PANTHEON_PAYMENT_DELIVERY"
-	deliveryPending  = "pending"
-	deliveryDone     = "delivered"
-	ackRecheckBudget = 2 * time.Second
+	DeliveryEnv     = "PANTHEON_PAYMENT_DELIVERY"
+	deliveryPending = "pending"
+	deliveryDone    = "delivered"
 )
 
 type Delivery struct {
@@ -41,17 +39,14 @@ type Delivery struct {
 }
 
 func (d Delivery) Valid() bool {
-	return d.Seq > 0 && d.validContent()
+	return d.Seq > 0 && d.validFrozen() && validPrize(d.Prize)
 }
 
-func (d Delivery) validContent() bool {
+func (d Delivery) validFrozen() bool {
 	if !nonEmptyTrimmed(d.Scope) || !nonEmptyTrimmed(d.Store) || strings.TrimSpace(d.TransID) == "" {
 		return false
 	}
-	if d.UID <= 0 || d.Product <= 0 || d.Cents <= 0 {
-		return false
-	}
-	return validPrize(d.Prize)
+	return d.UID > 0 && d.Product > 0 && d.Cents > 0
 }
 
 type DeliveryProof struct {
@@ -125,10 +120,7 @@ func canonicalPrizeEntries(prize map[int64]uint64) []canonicalPrizeItem {
 	return entries
 }
 
-func encodePrize(prize map[int64]uint64) ([]byte, error) {
-	if !validPrize(prize) {
-		return nil, ErrInvalid
-	}
+func encodeRawPrize(prize map[int64]uint64) []byte {
 	entries := canonicalPrizeEntries(prize)
 	var buf bytes.Buffer
 	buf.WriteByte('{')
@@ -142,10 +134,17 @@ func encodePrize(prize map[int64]uint64) ([]byte, error) {
 		buf.WriteString(strconv.FormatUint(item.Count, 10))
 	}
 	buf.WriteByte('}')
-	return buf.Bytes(), nil
+	return buf.Bytes()
 }
 
-func decodePrize(raw []byte) (map[int64]uint64, error) {
+func encodePrize(prize map[int64]uint64) ([]byte, error) {
+	if !validPrize(prize) {
+		return nil, ErrInvalid
+	}
+	return encodeRawPrize(prize), nil
+}
+
+func decodeRawPrize(raw []byte) (map[int64]uint64, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 
@@ -169,7 +168,7 @@ func decodePrize(raw []byte) (map[int64]uint64, error) {
 			return nil, ErrConflict
 		}
 		id, err := strconv.ParseInt(keyStr, 10, 64)
-		if err != nil || id <= 0 || strconv.FormatInt(id, 10) != keyStr {
+		if err != nil || strconv.FormatInt(id, 10) != keyStr {
 			return nil, ErrConflict
 		}
 		if _, exists := out[id]; exists {
@@ -185,7 +184,7 @@ func decodePrize(raw []byte) (map[int64]uint64, error) {
 			return nil, ErrConflict
 		}
 		count, err := strconv.ParseUint(num.String(), 10, 64)
-		if err != nil || count == 0 || count > math.MaxInt64 || strconv.FormatUint(count, 10) != num.String() {
+		if err != nil || strconv.FormatUint(count, 10) != num.String() {
 			return nil, ErrConflict
 		}
 		out[id] = count
@@ -201,7 +200,15 @@ func decodePrize(raw []byte) (map[int64]uint64, error) {
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, ErrConflict
 	}
-	if len(out) == 0 {
+	return out, nil
+}
+
+func decodePrize(raw []byte) (map[int64]uint64, error) {
+	out, err := decodeRawPrize(raw)
+	if err != nil {
+		return nil, err
+	}
+	if !validPrize(out) {
 		return nil, ErrConflict
 	}
 	return out, nil
@@ -232,13 +239,10 @@ func deliveryDigest(d Delivery) string {
 // EnqueueDeliveryTx appends one frozen payment delivery inside the caller's
 // settlement transaction while verifying the persisted settlement scope.
 func EnqueueDeliveryTx(ctx context.Context, tx pgx.Tx, d Delivery) error {
-	if tx == nil || !d.validContent() || d.Seq != 0 {
+	if tx == nil || !d.validFrozen() || d.Seq != 0 {
 		return ErrInvalid
 	}
-	prizeJSON, err := encodePrize(d.Prize)
-	if err != nil {
-		return err
-	}
+	prizeJSON := encodeRawPrize(d.Prize)
 	tag, err := tx.Exec(ctx, `INSERT INTO payment_deliveries(scope,store,trans_id,uid,product,cents,prize,digest)
  SELECT s.scope,$2,$3,$4,$5,$6,$7::jsonb,$8
  FROM settlement_scope s
@@ -446,7 +450,7 @@ WHERE sc.singleton`, s.scope, uid).Scan(
 	if rowScope == nil || store == nil || transID == nil || rowUID == nil || product == nil || cents == nil || digest == nil {
 		return nil, ErrConflict
 	}
-	prize, err := decodePrize(prizeRaw)
+	prize, err := decodeRawPrize(prizeRaw)
 	if err != nil {
 		return nil, err
 	}
@@ -460,8 +464,11 @@ WHERE sc.singleton`, s.scope, uid).Scan(
 		Cents:   *cents,
 		Prize:   prize,
 	}
-	if !d.Valid() || d.Scope != s.scope || d.UID != uid || *digest != deliveryDigest(d) {
+	if d.Seq <= 0 || !d.validFrozen() || d.Scope != s.scope || d.UID != uid || *digest != deliveryDigest(d) {
 		return nil, ErrConflict
+	}
+	if !d.Valid() {
+		return nil, ErrInvalid
 	}
 	return &d, nil
 }
@@ -572,10 +579,13 @@ func (s *pgDeliveryStore) Ack(ctx context.Context, proof DeliveryProof) error {
 	if err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	tag, err := s.db.ExecContext(ctx, `UPDATE payment_deliveries
 SET state='delivered',
-    delivered_at=now(),
+    delivered_at=CASE WHEN state='pending' THEN now() ELSE delivered_at END,
     proof_version=$9,
     proof_epoch=$10,
     proof_boot_id=$11,
@@ -583,8 +593,17 @@ SET state='delivered',
 WHERE scope=$1 AND store=$2 AND trans_id=$3
   AND uid=$4 AND seq=$5 AND product=$6 AND cents=$7
   AND digest=$8 AND prize=$13::jsonb
-  AND state='pending'
-  AND EXISTS(SELECT 1 FROM settlement_scope sc WHERE sc.singleton AND sc.scope=$1)`,
+  AND EXISTS(SELECT 1 FROM settlement_scope sc WHERE sc.singleton AND sc.scope=$1)
+  AND (
+    state='pending'
+    OR (
+      state='delivered'
+      AND proof_version=$9
+      AND proof_epoch=$10
+      AND proof_boot_id=$11
+      AND proof_activation_id=$12
+    )
+  )`,
 		proof.Order.Scope, proof.Order.Store, proof.Order.TransID,
 		proof.Order.UID, proof.Order.Seq, proof.Order.Product, proof.Order.Cents,
 		deliveryDigest(proof.Order),
@@ -592,31 +611,14 @@ WHERE scope=$1 AND store=$2 AND trans_id=$3
 		prizeJSON,
 	)
 	if err != nil {
-		check, cancel := context.WithTimeout(context.WithoutCancel(ctx), ackRecheckBudget)
-		defer cancel()
-		stored, readErr := s.Get(check, proof.Order)
-		if readErr == nil && stored != nil && reflect.DeepEqual(*stored, proof) {
-			return nil
-		}
-		if readErr == nil && stored != nil {
-			return ErrConflict
-		}
-		return errors.Join(err, readErr)
+		return err
 	}
-	affected, affErr := tag.RowsAffected()
-	if affErr == nil && affected == 1 {
+	affected, err := tag.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 1 {
 		return nil
-	}
-
-	stored, readErr := s.Get(ctx, proof.Order)
-	if readErr != nil {
-		return errors.Join(affErr, readErr)
-	}
-	if stored != nil && reflect.DeepEqual(*stored, proof) {
-		return nil
-	}
-	if affErr != nil {
-		return affErr
 	}
 	return ErrConflict
 }

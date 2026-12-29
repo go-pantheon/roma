@@ -124,6 +124,47 @@ func TestDeliveryScopeAndPrizeCodec(t *testing.T) {
 		_, err := decodePrize([]byte(bad))
 		require.ErrorIs(t, err, ErrConflict, bad)
 	}
+
+	// Raw frozen prize codec preserves verified order payloads that are not deliverable
+	// (empty, zero qty, > math.MaxInt64, non-positive item IDs) while still rejecting malformed JSON.
+	for name, tc := range map[string]struct {
+		prize map[int64]uint64
+		want  string
+	}{
+		"empty":        {prize: map[int64]uint64{}, want: `{}`},
+		"zero qty":     {prize: map[int64]uint64{2: 0, 1: 1000}, want: `{"1":1000,"2":0}`},
+		"overflow qty": {prize: map[int64]uint64{1: uint64(math.MaxInt64) + 1}, want: `{"1":9223372036854775808}`},
+		"max uint64":   {prize: map[int64]uint64{1: math.MaxUint64}, want: `{"1":18446744073709551615}`},
+		"non-pos id":   {prize: map[int64]uint64{-1: 5, 0: 2}, want: `{"-1":5,"0":2}`},
+	} {
+		encoded := encodeRawPrize(tc.prize)
+		require.Equal(t, tc.want, string(encoded), name)
+		decodedRaw, err := decodeRawPrize(encoded)
+		require.NoError(t, err, name)
+		require.Equal(t, tc.prize, decodedRaw, name)
+
+		d := sampleDelivery()
+		d.Prize = tc.prize
+		require.True(t, d.validFrozen(), name)
+		require.False(t, d.Valid(), name)
+	}
+
+	// Nil and empty prize map encode and hash identically.
+	nilOrder := sampleDelivery()
+	nilOrder.Prize = nil
+	emptyOrder := sampleDelivery()
+	emptyOrder.Prize = map[int64]uint64{}
+	require.Equal(t, encodeRawPrize(nilOrder.Prize), encodeRawPrize(emptyOrder.Prize))
+	require.Equal(t, deliveryDigest(nilOrder), deliveryDigest(emptyOrder))
+
+	for _, malformed := range []string{
+		``, `null`, `[]`, `{"01":1}`, `{"-0":1}`, `{"+1":1}`,
+		`{"1":-5}`, `{"1":1.5}`, `{"1":"10"}`, `{"1":18446744073709551616}`,
+		`{"1":1,"1":2}`, `{"1":1}{}`,
+	} {
+		_, err := decodeRawPrize([]byte(malformed))
+		require.ErrorIs(t, err, ErrConflict, malformed)
+	}
 }
 
 //nolint:paralleltest // Exercises process-level PANTHEON_PAYMENT_DELIVERY lookup.

@@ -5,7 +5,9 @@ package settlement
 import (
 	"context"
 	"maps"
+	"math"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,6 +18,32 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
+
+type sqlRecorder struct {
+	mu   sync.Mutex
+	sqls []string
+}
+
+func (r *sqlRecorder) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	r.mu.Lock()
+	r.sqls = append(r.sqls, strings.TrimSpace(data.SQL))
+	r.mu.Unlock()
+	return ctx
+}
+
+func (r *sqlRecorder) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func (r *sqlRecorder) reset() {
+	r.mu.Lock()
+	r.sqls = nil
+	r.mu.Unlock()
+}
+
+func (r *sqlRecorder) snapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.sqls...)
+}
 
 func setupDeliveryDB(t *testing.T, scope string) (*pg.DB, DeliveryStore) {
 	t.Helper()
@@ -205,15 +233,189 @@ func TestDeliveryAckUnknownReplyAndConcurrency(t *testing.T) {
 		}
 	}
 
-	// Simulate unknown write outcome (canceled caller ctx) after commit:
-	// Ack re-reads PG and confirms identical proof idempotently, while rejecting conflict.
-	canceled, stop := context.WithCancel(ctx)
-	stop()
-	require.NoError(t, store.Ack(canceled, *stored))
+	// Attach a traced pool to prove Ack executes at most one single bounded UPDATE
+	// (never a hidden second SELECT or context.WithoutCancel) across all paths.
+	rec := &sqlRecorder{}
+	cfg := db.GetPool().Config().Copy()
+	cfg.ConnConfig.Tracer = rec
+	tracedPool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(tracedPool.Close)
+	tracedStore, err := OpenDelivery(ctx, pg.NewDB(tracedPool), scope)
+	require.NoError(t, err)
 
+	var deliveredAtBefore time.Time
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT delivered_at FROM payment_deliveries WHERE trans_id='tx-race'").Scan(&deliveredAtBefore))
+
+	// Idempotent re-ack uses a single UPDATE and preserves delivered_at unchanged.
+	rec.reset()
+	require.NoError(t, tracedStore.Ack(ctx, *stored))
+	stmts := rec.snapshot()
+	require.Len(t, stmts, 1)
+	require.True(t, strings.HasPrefix(stmts[0], "UPDATE payment_deliveries"))
+
+	var deliveredAtAfter time.Time
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT delivered_at FROM payment_deliveries WHERE trans_id='tx-race'").Scan(&deliveredAtAfter))
+	require.True(t, deliveredAtBefore.Equal(deliveredAtAfter))
+
+	// Conflicting re-ack uses a single UPDATE (no fallback SELECT) and returns ErrConflict.
 	other := *stored
 	other.Version++
-	require.ErrorIs(t, store.Ack(canceled, other), ErrConflict)
+	rec.reset()
+	require.ErrorIs(t, tracedStore.Ack(ctx, other), ErrConflict)
+	stmts = rec.snapshot()
+	require.Len(t, stmts, 1)
+	require.True(t, strings.HasPrefix(stmts[0], "UPDATE payment_deliveries"))
+
+	// Canceled caller ctx returns context.Canceled immediately without WithoutCancel or SELECT.
+	canceled, stop := context.WithCancel(ctx)
+	stop()
+	rec.reset()
+	require.ErrorIs(t, tracedStore.Ack(canceled, *stored), context.Canceled)
+	require.Empty(t, rec.snapshot())
+	require.ErrorIs(t, tracedStore.Ack(canceled, other), context.Canceled)
+	require.Empty(t, rec.snapshot())
+
+	// Mid-flight unknown outcome (row locked until caller deadline expires):
+	// Ack fails with context.DeadlineExceeded after the single UPDATE and issues ZERO follow-up SELECTs.
+	enqueueOrder(t, ctx, db, Delivery{
+		Scope: scope, Store: "GooglePlay", TransID: "tx-timeout", UID: 78,
+		Product: 1, Cents: 99, Prize: map[int64]uint64{1: 1000},
+	})
+	pendingTimeout, err := store.NextPending(ctx, 78)
+	require.NoError(t, err)
+	require.NotNil(t, pendingTimeout)
+
+	lockTx, err := db.GetPool().Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = lockTx.Rollback(ctx) }()
+	var lockedSeq int64
+	require.NoError(t, lockTx.QueryRow(ctx, "SELECT seq FROM payment_deliveries WHERE trans_id='tx-timeout' FOR UPDATE").Scan(&lockedSeq))
+
+	timeoutProof := DeliveryProof{Order: *pendingTimeout, Version: 1, Epoch: 1, BootID: "boot-t", ActivationID: "act-t"}
+	shortCtx, shortCancel := context.WithTimeout(ctx, 120*time.Millisecond)
+	defer shortCancel()
+	rec.reset()
+	err = tracedStore.Ack(shortCtx, timeoutProof)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	stmts = rec.snapshot()
+	require.Len(t, stmts, 1)
+	require.True(t, strings.HasPrefix(stmts[0], "UPDATE payment_deliveries"))
+
+	require.NoError(t, lockTx.Rollback(ctx))
+
+	// Explicit caller recovery after checking authority: Get observes pending, Ack succeeds cleanly.
+	gotAfterTimeout, err := tracedStore.Get(ctx, *pendingTimeout)
+	require.NoError(t, err)
+	require.Nil(t, gotAfterTimeout)
+	require.NoError(t, tracedStore.Ack(ctx, timeoutProof))
+	gotConfirmed, err := tracedStore.Get(ctx, *pendingTimeout)
+	require.NoError(t, err)
+	require.Equal(t, timeoutProof, *gotConfirmed)
+}
+
+func TestDeliveryInvalidPrizeBlocksHeadWithoutSkipping(t *testing.T) {
+	t.Parallel()
+
+	scope, err := DeliveryScope("prod", "invalid-prize", "player_db")
+	require.NoError(t, err)
+	db, store := setupDeliveryDB(t, scope)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	cases := []struct {
+		name     string
+		uid      int64
+		transID  string
+		prize    map[int64]uint64
+		wantJSON string
+	}{
+		{
+			name:     "combo with zero qty",
+			uid:      301,
+			transID:  "tx-zero",
+			prize:    map[int64]uint64{1: 1000, 2: 0},
+			wantJSON: `{"1": 1000, "2": 0}`,
+		},
+		{
+			name:     "overflow max int64",
+			uid:      302,
+			transID:  "tx-overflow",
+			prize:    map[int64]uint64{1: uint64(math.MaxInt64) + 1},
+			wantJSON: `{"1": 9223372036854775808}`,
+		},
+		{
+			name:     "empty prize",
+			uid:      303,
+			transID:  "tx-empty",
+			prize:    map[int64]uint64{},
+			wantJSON: `{}`,
+		},
+		{
+			name:     "non-positive item id",
+			uid:      304,
+			transID:  "tx-neg-id",
+			prize:    map[int64]uint64{-1: 10},
+			wantJSON: `{"-1": 10}`,
+		},
+	}
+
+	for _, tc := range cases {
+		badOrder := Delivery{
+			Scope: scope, Store: "GooglePlay", TransID: tc.transID, UID: tc.uid,
+			Product: 1, Cents: 99, Prize: tc.prize,
+		}
+		goodLater := Delivery{
+			Scope: scope, Store: "GooglePlay", TransID: tc.transID + "-later", UID: tc.uid,
+			Product: 2, Cents: 999, Prize: map[int64]uint64{1: 12000},
+		}
+
+		// Freezing invalid-prize verified orders succeeds without rolling back.
+		enqueueOrder(t, ctx, db, badOrder)
+		enqueueOrder(t, ctx, db, goodLater)
+
+		var seq int64
+		var state, storedPrize string
+		require.NoError(t, db.QueryRowContext(ctx,
+			"SELECT seq, state, prize::text FROM payment_deliveries WHERE scope=$1 AND trans_id=$2",
+			scope, tc.transID).Scan(&seq, &state, &storedPrize), tc.name)
+		require.Positive(t, seq, tc.name)
+		require.Equal(t, deliveryPending, state, tc.name)
+		require.JSONEq(t, tc.wantJSON, storedPrize, tc.name)
+
+		// NextPending blocks at the invalid head order with explicit ErrInvalid and does NOT skip to goodLater.
+		next, err := store.NextPending(ctx, tc.uid)
+		require.ErrorIs(t, err, ErrInvalid, tc.name)
+		require.Nil(t, next, tc.name)
+
+		// Delivery.Valid, DeliveryProof.Valid, Get, and Ack all strictly reject the invalid order.
+		badWithSeq := badOrder
+		badWithSeq.Seq = seq
+		require.False(t, badWithSeq.Valid(), tc.name)
+		badProof := DeliveryProof{Order: badWithSeq, Version: 1, Epoch: 1, BootID: "b1", ActivationID: "a1"}
+		require.False(t, badProof.Valid(), tc.name)
+
+		_, err = store.Get(ctx, badWithSeq)
+		require.ErrorIs(t, err, ErrInvalid, tc.name)
+		require.ErrorIs(t, store.Ack(ctx, badProof), ErrInvalid, tc.name)
+	}
+
+	// Another UID's valid order is unaffected and delivered normally.
+	enqueueOrder(t, ctx, db, Delivery{
+		Scope: scope, Store: "GooglePlay", TransID: "tx-other-ok", UID: 400,
+		Product: 1, Cents: 99, Prize: map[int64]uint64{1: 1000},
+	})
+	otherNext, err := store.NextPending(ctx, 400)
+	require.NoError(t, err)
+	require.NotNil(t, otherNext)
+	require.Equal(t, "tx-other-ok", otherNext.TransID)
+
+	// Tampered prize digest is still reported as ErrConflict (distinct from frozen invalid prize ErrInvalid).
+	_, err = db.ExecContext(ctx, "UPDATE payment_deliveries SET prize='{\"1\":0}'::jsonb WHERE scope=$1 AND trans_id='tx-other-ok'", scope)
+	require.NoError(t, err)
+	_, err = store.NextPending(ctx, 400)
+	require.ErrorIs(t, err, ErrConflict)
 }
 
 func TestOpenDeliverySchemaAndPrivilegeChecks(t *testing.T) {
