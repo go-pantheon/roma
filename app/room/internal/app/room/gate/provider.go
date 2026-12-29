@@ -3,7 +3,6 @@ package gate
 import (
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/biz"
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/data"
-	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/registry"
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/service"
 	"github.com/google/wire"
 )
@@ -11,6 +10,5 @@ import (
 var ProviderSet = wire.NewSet(
 	biz.ProviderSet,
 	service.ProviderSet,
-	registry.ProviderSet,
 	data.ProviderSet,
 )

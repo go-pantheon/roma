@@ -20,7 +20,7 @@ import (
 
 func NewHTTPServer(
 	c *conf.Server, logger *slog.Logger, filter *filter.HttpFilter,
-	svcRg *registry.ServiceRegistrars, gateRg *registry.GateRegistrars, adminRg *registry.AdminRegistrars, gate *admission.Gate,
+	svcRg *registry.ServiceRegistrars, adminRg *registry.AdminRegistrars, gate *admission.Gate,
 ) *http.Server {
 	var opts = []http.ServerOption{
 		protohttp.JSON,
@@ -50,10 +50,6 @@ func NewHTTPServer(
 	}
 
 	svr := http.NewServer(opts...)
-
-	for _, r := range gateRg.Rgs {
-		r.HttpRegister(svr)
-	}
 
 	for _, r := range svcRg.Rgs {
 		r.HttpRegister(svr)

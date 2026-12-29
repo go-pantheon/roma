@@ -12,11 +12,10 @@ import (
 	biz2 "github.com/go-pantheon/roma/app/room/internal/app/room/admin/biz"
 	data3 "github.com/go-pantheon/roma/app/room/internal/app/room/admin/data"
 	"github.com/go-pantheon/roma/app/room/internal/app/room/admin/domain"
-	registry4 "github.com/go-pantheon/roma/app/room/internal/app/room/admin/registry"
+	registry3 "github.com/go-pantheon/roma/app/room/internal/app/room/admin/registry"
 	service4 "github.com/go-pantheon/roma/app/room/internal/app/room/admin/service"
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/biz"
 	data2 "github.com/go-pantheon/roma/app/room/internal/app/room/gate/data"
-	registry3 "github.com/go-pantheon/roma/app/room/internal/app/room/gate/registry"
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/service"
 	"github.com/go-pantheon/roma/app/room/internal/conf"
 	"github.com/go-pantheon/roma/app/room/internal/data"
@@ -80,16 +79,14 @@ func initApp(confServer *conf.Server, label *conf.Label, confRegistry *conf.Regi
 	tunnelServiceServer := service3.NewTunnelService(logger, roomServices, roomUseCase)
 	intraRegistrar := registry2.NewIntraRegistrar(tunnelServiceServer)
 	serviceRegistrars := registry.NewServiceRegistrars(servicelessUseCase, intraRegistrar)
-	roomRegistrar := registry3.NewRoomRegistrar(roomServiceServer)
-	gateRegistrars := registry.NewGateRegistrars(roomRegistrar)
 	roomRepo := data3.NewRoomMongoRepo(database)
 	roomDomain := domain.NewRoomDomain(roomRepo, logger)
 	bizRoomUseCase := biz2.NewRoomUseCase(roomDomain, logger)
 	roomAdminServer := service4.NewRoomAdmin(logger, bizRoomUseCase)
-	registryRoomRegistrar := registry4.NewRoomRegistrar(roomAdminServer)
-	adminRegistrars := registry.NewAdminRegistrars(registryRoomRegistrar)
+	roomRegistrar := registry3.NewRoomRegistrar(roomAdminServer)
+	adminRegistrars := registry.NewAdminRegistrars(roomRegistrar)
 	gate := admission.New(node)
-	httpServer := server.NewHTTPServer(confServer, logger, httpFilter, serviceRegistrars, gateRegistrars, adminRegistrars, gate)
+	httpServer := server.NewHTTPServer(confServer, logger, httpFilter, serviceRegistrars, adminRegistrars, gate)
 	grpcFilter := filter.NewGrpcFilter()
 	grpcServer := server.NewGRPCServer(confServer, logger, grpcFilter, serviceRegistrars, adminRegistrars, node, gate)
 	registrar, cleanup6, err := admission.NewRegistrar(client, gate, probe)

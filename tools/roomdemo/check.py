@@ -123,7 +123,8 @@ def check(package):
             if result.stdout.count("连续心跳成功（2 次）") != 2:
                 raise RuntimeError(f"heartbeat before or after reload missing: {result}")
             for marker in ("初建英雄 1", "重载英雄 1", "礼包 1 容量不足", "礼包 1 开包成功",
-                           "英雄 2 已解锁", "开包重载一致", "初始道具 3 余额 10", "超差拒绝后正常心跳成功", "重载昵称 Nova17",
+                           "英雄 2 已解锁", "开包重载一致", "审批后本人 17，成员 82",
+                           "重连后本人 17，成员 82", "房间 72 已保存", "初始道具 3 余额 10", "超差拒绝后正常心跳成功", "重载昵称 Nova17",
                            "重载后核对偏移 +30 分钟", "调时归零", "两次登录均已保存并释放"):
                 if marker not in result.stdout:
                     raise RuntimeError(f"missing player journey step {marker}: {result}")
