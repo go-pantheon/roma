@@ -5,5 +5,5 @@ import (
 )
 
 var ProviderSet = wire.NewSet(
-	NewServicelessUseCase, NewAdminRegistrars, NewServiceRegistrars, NewGateRegistrars,
+	NewServicelessUseCase, NewAdminRegistrars, NewServiceRegistrars,
 )

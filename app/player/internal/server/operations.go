@@ -1,7 +1,6 @@
 package server
 
 import (
-	climsg "github.com/go-pantheon/roma/gen/api/client/message"
 	gamedatav1 "github.com/go-pantheon/roma/gen/api/server/player/admin/gamedata/v1"
 	rechargev1 "github.com/go-pantheon/roma/gen/api/server/player/admin/recharge/v1"
 	storagev1 "github.com/go-pantheon/roma/gen/api/server/player/admin/storage/v1"
@@ -27,12 +26,4 @@ var playerHTTPOperations = serverlog.AllowOperations(
 	rechargev1.OperationRechargeAdminGetOrderList,
 	rechargev1.OperationRechargeAdminGetOrderById,
 	rechargev1.OperationRechargeAdminUpdateOrderAckStateById,
-	climsg.OperationUserServiceLogin,
-	climsg.OperationUserServiceUpdateName,
-	climsg.OperationUserServiceSetGender,
-	climsg.OperationDevServiceDevList,
-	climsg.OperationDevServiceDevExecute,
-	climsg.OperationSystemServiceHeartbeat,
-	climsg.OperationStorageServiceUsePack,
-	climsg.OperationHeroServiceHeroLevelUpgrade,
 )

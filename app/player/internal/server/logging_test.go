@@ -178,8 +178,7 @@ func TestPlayerServerSanitizedRequestAndRecoveryLogs(t *testing.T) {
 
 	hs := NewHTTPServer(
 		&conf.Server{Http: &conf.Server_HTTP{}},
-		httpLogger, filter.NewHttpFilter(nil),
-		&registry.ServiceRegistrars{}, &registry.GateRegistrars{}, admins, gate,
+		httpLogger, filter.NewHttpFilter(), admins, gate,
 	)
 	gs := NewGRPCServer(
 		&conf.Server{Grpc: &conf.Server_GRPC{}},

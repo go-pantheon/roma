@@ -9,54 +9,49 @@ package main
 import (
 	"github.com/go-kratos/kratos/v3"
 	"github.com/go-pantheon/fabrica-net/http/health"
-	"github.com/go-pantheon/roma/app/player/internal/app/dev/gate/biz"
+	biz4 "github.com/go-pantheon/roma/app/player/internal/app/dev/gate/biz"
 	"github.com/go-pantheon/roma/app/player/internal/app/dev/gate/cmds/cmdregistrar"
 	"github.com/go-pantheon/roma/app/player/internal/app/dev/gate/cmds/storage"
 	"github.com/go-pantheon/roma/app/player/internal/app/dev/gate/cmds/system"
 	"github.com/go-pantheon/roma/app/player/internal/app/dev/gate/cmds/user"
-	registry4 "github.com/go-pantheon/roma/app/player/internal/app/dev/gate/registry"
-	"github.com/go-pantheon/roma/app/player/internal/app/dev/gate/service"
-	biz7 "github.com/go-pantheon/roma/app/player/internal/app/gamedata/admin/biz"
-	registry9 "github.com/go-pantheon/roma/app/player/internal/app/gamedata/admin/registry"
-	service9 "github.com/go-pantheon/roma/app/player/internal/app/gamedata/admin/service"
-	biz2 "github.com/go-pantheon/roma/app/player/internal/app/hero/gate/biz"
-	domain3 "github.com/go-pantheon/roma/app/player/internal/app/hero/gate/domain"
-	registry7 "github.com/go-pantheon/roma/app/player/internal/app/hero/gate/registry"
-	service2 "github.com/go-pantheon/roma/app/player/internal/app/hero/gate/service"
-	domain4 "github.com/go-pantheon/roma/app/player/internal/app/plunder/gate/domain"
-	biz8 "github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/biz"
+	service5 "github.com/go-pantheon/roma/app/player/internal/app/dev/gate/service"
+	biz2 "github.com/go-pantheon/roma/app/player/internal/app/gamedata/admin/biz"
+	registry2 "github.com/go-pantheon/roma/app/player/internal/app/gamedata/admin/registry"
+	service2 "github.com/go-pantheon/roma/app/player/internal/app/gamedata/admin/service"
+	biz5 "github.com/go-pantheon/roma/app/player/internal/app/hero/gate/biz"
+	domain5 "github.com/go-pantheon/roma/app/player/internal/app/hero/gate/domain"
+	service6 "github.com/go-pantheon/roma/app/player/internal/app/hero/gate/service"
+	domain6 "github.com/go-pantheon/roma/app/player/internal/app/plunder/gate/domain"
+	biz3 "github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/biz"
 	data4 "github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/data"
-	domain6 "github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/domain"
-	registry11 "github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/registry"
-	service11 "github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/service"
-	registry10 "github.com/go-pantheon/roma/app/player/internal/app/storage/admin/registry"
-	service10 "github.com/go-pantheon/roma/app/player/internal/app/storage/admin/service"
-	biz3 "github.com/go-pantheon/roma/app/player/internal/app/storage/gate/biz"
-	domain2 "github.com/go-pantheon/roma/app/player/internal/app/storage/gate/domain"
-	registry6 "github.com/go-pantheon/roma/app/player/internal/app/storage/gate/registry"
-	service3 "github.com/go-pantheon/roma/app/player/internal/app/storage/gate/service"
-	biz4 "github.com/go-pantheon/roma/app/player/internal/app/system/gate/biz"
-	registry5 "github.com/go-pantheon/roma/app/player/internal/app/system/gate/registry"
-	service4 "github.com/go-pantheon/roma/app/player/internal/app/system/gate/service"
-	biz6 "github.com/go-pantheon/roma/app/player/internal/app/user/admin/biz"
+	domain3 "github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/domain"
+	registry4 "github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/registry"
+	service4 "github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/service"
+	registry3 "github.com/go-pantheon/roma/app/player/internal/app/storage/admin/registry"
+	service3 "github.com/go-pantheon/roma/app/player/internal/app/storage/admin/service"
+	biz6 "github.com/go-pantheon/roma/app/player/internal/app/storage/gate/biz"
+	domain4 "github.com/go-pantheon/roma/app/player/internal/app/storage/gate/domain"
+	service7 "github.com/go-pantheon/roma/app/player/internal/app/storage/gate/service"
+	biz7 "github.com/go-pantheon/roma/app/player/internal/app/system/gate/biz"
+	service8 "github.com/go-pantheon/roma/app/player/internal/app/system/gate/service"
+	"github.com/go-pantheon/roma/app/player/internal/app/user/admin/biz"
 	data3 "github.com/go-pantheon/roma/app/player/internal/app/user/admin/data"
-	domain5 "github.com/go-pantheon/roma/app/player/internal/app/user/admin/domain"
-	registry8 "github.com/go-pantheon/roma/app/player/internal/app/user/admin/registry"
-	service8 "github.com/go-pantheon/roma/app/player/internal/app/user/admin/service"
-	biz5 "github.com/go-pantheon/roma/app/player/internal/app/user/gate/biz"
+	domain2 "github.com/go-pantheon/roma/app/player/internal/app/user/admin/domain"
+	"github.com/go-pantheon/roma/app/player/internal/app/user/admin/registry"
+	"github.com/go-pantheon/roma/app/player/internal/app/user/admin/service"
+	biz8 "github.com/go-pantheon/roma/app/player/internal/app/user/gate/biz"
 	data2 "github.com/go-pantheon/roma/app/player/internal/app/user/gate/data"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
-	registry3 "github.com/go-pantheon/roma/app/player/internal/app/user/gate/registry"
-	service5 "github.com/go-pantheon/roma/app/player/internal/app/user/gate/service"
+	service9 "github.com/go-pantheon/roma/app/player/internal/app/user/gate/service"
 	"github.com/go-pantheon/roma/app/player/internal/conf"
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	"github.com/go-pantheon/roma/app/player/internal/data"
 	"github.com/go-pantheon/roma/app/player/internal/intra/filter"
-	registry2 "github.com/go-pantheon/roma/app/player/internal/intra/registry"
-	service7 "github.com/go-pantheon/roma/app/player/internal/intra/service"
+	registry6 "github.com/go-pantheon/roma/app/player/internal/intra/registry"
+	service11 "github.com/go-pantheon/roma/app/player/internal/intra/service"
 	"github.com/go-pantheon/roma/app/player/internal/server"
-	"github.com/go-pantheon/roma/app/player/internal/server/registry"
-	service6 "github.com/go-pantheon/roma/gen/app/player/service"
+	registry5 "github.com/go-pantheon/roma/app/player/internal/server/registry"
+	service10 "github.com/go-pantheon/roma/gen/app/player/service"
 	"github.com/go-pantheon/roma/pkg/admission"
 	"log/slog"
 )
@@ -65,6 +60,7 @@ import (
 
 // initApp init kratos application.
 func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge, confRegistry *conf.Registry, confData *conf.Data, logger *slog.Logger, healthServer *health.Server) (*kratos.App, func(), error) {
+	httpFilter := filter.NewHttpFilter()
 	client, cleanup, err := server.NewEtcdClient(confRegistry)
 	if err != nil {
 		return nil, nil, err
@@ -114,51 +110,16 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 	}
 	userDomain := domain.NewUserDomain(userRepo)
 	manager, cleanup6 := core.NewManager(logger, node, userDomain)
-	httpFilter := filter.NewHttpFilter(manager)
-	servicelessUseCase := registry.NewServicelessUseCase()
-	devUseCase := biz.NewDevUseCase(manager, logger)
-	showTimeCommander := system.NewShowTimeCommander(devUseCase)
-	changeTimeCommander := system.NewChangeTimeCommander(devUseCase)
-	storageDomain := domain2.NewStorageDomain(logger)
-	addItemCommander := storage.NewAddItemCommander(devUseCase, storageDomain)
-	subItemCommander := storage.NewSubItemCommander(devUseCase, storageDomain)
-	addPackCommander := storage.NewAddPackCommander(devUseCase, storageDomain)
-	subPackCommander := storage.NewSubPackCommander(devUseCase, storageDomain)
-	clearCommander := storage.NewClearCommander(devUseCase, storageDomain)
-	simulateRechargeCommander := user.NewSimulateRechargeCommander(devUseCase)
-	createAdminPlayerCommander := user.NewAdminPlayerCommander(devUseCase, storageDomain)
-	registrar := cmdregistrar.NewRegistrar(showTimeCommander, changeTimeCommander, addItemCommander, subItemCommander, addPackCommander, subPackCommander, clearCommander, simulateRechargeCommander, createAdminPlayerCommander)
-	devServiceServer := service.NewDevService(logger, devUseCase, registrar)
-	heroDomain := domain3.NewHeroDomain(logger)
-	heroUseCase := biz2.NewHeroUseCase(manager, logger, heroDomain, storageDomain)
-	heroServiceServer := service2.NewHeroService(logger, heroUseCase)
-	plunderDomain := domain4.NewPlunderDomain(logger)
-	storageUseCase := biz3.NewStorageUseCase(manager, logger, storageDomain, plunderDomain)
-	storageServiceServer := service3.NewStorageService(logger, storageUseCase)
-	systemUseCase := biz4.NewSystemUseCase(manager, logger)
-	systemServiceServer := service4.NewSystemService(logger, systemUseCase)
-	userUseCase := biz5.NewUserUseCase(manager, userDomain, storageDomain, logger)
-	userServiceServer := service5.NewUserService(logger, userUseCase)
-	playerServices := service6.NewPlayerServices(devServiceServer, heroServiceServer, storageServiceServer, systemServiceServer, userServiceServer)
-	tunnelServiceServer := service7.NewTunnelService(logger, manager, playerServices)
-	intraRegistrar := registry2.NewIntraRegistrar(tunnelServiceServer)
-	serviceRegistrars := registry.NewServiceRegistrars(servicelessUseCase, intraRegistrar)
-	userRegistrar := registry3.NewUserRegistrar(userServiceServer)
-	devRegistrar := registry4.NewDevRegistrar(devServiceServer)
-	systemRegistrar := registry5.NewSystemRegistrar(systemServiceServer)
-	storageRegistrar := registry6.NewStorageRegistrar(storageServiceServer)
-	heroRegistrar := registry7.NewHeroRegistrar(heroServiceServer)
-	gateRegistrars := registry.NewGateRegistrars(userRegistrar, devRegistrar, systemRegistrar, storageRegistrar, heroRegistrar)
 	domainUserRepo := data3.NewUserMongoRepo(database, logger, db)
-	domainUserDomain := domain5.NewUserDomain(domainUserRepo, logger)
-	bizUserUseCase := biz6.NewUserUseCase(manager, domainUserDomain, logger)
-	userAdminServer := service8.NewUserAdmin(logger, bizUserUseCase)
-	registryUserRegistrar := registry8.NewUserRegistrar(userAdminServer)
-	gamedataUseCase := biz7.NewGamedataUseCase(manager, logger)
-	gamedataAdmin := service9.NewGamedataAdmin(logger, gamedataUseCase)
-	gamedataRegistrar := registry9.NewGamedataRegistrar(gamedataAdmin)
-	storageAdminServer := service10.NewStorageAdmin()
-	registryStorageRegistrar := registry10.NewStorageRegistrar(storageAdminServer)
+	domainUserDomain := domain2.NewUserDomain(domainUserRepo, logger)
+	userUseCase := biz.NewUserUseCase(manager, domainUserDomain, logger)
+	userAdminServer := service.NewUserAdmin(logger, userUseCase)
+	userRegistrar := registry.NewUserRegistrar(userAdminServer)
+	gamedataUseCase := biz2.NewGamedataUseCase(manager, logger)
+	gamedataAdmin := service2.NewGamedataAdmin(logger, gamedataUseCase)
+	gamedataRegistrar := registry2.NewGamedataRegistrar(gamedataAdmin)
+	storageAdminServer := service3.NewStorageAdmin()
+	storageRegistrar := registry3.NewStorageRegistrar(storageAdminServer)
 	orderRepo, err := data4.NewOrderPgRepo(db, logger)
 	if err != nil {
 		cleanup6()
@@ -169,14 +130,42 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 		cleanup()
 		return nil, nil, err
 	}
-	orderDomain := domain6.NewOrderDomain(orderRepo, logger)
-	rechargeUseCase := biz8.NewRechargeUseCase(manager, orderDomain, logger)
-	rechargeAdminServer := service11.NewRechargeAdmin(logger, rechargeUseCase)
-	rechargeRegistrar := registry11.NewRechargeRegistrar(rechargeAdminServer)
-	adminRegistrars := registry.NewAdminRegistrars(registryUserRegistrar, gamedataRegistrar, registryStorageRegistrar, rechargeRegistrar)
+	orderDomain := domain3.NewOrderDomain(orderRepo, logger)
+	rechargeUseCase := biz3.NewRechargeUseCase(manager, orderDomain, logger)
+	rechargeAdminServer := service4.NewRechargeAdmin(logger, rechargeUseCase)
+	rechargeRegistrar := registry4.NewRechargeRegistrar(rechargeAdminServer)
+	adminRegistrars := registry5.NewAdminRegistrars(userRegistrar, gamedataRegistrar, storageRegistrar, rechargeRegistrar)
 	gate := admission.New(node)
-	httpServer := server.NewHTTPServer(confServer, logger, httpFilter, serviceRegistrars, gateRegistrars, adminRegistrars, gate)
+	httpServer := server.NewHTTPServer(confServer, logger, httpFilter, adminRegistrars, gate)
 	grpcFilter := filter.NewGrpcFilter(manager)
+	servicelessUseCase := registry5.NewServicelessUseCase()
+	devUseCase := biz4.NewDevUseCase(manager, logger)
+	showTimeCommander := system.NewShowTimeCommander(devUseCase)
+	changeTimeCommander := system.NewChangeTimeCommander(devUseCase)
+	storageDomain := domain4.NewStorageDomain(logger)
+	addItemCommander := storage.NewAddItemCommander(devUseCase, storageDomain)
+	subItemCommander := storage.NewSubItemCommander(devUseCase, storageDomain)
+	addPackCommander := storage.NewAddPackCommander(devUseCase, storageDomain)
+	subPackCommander := storage.NewSubPackCommander(devUseCase, storageDomain)
+	clearCommander := storage.NewClearCommander(devUseCase, storageDomain)
+	simulateRechargeCommander := user.NewSimulateRechargeCommander(devUseCase)
+	createAdminPlayerCommander := user.NewAdminPlayerCommander(devUseCase, storageDomain)
+	registrar := cmdregistrar.NewRegistrar(showTimeCommander, changeTimeCommander, addItemCommander, subItemCommander, addPackCommander, subPackCommander, clearCommander, simulateRechargeCommander, createAdminPlayerCommander)
+	devServiceServer := service5.NewDevService(logger, devUseCase, registrar)
+	heroDomain := domain5.NewHeroDomain(logger)
+	heroUseCase := biz5.NewHeroUseCase(manager, logger, heroDomain, storageDomain)
+	heroServiceServer := service6.NewHeroService(logger, heroUseCase)
+	plunderDomain := domain6.NewPlunderDomain(logger)
+	storageUseCase := biz6.NewStorageUseCase(manager, logger, storageDomain, plunderDomain)
+	storageServiceServer := service7.NewStorageService(logger, storageUseCase)
+	systemUseCase := biz7.NewSystemUseCase(manager, logger)
+	systemServiceServer := service8.NewSystemService(logger, systemUseCase)
+	bizUserUseCase := biz8.NewUserUseCase(manager, userDomain, storageDomain, logger)
+	userServiceServer := service9.NewUserService(logger, bizUserUseCase)
+	playerServices := service10.NewPlayerServices(devServiceServer, heroServiceServer, storageServiceServer, systemServiceServer, userServiceServer)
+	tunnelServiceServer := service11.NewTunnelService(logger, manager, playerServices)
+	intraRegistrar := registry6.NewIntraRegistrar(tunnelServiceServer)
+	serviceRegistrars := registry5.NewServiceRegistrars(servicelessUseCase, intraRegistrar)
 	grpcServer := server.NewGRPCServer(confServer, logger, grpcFilter, serviceRegistrars, adminRegistrars, node, gate)
 	registryRegistrar, cleanup7, err := admission.NewRegistrar(client, gate, probe)
 	if err != nil {

@@ -1,4 +1,4 @@
-# Go Pantheon R42 · 本地演示与开发服务客户端
+# Go Pantheon R43 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -9,8 +9,9 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r42-darwin-arm64.tar.gz
+tar -xzf roomdemo-r43-darwin-arm64.tar.gz
 ./roomdemo/lares-notice
+./roomdemo/roma-player --routes
 python3 -B roomdemo/registry/registry_demo.py
 python3 roomdemo/run.py --inventory
 python3 roomdemo/run.py --admin
@@ -67,6 +68,24 @@ python3 roomdemo/run.py --room 901 --idle
 Roma 的请求日志（`msg="server request"`）与异常恢复日志（`msg="panic recovered"`）仅记录 `kind`、`component`、`operation`（已知注册操作全路径或 `unknown`）、`code` 和 `latency`（秒，Roma 字段）摘要；Janus 与 Lares 的异常恢复日志为固定异常诊断，不承诺这两者均带 `latency`。所有入口均不输出 `args`、`reason`、`error`、`stack`、请求参数、业务身份、原始错误、panic 值或堆栈，也不通过关闭日志或隐藏 stderr 实现。原有响应、错误、状态码、SLI 与拦截顺序、准入及排空行为均保持不变。
 
 边界与回退说明：独立包 `--admin --verbose` 仅在本地单进程内复现 Roma Player 管理 gRPC 的正常查询与 `AddItem` 拒绝日志摘要，不在包内附加其他部署服务；同期收敛的 Roma Player HTTP、Roma Room HTTP 与一元 gRPC、Lares 账号管理 gRPC（HTTP 侧沿用既有过滤）、Janus 独立 Push HTTP 与一元 gRPC，以及各入口的异常恢复路径，均由各自源仓的正式中间件测试单独验证。流式接口、框架监听/发现日志、OTel 追踪与外部部署不在本项变更范围内。如遇异常，可在新空目录整体回退至上一版独立包（R41），勿混用各版程序。
+
+### Player HTTP 入口收敛与管理路由核对
+
+在空目录运行 `./roomdemo/roma-player --routes`（不带额外参数），程序离线构造正式 Player HTTP 服务并遍历已注册路由，不开启网络监听，也不依赖源码。stdout 精确输出以下 7 行保留的管理路由（`METHOD /path`，按整行字典序排列，无重复）：
+
+```text
+GET /admin/gamedata/items/list
+GET /admin/orders/list
+GET /admin/orders/{store}/{trans_id}
+GET /admin/users/list
+GET /admin/users/{id}
+PATCH /admin/orders/{store}/{trans_id}/ack/update
+POST /admin/storage/items/add
+```
+
+行为变化与保留范围：R43 移除原挂载在 Player HTTP 上的 5 组共 8 条普通玩家开发动作路由（`POST /user/login`、`POST /user/name/update`、`POST /user/gender/set`、`POST /dev/list`、`POST /dev/execute`、`POST /system/heartbeat`、`POST /storage/use/pack`、`POST /hero/level/upgrade`）。准入就绪后访问这些旧 HTTP 路径会返回 404，未知请求不再触发玩家加载或进入 `ExecuteEvent`。保留上述 7 条管理 HTTP 路由、开发环境限制、内部身份校验以及全部原有 gRPC 写权、Player 隧道、R42 日志摘要与准入排空行为；管理发放 `AddItem` 仍返回 `Unimplemented`（501）。
+
+旧工具影响与回退说明：直接调用上述 8 条 Player dev HTTP 路径的旧脚本或调试工具将不再可用，请改走 Janus 网关与原 Player 隧道（包内 `python3 roomdemo/run.py --player` 可验证经 Janus 的登录、开包与重连，`--admin` / `--admin --verbose` 继续验证管理查表、拒发与日志摘要）。`--routes` 仅离线核对已注册路由集合，不替代源仓对 404、权限与环境约束的测试。如遇异常或旧本地工具尚未迁移，可在新空目录整体回退至 R42 独立包（`roomdemo-r42-darwin-arm64.tar.gz`），勿混用各版程序。
 
 ### 资源表重复 ID 启动校验
 
@@ -341,7 +360,7 @@ python3 "$trial/roomdemo/run.py" --player
 在包含同版 Roma、Janus、Lares 源码、各自固定的三个 Fabrica 子模块及父目录 `deploy/`（含 `layout.py`、`registration.py`、`controller.py`、`registry_demo.py`）的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus`、`lares` 和 `deploy`（可通过 `--janus`、`--lares`、`--deploy` 指定），将 Roma 的 `gen/gamedata/json` 数据表复制到 `roomdemo/catalog/`，并将 `deploy/` 上述四个非 Git 文件按精确快照原样复制到 `roomdemo/registry/`。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r42-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r43-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

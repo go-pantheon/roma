@@ -50,6 +50,35 @@ _ADMIN_VERBOSE_LINE_SPECS = (
 )
 _ADMIN_VERBOSE_EXPECTED_SEQUENCE = tuple(name for name, _ in _ADMIN_VERBOSE_LINE_SPECS)
 
+_PLAYER_HTTP_ADMIN_ROUTES = (
+    "GET /admin/gamedata/items/list",
+    "GET /admin/orders/list",
+    "GET /admin/orders/{store}/{trans_id}",
+    "GET /admin/users/list",
+    "GET /admin/users/{id}",
+    "PATCH /admin/orders/{store}/{trans_id}/ack/update",
+    "POST /admin/storage/items/add",
+)
+
+
+def verify_player_http_routes(stdout):
+    if not stdout:
+        raise RuntimeError("player --routes produced empty stdout")
+    if "\r" in stdout or not stdout.endswith("\n"):
+        raise RuntimeError("player --routes stdout must use LF line endings and end with newline")
+    lines = stdout[:-1].split("\n")
+    if len(lines) != len(set(lines)):
+        raise RuntimeError(f"player --routes contains duplicate routes: {lines!r}")
+    if tuple(lines) != _PLAYER_HTTP_ADMIN_ROUTES:
+        expected_set = set(_PLAYER_HTTP_ADMIN_ROUTES)
+        actual_set = set(lines)
+        missing = sorted(expected_set - actual_set)
+        extra = sorted(actual_set - expected_set)
+        raise RuntimeError(
+            f"player --routes mismatch (missing={missing!r}, extra={extra!r}, "
+            f"got={lines!r}, want={list(_PLAYER_HTTP_ADMIN_ROUTES)!r})"
+        )
+
 
 def _valid_rfc3339(match):
     hms = match.group("hms")
@@ -226,6 +255,15 @@ def check(package):
             raise RuntimeError(f"admin --verbose check failed: exit={verbose_admin.returncode}")
         verify_admin_verbose_stderr(verbose_admin.stderr)
         print("admin catalog, refused grant, unchanged balance and sanitized verbose logs OK")
+
+        routes = invoke(package / "roma-player", "--routes")
+        if routes.returncode or "panic:" in routes.stderr:
+            raise RuntimeError(f"player http routes listing failed: exit={routes.returncode}")
+        verify_player_http_routes(routes.stdout)
+        bad_routes = invoke(package / "roma-player", "--routes", "--unexpected")
+        if bad_routes.returncode == 0 or bad_routes.stdout or not bad_routes.stderr:
+            raise RuntimeError(f"unexpected player --routes arguments accepted: {bad_routes}")
+        print("player HTTP admin routes closed-set check OK")
         for _ in range(2):
             result = invoke(*launcher, "--broadcast")
             if (result.returncode or

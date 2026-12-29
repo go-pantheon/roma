@@ -96,38 +96,45 @@ func TestUserAdminRouting(t *testing.T) {
 	}}
 	gate := admission.New(localNode{})
 	checkAdminHandlers(t, mgr)
-	checkHTTP(t, mgr, reg, gate)
+	checkHTTP(t, reg, gate)
 	checkGRPC(t, mgr, reg, gate)
 	require.EqualValues(t, 4, db.reads.Load())
 	require.Zero(t, loads.Load())
 
 	ctx := xcontext.AppendToServerContext(t.Context(), xcontext.CtxStatus, "3", xcontext.CtxOID, "17")
-	for _, wrap := range []middleware.Middleware{filter.NewGrpcFilter(mgr).Server(), filter.NewHttpFilter(mgr).Server()} {
-		write := wrap(func(context.Context, any) (any, error) {
-			t.Error("write reached handler without ownership")
-			return nil, nil
-		})
-		_, err := write(ctx, &climsg.CSUsePack{Id: 1})
-		var owned *ownership.OwnedError
-		require.ErrorAs(t, err, &owned)
-		require.Equal(t, "remote", owned.BootID)
-	}
-	require.EqualValues(t, 2, loads.Load())
+	grpcWrite := filter.NewGrpcFilter(mgr).Server()(func(context.Context, any) (any, error) {
+		t.Error("gRPC write reached handler without ownership")
+		return nil, nil
+	})
+	_, err := grpcWrite(ctx, &climsg.CSUsePack{Id: 1})
+	var owned *ownership.OwnedError
+	require.ErrorAs(t, err, &owned)
+	require.Equal(t, "remote", owned.BootID)
+	require.EqualValues(t, 1, loads.Load())
+
+	httpUnknown := filter.NewHttpFilter().Server()(func(context.Context, any) (any, error) {
+		t.Error("unknown HTTP request reached handler")
+		return nil, nil
+	})
+	_, err = httpUnknown(ctx, &climsg.CSUsePack{Id: 1})
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+	require.EqualValues(t, 1, loads.Load())
+
 	profile.Init("player", "prod", "blue", 0, "", "")
-	read := filter.NewHttpFilter(mgr).Server()(func(context.Context, any) (any, error) {
+	read := filter.NewHttpFilter().Server()(func(context.Context, any) (any, error) {
 		t.Error("admin HTTP enabled outside dev")
 		return nil, nil
 	})
-	_, err := read(ctx, &adminv1.GetByIdRequest{Id: 17})
+	_, err = read(ctx, &adminv1.GetByIdRequest{Id: 17})
 	require.ErrorIs(t, err, zerrors.ErrProfileIllegal)
-	require.EqualValues(t, 2, loads.Load())
+	require.EqualValues(t, 1, loads.Load())
 }
 
 func checkAdminHandlers(t *testing.T, mgr *core.Manager) {
 	t.Helper()
 	for transport, wrap := range map[string]middleware.Middleware{
 		"gRPC": filter.NewGrpcFilter(mgr).Server(),
-		"HTTP": filter.NewHttpFilter(mgr).Server(),
+		"HTTP": filter.NewHttpFilter().Server(),
 	} {
 		for _, req := range []any{
 			&adminv1.GetByIdRequest{}, &adminv1.UserListRequest{},
@@ -211,9 +218,9 @@ func checkGRPC(t *testing.T, mgr *core.Manager, reg *registry.AdminRegistrars, g
 	require.Equal(t, codes.Unavailable, status.Code(err))
 }
 
-func checkHTTP(t *testing.T, mgr *core.Manager, reg *registry.AdminRegistrars, gate *admission.Gate) {
+func checkHTTP(t *testing.T, reg *registry.AdminRegistrars, gate *admission.Gate) {
 	t.Helper()
-	s := server.NewHTTPServer(&conf.Server{Http: &conf.Server_HTTP{}}, slog.Default(), filter.NewHttpFilter(mgr), &registry.ServiceRegistrars{}, &registry.GateRegistrars{}, reg, gate)
+	s := server.NewHTTPServer(&conf.Server{Http: &conf.Server_HTTP{}}, slog.Default(), filter.NewHttpFilter(), reg, gate)
 	get := func(path, role string, want int) []byte {
 		t.Helper()
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
