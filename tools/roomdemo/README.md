@@ -1,4 +1,4 @@
-# Go Pantheon R46 · 本地演示与开发服务客户端
+# Go Pantheon R47 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -9,9 +9,10 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r46-darwin-arm64.tar.gz
+tar -xzf roomdemo-r47-darwin-arm64.tar.gz
 ./roomdemo/lares-notice
 ./roomdemo/roma-player --routes
+./roomdemo/roma-player --check-progression
 python3 -B roomdemo/registry/registry_demo.py
 python3 roomdemo/run.py --inventory
 python3 roomdemo/run.py --admin
@@ -266,6 +267,36 @@ cp roomdemo/catalog/ResourcePack.json roomdemo/catalog/ResourceRadio.json "$tria
 
 边界与回退说明：本项仅在配置加载阶段拦截确定无效礼包与全无效单抽礼包，不涵盖配置热更新。若服务端启动因已有配置被新校验拦截，应修正异常礼包配置或回退相应的 Roma 服务端版本（R46 单抽校验回退至 `9097307`，R44 静态下界校验回退至 `da2d279`）；仅在本地演示本身异常时，另建空目录整体回退至 R45 独立包（`roomdemo-r45-darwin-arm64.tar.gz`），勿混用各版程序。
 
+### 升级材料上限可达性离线诊断
+
+在空目录直接运行 `./roomdemo/roma-player --check-progression`（独立离线只读模式，不新增 `run.py` 模式），复用同目录 `catalog` 与正式 `loadCatalog` 配置加载，不启动服务、网络、账号或写入。该命令从新玩家正常积攒视角，按各英雄实际起始等级与 `LevelData` 遍历高于起始等级的目标等级（共享等级表不去重，前级不可达仍报告后级），将各升级费用道具需求与有效单品上限 `Max()`（`0` 视作默认上限，超出 `MaxInt64` 按 `MaxInt64` 截顶）逐项比较，仅在需求大于上限时按英雄、目标等级、道具稳定排序输出提示行（如 `升级材料上限不足 hero=1 from=1 to=2 item=3 need=20 max=19`），末行输出总数 `PROGRESSION WARNINGS <N>`（无提示输出 `PROGRESSION WARNINGS 0`，不附 `OK`）。
+
+适用与退出语义：本诊断不改变加载策略、库存与升级规则，不涉及英雄解锁或升级赠礼，继续保留 `Max=11` 等合法配置经 `--admin` 正常加载。无提示与存在提示均以退出码 `0` 结束；配置坏表、与其他模式/参数混用或 stdout 写入失败均以非零状态退出，且不误报 `PROGRESSION WARNINGS 0`。
+
+可在空目录直接运行原表核对（输出 `PROGRESSION WARNINGS 0`），并在独立临时副本中将道具 3 的 `Max` 改为 `19` 复现 4 条提示（两英雄 1→2 级需求 20、2→3 级需求 50，终行 `PROGRESSION WARNINGS 4`，退出 0；改为 `20` 仅报两英雄 3 级共 2 条，改为 `50` 或 `0` 为 0 条），再还原原表复验 `--check-progression`、`--unlock` 与 `--inventory`（只改临时副本，勿修改原解包目录）：
+
+```sh
+./roomdemo/roma-player --check-progression
+trial=$(mktemp -d)
+cp -R roomdemo "$trial/"
+python3 - "$trial/roomdemo/catalog/ResourceItem.json" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+rows = json.loads(p.read_text(encoding="utf-8"))
+for r in rows:
+    if r["ID"] == 3:
+        r["Max"] = 19
+p.write_text(json.dumps(rows), encoding="utf-8")
+PY
+"$trial/roomdemo/roma-player" --check-progression
+cp roomdemo/catalog/ResourceItem.json "$trial/roomdemo/catalog/"
+"$trial/roomdemo/roma-player" --check-progression
+"$trial/roomdemo/roma-player" --unlock
+"$trial/roomdemo/roma-player" --inventory
+```
+
+回退说明：本项仅在 `roma-player` 增加离线只读诊断入口，不影响服务端启动拒载与运行期逻辑；若需移除该离线诊断入口，可回退 Roma 源码至 `d6afe07`；仅在本地演示包本身异常时，另建空目录整体回退至 R46 独立包（`roomdemo-r46-darwin-arm64.tar.gz`），两者不能混用。
+
 ## 写入结果未确认时查原房
 
 保留原配置、原房号、原房间类型和原来的房主与访客账号。使用[下方的服务和凭据准备说明](#用两个已有账号操作开发服务)，跳过分配新房号的步骤。在已设置四个账号环境变量的私有进程中执行以下命令。
@@ -471,7 +502,7 @@ python3 "$trial/roomdemo/run.py" --player
 在包含同版 Roma、Janus、Lares 源码、各自固定的三个 Fabrica 子模块及父目录 `deploy/`（含 `layout.py`、`registration.py`、`controller.py`、`registry_demo.py`）的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus`、`lares` 和 `deploy`（可通过 `--janus`、`--lares`、`--deploy` 指定），将 Roma 的 `gen/gamedata/json` 数据表复制到 `roomdemo/catalog/`，并将 `deploy/` 上述四个非 Git 文件按精确快照原样复制到 `roomdemo/registry/`。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r46-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r47-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

@@ -39,6 +39,8 @@ func inventoryDemo(ctx context.Context, out io.Writer, mode string) error {
 		return runAdmin(ctx, out)
 	case "--player-idle":
 		return runIdleReconnect(ctx, out)
+	case "--check-progression":
+		return runCheckProgression(out)
 	}
 	return runUnlock(ctx, newMemoryUserRepo(newLocalNode(rand.Text()), false), out)
 }
