@@ -1,5 +1,6 @@
 """Black-box checks against an unpacked release. No server or client fixtures."""
 import argparse
+from datetime import datetime
 import json
 import math
 from pathlib import Path
@@ -10,92 +11,99 @@ import subprocess
 import sys
 import tempfile
 
-_ADMIN_LOG_REQUIRED_KEYS = frozenset({
-    "time", "level", "msg", "kind", "component", "operation", "code", "latency",
-})
-_ADMIN_LOG_EXPECTED_REQUESTS = (
-    ("INFO", "/player.admin.gamedata.v1.GamedataAdmin/GetItemList", "200"),
-    ("ERROR", "/player.admin.storage.v1.StorageAdmin/AddItem", "501"),
+_RFC3339_TS = (
+    r"(?P<date>\d{4}-\d{2}-\d{2})T(?P<hms>\d{2}:\d{2}:\d{2})"
+    r"(?:\.(?P<frac>\d{1,9}))?"
+    r"(?P<tz>Z|[+-]\d{2}:\d{2})"
 )
-_ADMIN_LOG_FORBIDDEN_MARKERS = (
-    "id:17",
-    "items:",
-    "StorageAdmin.AddItem is not implemented",
-    "rpc error:",
-    "Unimplemented",
-    "panic:",
-    "goroutine ",
+_LATENCY_SECONDS = r"(?P<latency>[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)"
+
+_ADMIN_VERBOSE_LINE_SPECS = (
+    (
+        "register_gamedata",
+        re.compile(rf'^time={_RFC3339_TS} level=INFO msg="Register gamedata admin gRPC service"$'),
+    ),
+    (
+        "register_storage",
+        re.compile(rf'^time={_RFC3339_TS} level=INFO msg="Register storage admin gRPC service"$'),
+    ),
+    (
+        "get_item_list",
+        re.compile(
+            rf'^time={_RFC3339_TS} level=INFO msg="server request" kind=server component=grpc '
+            rf'operation=/player\.admin\.gamedata\.v1\.GamedataAdmin/GetItemList code=200 '
+            rf'latency={_LATENCY_SECONDS}$'
+        ),
+    ),
+    (
+        "add_item",
+        re.compile(
+            rf'^time={_RFC3339_TS} level=ERROR msg="server request" kind=server component=grpc '
+            rf'operation=/player\.admin\.storage\.v1\.StorageAdmin/AddItem code=501 '
+            rf'latency={_LATENCY_SECONDS}$'
+        ),
+    ),
+    (
+        "server_stopping",
+        re.compile(rf'^time={_RFC3339_TS} level=INFO msg="\[gRPC\] server stopping"$'),
+    ),
 )
-_SLOG_PAIR_RE = re.compile(
-    r'(?:(?P<qkey>"(?:\\.|[^"\\])*")|(?P<key>[^=\s"]+))'
-    r'='
-    r'(?:(?P<qval>"(?:\\.|[^"\\])*")|(?P<val>[^\s"]+))'
-    r'(?:[ ]+|$)'
-)
-_LATENCY_SECONDS_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$")
-_SLOG_ESCAPES = {"\\": "\\", '"': '"', "'": "'", "n": "\n", "r": "\r", "t": "\t"}
+_ADMIN_VERBOSE_EXPECTED_SEQUENCE = tuple(name for name, _ in _ADMIN_VERBOSE_LINE_SPECS)
 
 
-def _unquote_slog(token):
-    return re.sub(r'\\([\\"\'nrt])', lambda m: _SLOG_ESCAPES[m.group(1)], token[1:-1])
-
-
-def _parse_slog_line(line):
-    pos = 0
-    fields = {}
-    duplicates = []
-    while pos < len(line):
-        match = _SLOG_PAIR_RE.match(line, pos)
-        if not match:
-            return None, []
-        key = _unquote_slog(match.group("qkey")) if match.group("qkey") is not None else match.group("key")
-        val = _unquote_slog(match.group("qval")) if match.group("qval") is not None else match.group("val")
-        if key in fields:
-            duplicates.append(key)
-        fields[key] = val
-        pos = match.end()
-    return (fields, duplicates) if fields else (None, [])
+def _valid_rfc3339(match):
+    hms = match.group("hms")
+    if int(hms[0:2]) > 23 or int(hms[3:5]) > 59 or int(hms[6:8]) > 59:
+        return False
+    tz_part = match.group("tz")
+    if tz_part == "Z":
+        tz_norm = "+00:00"
+    else:
+        tz_h, tz_m = int(tz_part[1:3]), int(tz_part[4:6])
+        if tz_h > 23 or tz_m > 59:
+            return False
+        tz_norm = tz_part
+    frac_part = match.group("frac")
+    frac_norm = "" if frac_part is None else "." + frac_part[:6].ljust(6, "0")
+    try:
+        datetime.fromisoformat(f"{match.group('date')}T{hms}{frac_norm}{tz_norm}")
+    except ValueError:
+        return False
+    return True
 
 
 def verify_admin_verbose_stderr(stderr):
-    if not stderr.strip():
-        raise RuntimeError("admin --verbose produced empty stderr")
-    for marker in _ADMIN_LOG_FORBIDDEN_MARKERS:
-        if marker in stderr:
-            raise RuntimeError("admin --verbose stderr leaked forbidden detail")
-    requests = []
-    for raw_line in stderr.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        fields, duplicates = _parse_slog_line(line)
-        if fields is None:
-            if "server request" in line or "panic recovered" in line:
-                raise RuntimeError("admin --verbose stderr contains unparseable server log line")
-            continue
-        msg = fields.get("msg")
-        if msg == "panic recovered":
-            raise RuntimeError("admin --verbose stderr contains unexpected panic recovery log")
-        if msg != "server request":
-            continue
-        if duplicates:
-            raise RuntimeError("admin --verbose server request log contains duplicate attributes")
-        keys = frozenset(fields.keys())
-        if keys != _ADMIN_LOG_REQUIRED_KEYS:
-            raise RuntimeError("admin --verbose server request log attributes mismatch")
-        if not fields["time"] or any(ch.isspace() for ch in fields["time"]):
-            raise RuntimeError("admin --verbose server request log has invalid time attribute")
-        if fields["kind"] != "server" or fields["component"] != "grpc":
-            raise RuntimeError("admin --verbose server request log has unexpected kind or component")
-        latency_raw = fields["latency"]
-        if not _LATENCY_SECONDS_RE.fullmatch(latency_raw):
-            raise RuntimeError("admin --verbose server request log has invalid latency format")
-        latency_val = float(latency_raw)
-        if not math.isfinite(latency_val) or latency_val < 0.0:
-            raise RuntimeError("admin --verbose server request log has invalid latency value")
-        requests.append((fields["level"], fields["operation"], fields["code"]))
-    if tuple(requests) != _ADMIN_LOG_EXPECTED_REQUESTS:
-        raise RuntimeError("admin --verbose server request summaries mismatch")
+    if not stderr:
+        raise RuntimeError("admin --verbose stderr is empty")
+    if "\r" in stderr:
+        raise RuntimeError("admin --verbose stderr contains unexpected carriage return")
+    lines = (stderr[:-1] if stderr.endswith("\n") else stderr).split("\n")
+    if not lines:
+        raise RuntimeError("admin --verbose stderr is empty")
+    matched = []
+    for idx, line in enumerate(lines, start=1):
+        entry = None
+        match = None
+        for name, pattern in _ADMIN_VERBOSE_LINE_SPECS:
+            candidate = pattern.fullmatch(line)
+            if candidate is not None:
+                entry = name
+                match = candidate
+                break
+        if entry is None:
+            raise RuntimeError(f"admin --verbose stderr line {idx} rejected: unexpected log entry")
+        if not _valid_rfc3339(match):
+            raise RuntimeError(f"admin --verbose stderr line {idx} rejected: invalid timestamp")
+        if "latency" in match.groupdict():
+            latency_val = float(match.group("latency"))
+            if not math.isfinite(latency_val) or latency_val < 0.0:
+                raise RuntimeError(f"admin --verbose stderr line {idx} rejected: invalid latency")
+        matched.append(entry)
+    if tuple(matched) != _ADMIN_VERBOSE_EXPECTED_SEQUENCE:
+        raise RuntimeError(
+            f"admin --verbose stderr entries mismatch: got {matched}, "
+            f"want {list(_ADMIN_VERBOSE_EXPECTED_SEQUENCE)}"
+        )
 
 
 def check(package):
