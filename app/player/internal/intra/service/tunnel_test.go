@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/go-pantheon/fabrica-kit/xcontext"
+	storage "github.com/go-pantheon/roma/app/player/internal/app/storage/gate/domain"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/biz"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
 	usersvc "github.com/go-pantheon/roma/app/player/internal/app/user/gate/service"
@@ -95,7 +96,7 @@ func playerClient(t *testing.T, g *gateStore, opts ...grpc.ServerOption) (intra.
 	do := domain.NewUserDomain(userStore{g})
 	m, stop := core.NewManager(log, g, do, nil)
 	t.Cleanup(stop)
-	login := &loginServer{UserServiceServer: usersvc.NewUserService(log, biz.NewUserUseCase(m, do, nil, log))}
+	login := &loginServer{UserServiceServer: usersvc.NewUserService(log, biz.NewUserUseCase(m, do, storage.NewStorageDomain(log), log))}
 	return servePlayer(t, m, login, opts...), login
 }
 

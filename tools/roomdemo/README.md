@@ -1,4 +1,4 @@
-# Go Pantheon R30 · 本地演示与开发服务客户端
+# Go Pantheon R31 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -7,7 +7,7 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r30-darwin-arm64.tar.gz
+tar -xzf roomdemo-r31-darwin-arm64.tar.gz
 python3 roomdemo/run.py --inventory
 python3 roomdemo/run.py --admin
 python3 roomdemo/run.py --broadcast
@@ -22,7 +22,11 @@ python3 roomdemo/run.py --room 901 --idle
 
 ## 增减道具和礼包
 
-运行 `python3 roomdemo/run.py --inventory`。首先在独立存档中观察道具 3 的自然恢复。每 10 秒恢复 1 个，起始余额 10 个。一次经过 20 秒，以及第 11 秒或第 19 秒保存后再重载，到第 20 秒都应有 12 个。回拨不会重复发放。满额 100 个后消耗 1 个，第 9 秒仍为 99，第 10 秒恢复至 100。演示只控制回调时间，系统时钟不变。
+运行 `python3 roomdemo/run.py --inventory`。首先在独立存档中观察道具 3 的自然恢复。每 10 秒恢复 1 个，起始余额 10 个。一次经过 20 秒，以及第 11 秒或第 19 秒保存后再重载，到第 20 秒都应有 12 个。回拨不会重复发放。满额 100 个后消耗 1 个，第 9 秒仍为 99，第 10 秒恢复至 100。演示只控制事件时间，系统时钟不变。
+
+接着观察另一份存档的登录回包。初始有 10 个道具 3，第 21 秒重连首包有 12 个，同秒再登录和第 22 秒仍为 12 个。第 30 秒有 13 个，重新加载后仍为 13 个。每次释放后都会直接核对存档余额和上次恢复时间。登录调用正式库存恢复，不必等待秒级回调。
+
+登录回包内的旧字段 `User.room.room_id` 不能表达多个房间。值为 0 也不能证明未入房。请按已知房号重读 Room 详情。
 
 随后，本机程序在开发模式下调用玩家的四条库存命令。道具 1 和礼包 1 独立计数。增加 101 个礼包时，实际余额为上限 100。继续增加保持 100。扣完礼包后，同号道具仍为 7。再次加到 99 后追加 2，也只到 100。
 
@@ -221,7 +225,7 @@ python3 "$trial/roomdemo/run.py" --player
 在包含同版 Roma、Janus 源码和各自固定的三个 Fabrica 子模块的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器会将 Roma 的 `gen/gamedata/json` 数据表复制到发行包中。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r30-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r31-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

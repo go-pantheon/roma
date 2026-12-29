@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/go-pantheon/fabrica-kit/xcontext"
+	storagedo "github.com/go-pantheon/roma/app/player/internal/app/storage/gate/domain"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
@@ -28,7 +29,7 @@ func TestReconnectWithinGraceExcludesOfflineDuration(t *testing.T) {
 		mgr, stop := core.NewManager(slog.Default(), node, users, nil)
 		defer stop()
 
-		uc := NewUserUseCase(mgr, users, nil, slog.Default())
+		uc := NewUserUseCase(mgr, users, storagedo.NewStorageDomain(slog.Default()), slog.Default())
 		ctx := xcontext.AppendToServerContext(
 			t.Context(),
 			xcontext.CtxStatus, "1",

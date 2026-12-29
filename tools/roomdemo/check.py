@@ -48,6 +48,10 @@ def check(package):
         result = invoke(*launcher, "--inventory")
         if (result.returncode or "纯道具 · 道具 3，礼包 0" not in result.stdout or
                 "道具 3 从 10 个开始，20 秒、11+9 秒、19+1 秒重载后均为 12 个" not in result.stdout or
+                result.stdout.count("第 21 秒登录，首包道具 3 余额 12") != 2 or
+                "第 22 秒登录，首包道具 3 余额 12" not in result.stdout or
+                result.stdout.count("第 30 秒登录，首包道具 3 余额 13") != 2 or
+                "离线恢复已保存，重载后仍为 13 个" not in result.stdout or
                 "满额扣料后第 9 秒为 99，第 10 秒为 100" not in result.stdout or
                 "纯礼包 · 道具 3，礼包 2" not in result.stdout or
                 "合并奖励 · 道具 6，礼包 4" not in result.stdout or

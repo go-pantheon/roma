@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"time"
 
+	storage "github.com/go-pantheon/roma/app/player/internal/app/storage/gate/domain"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/biz"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
 	"github.com/go-pantheon/roma/app/player/internal/core"
@@ -37,7 +38,7 @@ func runOnlineDemo(ctx context.Context, out io.Writer) error {
 
 	users := domain.NewUserDomain(repo)
 	mgr, _ := core.NewManager(slog.Default(), repo.node, users, nil)
-	uc := biz.NewUserUseCase(mgr, users, nil, slog.Default())
+	uc := biz.NewUserUseCase(mgr, users, storage.NewStorageDomain(slog.Default()), slog.Default())
 	err := mgr.ExecuteEvent(developerContext(ctx), demoUID, func(c life.Context) error {
 		clock := timedEvent{c.(core.Context), midnight.Add(3 * time.Second)}
 		s := clock.User().Status()

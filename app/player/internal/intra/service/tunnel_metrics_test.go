@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/go-pantheon/fabrica-kit/xcontext"
+	storage "github.com/go-pantheon/roma/app/player/internal/app/storage/gate/domain"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/biz"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
 	usersvc "github.com/go-pantheon/roma/app/player/internal/app/user/gate/service"
@@ -84,7 +85,7 @@ func servePlayerSLI(t *testing.T, g *gateStore, rec *sli.Recorder, user msg.User
 	m, stop := core.NewManager(log, g, do, nil)
 	t.Cleanup(stop)
 	if user == nil {
-		user = &loginServer{UserServiceServer: usersvc.NewUserService(log, biz.NewUserUseCase(m, do, nil, log))}
+		user = &loginServer{UserServiceServer: usersvc.NewUserService(log, biz.NewUserUseCase(m, do, storage.NewStorageDomain(log), log))}
 	}
 	svc := NewTunnelService(log, m, services.NewPlayerServices(nil, nil, nil, nil, user)).(*TunnelService)
 	svc.sli = rec

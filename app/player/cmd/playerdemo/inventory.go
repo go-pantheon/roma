@@ -22,6 +22,9 @@ func runInventory(ctx context.Context, repo *memoryUserRepo, out io.Writer) erro
 	if err := runRecovery(ctx, out); err != nil {
 		return err
 	}
+	if err := loginRecovery(ctx, out); err != nil {
+		return err
+	}
 	for _, existing := range []bool{false, true} {
 		if err := runInitialization(ctx, out, existing); err != nil {
 			return err

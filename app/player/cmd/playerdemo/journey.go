@@ -103,16 +103,8 @@ func (s *journeyServer) Tunnel(stream intra.TunnelService_TunnelServer) error {
 }
 
 func (s *journeyServer) checkSaved(after repoSnapshot) error {
-	doc, err := s.repo.Doc()
+	saved, err := savedUser(s.repo)
 	if err != nil {
-		return err
-	}
-	raw, err := bson.Marshal(doc)
-	if err != nil {
-		return err
-	}
-	var saved db.UserProto
-	if err := bson.Unmarshal(raw, &saved); err != nil {
 		return err
 	}
 	want := 30 * time.Minute
@@ -181,4 +173,20 @@ func serveJourney(ctx context.Context, out io.Writer) error {
 	}
 	_, err = fmt.Fprintln(out, "SAVED 17 2")
 	return err
+}
+
+func savedUser(repo *memoryUserRepo) (*db.UserProto, error) {
+	doc, err := repo.Doc()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := bson.Marshal(doc)
+	if err != nil {
+		return nil, err
+	}
+	var saved db.UserProto
+	if err := bson.Unmarshal(raw, &saved); err != nil {
+		return nil, err
+	}
+	return &saved, nil
 }

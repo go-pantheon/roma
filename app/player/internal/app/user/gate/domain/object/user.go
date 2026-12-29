@@ -114,14 +114,16 @@ func (o *User) EncodeClient() (*message.UserProto, error) {
 		return nil, err
 	}
 
-	p := &message.UserProto{
+	return o.EncodeClientWithBasic(basic), nil
+}
+
+func (o *User) EncodeClientWithBasic(basic *message.UserBasicProto) *message.UserProto {
+	return &message.UserProto{
 		Basic:    basic,
 		Storage:  o.Storage().EncodeClient(),
 		HeroList: o.HeroList().EncodeClient(),
 		Room:     o.Room().EncodeClient(),
 	}
-
-	return p, nil
 }
 
 func (o *User) EncodeClientBasic() (p *message.UserBasicProto, err error) {

@@ -30,6 +30,10 @@ type UserUseCase struct {
 }
 
 func NewUserUseCase(mgr *core.Manager, do *domain.UserDomain, storageDo *storagedo.StorageDomain, logger *slog.Logger) *UserUseCase {
+	if storageDo == nil {
+		panic("user: storageDo is required")
+	}
+
 	uc := &UserUseCase{
 		log:       logger.With("module", "player/user/gate/biz"),
 		mgr:       mgr,
@@ -116,8 +120,14 @@ func (uc *UserUseCase) SecondTick(ctx core.Context) error {
 }
 
 func (uc *UserUseCase) Login(ctx core.Context, cs *climsg.CSLogin) (*climsg.SCLogin, error) {
-	sc := &climsg.SCLogin{}
 	user := ctx.User()
+	basic, err := user.EncodeClientBasic()
+	if err != nil {
+		return nil, err
+	}
+	if err := uc.storageDo.Recover(ctx); err != nil {
+		return nil, err
+	}
 
 	ip := ctx.ClientIP()
 	now := ctx.Now()
@@ -126,17 +136,12 @@ func (uc *UserUseCase) Login(ctx core.Context, cs *climsg.CSLogin) (*climsg.SCLo
 		ctx.Changed(statusobj.ModuleKey)
 	}
 
-	userProto, err := user.EncodeClient()
-	if err != nil {
-		return nil, err
-	}
-
-	sc.Code = climsg.SCLogin_Succeeded
-	sc.User = userProto
-	sc.ServerTime = now.Unix()
-	sc.Newborn = user.GetAndResetNewborn()
-
-	return sc, nil
+	return &climsg.SCLogin{
+		Code:       climsg.SCLogin_Succeeded,
+		User:       user.EncodeClientWithBasic(basic),
+		ServerTime: now.Unix(),
+		Newborn:    user.GetAndResetNewborn(),
+	}, nil
 }
 
 func (uc *UserUseCase) UpdateName(ctx core.Context, cs *climsg.CSUpdateName) (*climsg.SCUpdateName, error) {

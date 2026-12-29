@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/go-pantheon/fabrica-util/data/db/pg"
+	storage "github.com/go-pantheon/roma/app/player/internal/app/storage/gate/domain"
 	admindata "github.com/go-pantheon/roma/app/player/internal/app/user/admin/data"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/biz"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/data"
@@ -132,7 +133,7 @@ func (l *playerLab) start(t *testing.T) *labPlayer {
 	log := slog.Default()
 	mgr, stop := core.NewManager(log, node, do, nil)
 	t.Cleanup(stop)
-	user := usersvc.NewUserService(log, biz.NewUserUseCase(mgr, do, nil, log))
+	user := usersvc.NewUserService(log, biz.NewUserUseCase(mgr, do, storage.NewStorageDomain(log), log))
 	return &labPlayer{node, mgr, servePlayer(t, mgr, user)}
 }
 

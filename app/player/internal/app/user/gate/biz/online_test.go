@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	statusobj "github.com/go-pantheon/roma/app/player/internal/app/status/gate/domain/object"
+	storagedo "github.com/go-pantheon/roma/app/player/internal/app/storage/gate/domain"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
 	userobj "github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain/object"
 	"github.com/go-pantheon/roma/app/player/internal/core"
@@ -53,7 +54,7 @@ func TestOnlineAcrossMidnight(t *testing.T) {
 	for _, entry := range []string{"ticks", "single", "login"} {
 		t.Run(entry, func(t *testing.T) {
 			t.Parallel()
-			uc := new(UserUseCase)
+			uc := &UserUseCase{storageDo: storagedo.NewStorageDomain(slog.Default())}
 			c := newOnlineClock(midnight.Add(-time.Second))
 			s := c.user.Status()
 			s.NextDailyResetAt = midnight
@@ -79,7 +80,11 @@ func TestOnlineAcrossMidnight(t *testing.T) {
 			if entry == "ticks" {
 				want = 4
 			}
-			require.Equal(t, want, c.reads)
+			wantReads := want
+			if entry == "login" {
+				wantReads++ // Recovery also reads the event time.
+			}
+			require.Equal(t, wantReads, c.reads)
 			require.Equal(t, want, c.writes)
 			before := *s
 			writes := c.writes
@@ -89,7 +94,7 @@ func TestOnlineAcrossMidnight(t *testing.T) {
 			require.NoError(t, uc.SecondTick(c))
 			require.Equal(t, before, *s)
 			require.Equal(t, writes, c.writes)
-			require.Equal(t, writes+2, c.reads)
+			require.Equal(t, wantReads+3, c.reads)
 			saved := s.EncodeServer()
 			c.user = userobj.NewUser(17)
 			require.NoError(t, c.user.Status().DecodeServer(saved))
@@ -133,7 +138,7 @@ func TestOnlineOfflineThreshold(t *testing.T) {
 
 func TestOnlineRollbackAndCatchUp(t *testing.T) {
 	t.Parallel()
-	uc := new(UserUseCase)
+	uc := &UserUseCase{storageDo: storagedo.NewStorageDomain(slog.Default())}
 	midnight := time.Date(2026, 12, 30, 0, 0, 0, 0, time.Local)
 	c := newOnlineClock(midnight.Add(3 * time.Second))
 	s := c.user.Status()
@@ -166,7 +171,7 @@ func TestOnlineReconnectOnlyCountsBoundSeconds(t *testing.T) {
 		users := domain.NewUserDomain(row)
 		mgr, stop := core.NewManager(slog.Default(), node, users, nil)
 		defer stop()
-		uc := NewUserUseCase(mgr, users, nil, slog.Default())
+		uc := NewUserUseCase(mgr, users, storagedo.NewStorageDomain(slog.Default()), slog.Default())
 		ctx := xcontext.AppendToServerContext(t.Context(), xcontext.CtxStatus, "1", xcontext.CtxUID, "17", xcontext.CtxOID, "17", xcontext.CtxSID, "5")
 		session, err := mgr.Connect(ctx, 17, nil)
 		require.NoError(t, err)
