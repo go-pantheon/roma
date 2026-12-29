@@ -1,6 +1,7 @@
-"""在可信本机运行房间、玩家和公开多播示例。"""
+"""默认仅在本机运行。--service 会登录开发环境并写入房间数据。"""
 import argparse
 from contextlib import contextmanager
+import os
 from pathlib import Path
 import re
 import select
@@ -106,16 +107,24 @@ def interrupt(*_):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--room", type=room_id, help="正整数房间号，默认 72")
     parser.add_argument("--verbose", action="store_true", help="显示网关诊断日志")
     parser.add_argument("--idle", action="store_true", help="等待空闲释放后让两名用户重新读取房间")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--service", metavar="FILE", action="append", help="使用指定配置登录两个已有账号并操作开发服务")
     mode.add_argument("--player-idle", action="store_true", help="等待玩家空闲退场，在释放期间重连")
     mode.add_argument("--player", action="store_true", help="运行玩家断开与服务重连流程")
     mode.add_argument("--unlock", action="store_true", help="解锁和升级角色，重载玩家核对结果")
     mode.add_argument("--broadcast", action="store_true", help="观察公开多播的慢消费者、拒绝和断链")
     args = parser.parse_args()
+    if args.service is not None:
+        if len(args.service) != 1 or not args.service[0] or args.room is not None or args.idle or args.verbose:
+            parser.error("--service 需要独立使用并指定配置文件")
+        try:
+            os.execv(HERE / "roma-service", ["roma-service", args.service[0]])
+        except OSError:
+            sys.exit("无法启动服务客户端，请检查 roma-service 是否存在且可执行")
     if (args.player or args.player_idle or args.unlock or args.broadcast) and (args.room is not None or args.idle):
         parser.error("--room 和 --idle 仅限房间模式")
     signal.signal(signal.SIGTERM, interrupt)

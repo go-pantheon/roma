@@ -1,13 +1,13 @@
-# Go Pantheon R9 · 玩家退场重连、公开多播和双人房间
+# Go Pantheon R10 · 本地演示与开发服务客户端
 
-在可信的本地电脑上运行。预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本，允许进程使用本机回环端口。解包后无需联网、Go、Git、数据库、证书文件或项目源码。
+预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。六种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。只有显式指定 `--service` 才会登录已部署的开发服务并写入房间数据。
 
-## 运行
+## 运行本地演示
 
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r9-darwin-arm64.tar.gz
+tar -xzf roomdemo-r10-darwin-arm64.tar.gz
 python3 roomdemo/run.py --broadcast
 python3 roomdemo/run.py --unlock
 python3 roomdemo/run.py --player
@@ -16,7 +16,31 @@ python3 roomdemo/run.py
 python3 roomdemo/run.py --room 901 --idle
 ```
 
-每次运行都从空数据开始，结束后自动退出。只在本机可信的单用户环境中运行。各模式需使用同一个压缩包中的程序。
+本地模式每次运行都从空数据开始，结束后自动退出。只在本机可信的单用户环境中运行。各模式需使用同一个压缩包中的程序。
+
+## 用两个已有账号操作开发服务
+
+先阅读[服务清单和配置说明](SERVICES.md)。需要已部署的 Lares、Janus、Roma Player 和 Roma Room、两个独立开发账号、客户端私钥和匹配的服务端证书。包内的 `roma-service` 直接调用 Lares 用户名登录接口，在 Janus 完成加密 TCP 握手后使用 Room 模块。它不会注册账号、进入 Player 角色或启动服务器。正式 Janus 仍需 Player 和 Room 的探测结果都正常才接受握手。
+
+1. 在解压目录的上一级执行 `cp roomdemo/service.example.json service.json`，将地址、密钥和证书路径、区服、颜色、房间类型改为目标开发环境的值。文件相对路径以配置文件所在目录为准。
+2. 指定一个**独占且从未使用过**的正整数房号。仅在开发环境操作。房间会保留在服务中，退出不会销毁。客户端先查房，拒绝在旧房执行。查房和创建是两次请求，请避免其他客户端同时使用该房号。
+3. 在同一目录运行以下命令。示例在子进程内收集账号和密码，不写入配置文件或命令行参数。
+
+```sh
+python3 - <<'PY'
+import getpass, os, sys
+for role, label in (("OWNER", "房主"), ("GUEST", "访客")):
+    for field, prompt in (("USER", "用户名"), ("PASSWORD", "密码")):
+        os.environ[f"PANTHEON_{role}_{field}"] = getpass.getpass(label + prompt + " > ")
+os.execv(sys.executable, [sys.executable, "-I", "roomdemo/run.py", "--service", "service.json"])
+PY
+```
+
+如已在私有进程环境设置上述四个变量，可直接执行 `python3 roomdemo/run.py --service service.json`。请勿在共享环境保留这些变量。`--service` 单独使用，房号取自配置文件。
+
+完成时双方均已从服务重读同一房间，成员 2 人，待审 0 人。成功只说明本次请求与视图符合预期。登录和网络交换各有 1 秒期限，整个网络流程上限 20 秒。连接中断、超时或未获确认时程序以非零状态退出，不自动重发。请先通过开发环境的房间详情按原房号核对成员和申请，不要直接重跑。退回 R9 仅影响本地程序，不会撤销服务写入。
+
+## 本地模式详解
 
 ### 公开多播
 
@@ -92,7 +116,7 @@ python3 roomdemo/run.py --room 901 --idle
 在包含同版 Roma、Janus 源码和各自固定的三个 Fabrica 子模块的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器会将 Roma 的 `gen/gamedata/json` 数据表复制到发行包中。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r9-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r10-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

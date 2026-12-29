@@ -189,6 +189,20 @@ func handshakeWith(t *testing.T, slot, protocol, fault string, start func(*Accou
 	} else {
 		p.frames = tcpframe.New(s)
 	}
+	p.replyHandshake(t, pub, signer, fault)
+	err = <-done
+	if fault != "" {
+		if !errors.Is(err, ErrMismatch) || session != nil || client.closes.Load() != 1 {
+			t.Fatal("bad handshake admitted, misclassified or left open")
+		}
+		return nil, nil
+	}
+	check(t, err)
+	return session, p
+}
+
+func (p *peer) replyHandshake(t *testing.T, pub ed25519.PublicKey, signer ed25519.PrivateKey, fault string) {
+	t.Helper()
 	in := new(msg.CSHandshake)
 	h := p.read(t, in)
 	now := time.Now().Unix()
@@ -209,21 +223,15 @@ func handshakeWith(t *testing.T, slot, protocol, fault string, start func(*Accou
 		h.Seq++
 	}
 	p.send(t, &pkt.Packet{Mod: h.Mod, Seq: h.Seq}, out)
-	err = <-done
 	if fault != "" {
-		if !errors.Is(err, ErrMismatch) || session != nil || client.closes.Load() != 1 {
-			t.Fatal("bad handshake admitted, misclassified or left open")
-		}
-		return nil, nil
+		return
 	}
-	check(t, err)
 	clientPub, err := ecdh.ParseKey(in.Pub)
 	check(t, err)
 	info, err := xnet.NewECDHInfo(sk, clientPub)
 	check(t, err)
 	p.key, err = xnet.NewCryptor(info.SharedKey())
 	check(t, err)
-	return session, p
 }
 
 func TestSession(t *testing.T) {

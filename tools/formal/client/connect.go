@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 
 	tcpframe "github.com/go-pantheon/fabrica-net/tcp/frame"
@@ -36,12 +37,17 @@ type Credentials struct {
 }
 
 func LoadCredentials() (*Credentials, error) {
-	key, err := os.ReadFile("/client/client.key")
+	return LoadCredentialsFrom("/client/client.key", "/client/server.crt")
+}
+
+// LoadCredentialsFrom reads the client signing key and pinned server certificate.
+func LoadCredentialsFrom(keyPath, certPath string) (*Credentials, error) {
+	key, err := os.ReadFile(filepath.Clean(keyPath))
 	if err != nil {
 		return nil, errors.New("client key unavailable")
 	}
 	defer clear(key)
-	crt, err := os.ReadFile("/client/server.crt")
+	crt, err := os.ReadFile(filepath.Clean(certPath))
 	if err != nil {
 		return nil, errors.New("server certificate unavailable")
 	}
@@ -66,6 +72,14 @@ func credentials(key, crt []byte) (*Credentials, error) {
 
 func Connect(ctx context.Context, gate Gate, a *Account, keys *Credentials, serverID int64) (*Session, error) {
 	return connect(ctx, gate, a, keys, serverID, (&net.Dialer{}).DialContext)
+}
+
+// ConnectTCP opens one encrypted session to a configured development gateway.
+func ConnectTCP(ctx context.Context, address string, a *Account, keys *Credentials, serverID int64) (*Session, error) {
+	if !ValidGateTCP(address) {
+		return nil, ErrMismatch
+	}
+	return openEndpoint(ctx, address, "tcp", a, keys, serverID, (&net.Dialer{}).DialContext, false)
 }
 
 type dialFunc func(context.Context, string, string) (net.Conn, error)
@@ -101,6 +115,14 @@ func openSession(ctx context.Context, slot, protocol string, a *Account, keys *C
 	default:
 		return nil, ErrMismatch
 	}
+	address := slot + ":7001"
+	if protocol == "ws" {
+		address = slot + ":7002"
+	}
+	return openEndpoint(ctx, address, protocol, a, keys, serverID, dial, observe)
+}
+
+func openEndpoint(ctx context.Context, address, protocol string, a *Account, keys *Credentials, serverID int64, dial dialFunc, observe bool) (*Session, error) {
 	if a == nil || a.uid <= 0 || a.ticket == "" || a.expires <= time.Now().Unix() || keys == nil || serverID <= 0 {
 		return nil, ErrMismatch
 	}
@@ -109,7 +131,7 @@ func openSession(ctx context.Context, slot, protocol string, a *Account, keys *C
 	var s *Session
 	switch protocol {
 	case "tcp":
-		conn, err := dial(ctx, "tcp", slot+":7001")
+		conn, err := dial(ctx, "tcp", address)
 		if err != nil {
 			return nil, ErrTransport
 		}
@@ -119,7 +141,7 @@ func openSession(ctx context.Context, slot, protocol string, a *Account, keys *C
 		}
 	case "ws":
 		ws := websocket.Dialer{NetDialContext: dial}
-		sock, resp, err := ws.DialContext(ctx, "ws://"+slot+":7002/ws", http.Header{"Origin": {"http://localhost:7002"}})
+		sock, resp, err := ws.DialContext(ctx, "ws://"+address+"/ws", http.Header{"Origin": {"http://localhost:7002"}})
 		if resp != nil {
 			_ = resp.Body.Close()
 		}

@@ -1,0 +1,10 @@
+{
+  "account_url": "http://127.0.0.1:8001",
+  "gate_tcp": "127.0.0.1:7001",
+  "client_key": "client.key",
+  "server_cert": "server.crt",
+  "color": "local",
+  "server_id": 1,
+  "room_id": 901,
+  "room_type": 4
+}

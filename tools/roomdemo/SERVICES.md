@@ -1,0 +1,75 @@
+# 开发服务房间模式
+
+`python3 roomdemo/run.py --service /path/to/service.json` 面向已部署的可信开发服务，使用两个已有账号完成登录、加密 TCP 握手、建房、入房申请、审批和双方重读。该模式与其余 6 种无外部依赖的本地模式互斥，不能与 `--room`、`--idle`、`--player`、`--player-idle`、`--unlock`、`--broadcast` 或 `--verbose` 同时使用。
+
+此入口不部署服务、不初始化数据库、不注册账号，也不修改服务端配置。该流程不能替代实机或生产验收。
+
+## 必需模块与边界
+
+| 模块 | 服务名 | 职责 | 外部依赖 |
+| --- | --- | --- | --- |
+| `lares/app/account` | `lares.account.interface` | 提供 HTTP 登录接口 `POST /accounts/v1/username/login` | PostgreSQL（已初始化账号表结构）、Redis、etcd |
+| `janus/app/gate` | `janus.gate.interface` | 提供加密 TCP 网关并转发房间请求 | Redis、etcd（发现 Player 和 Room） |
+| `roma/app/player` | `roma.player.service` | 响应正式网关的就绪探测 | MongoDB、PostgreSQL、Redis、etcd 和游戏数据表 |
+| `roma/app/room` | `roma.room.service` | 执行单键串行房间业务并维护目录 | MongoDB 副本集（`spaces` 集合与启动期 schema 校验）、Redis（房间目录）、etcd（注册与 `/pantheon/boots/...` 租约）、游戏数据表（`-gamedata`） |
+
+客户端只调用账号与房间业务。正式 Janus 的健康端点 `/readyz` 必须返回 200。网关检查自身注册以及 Player 和 Room 的探测结果，三者都有效才接受新握手。这条流程不发送 Player 登录、广播或公告请求。
+
+## 服务端对齐条件
+
+- Janus 与 Roma 使用同一可信 etcd 集群，使用相同的 `label.profile`（如 DEV）。两端的 `label.color` 与客户端 `color` 一致。分片总数 `PANTHEON_SHARDS` 必须一致，默认 1。每个 Room 实例的偏好分片 `PANTHEON_SHARD` 默认 0。
+- Lares `secret.yaml` 中的 `token_key` 与 Janus `secret.yaml` 中的 `account_aes_key` 一致。Lares `label.zone` 与已有账号所属区一致。
+- Janus `label.encrypted` 为 `true`。客户端 `client_key`（Ed25519 私钥 PEM）与 Janus `client_cert` 匹配。客户端 `server_cert`（X.509 证书 PEM）与 Janus `server_cert_private_key` 匹配且未过期。
+- 客户端与 Janus 节点的系统时钟偏差在 `±5` 秒内（Janus 握手时间窗）。
+
+## 配置与账号准备
+
+复制 `service.example.json` 为独立配置文件。文件必须是单个严格 JSON 对象，拒绝未知键、重复键、非规范字段名和尾随内容。所有字段均必填。
+
+`service.example.json` 中的端口按仓内模板填写。Lares HTTP 使用 8001，Janus TCP 使用 7001，颜色为 `local`。请改为实际开发环境的值。非回环账号服务需使用带可信证书的 HTTPS 入口。
+
+| 字段 | 类型 | 约束 |
+| --- | --- | --- |
+| `account_url` | string | HTTPS 地址可使用主机名或 IP。HTTP 仅允许字面回环 IP（如 `127.0.0.1`、`[::1]`，不接受 `localhost`）。禁止用户信息、路径、查询和片段。客户端拒绝 HTTP 重定向和代理 |
+| `gate_tcp` | string | `host:port` 形式，端口为 `1`–`65535` |
+| `client_key` | string | Ed25519 客户端私钥 PEM 路径，支持相对配置文件目录或绝对路径 |
+| `server_cert` | string | X.509 服务端证书 PEM 路径，支持相对配置文件目录或绝对路径 |
+| `color` | string | 非空且不含空白或控制字符 |
+| `server_id` | int64 | 正整数，范围 `1`–`9223372036854775807` |
+| `room_id` | int64 | 正整数，范围 `1`–`9223372036854775807`，全程作为唯一 `route_id` |
+| `room_type` | int64 | 正整数，范围 `1`–`9223372036854775807` |
+
+在目标 Lares 环境中提前准备两个不同 UID 的已有账号。不要把账号或密码写入配置文件、文档或版本库。凭据通过以下环境变量传入。
+
+- `PANTHEON_OWNER_USER`
+- `PANTHEON_OWNER_PASSWORD`
+- `PANTHEON_GUEST_USER`
+- `PANTHEON_GUEST_PASSWORD`
+
+交互输入示例见 [README](README.md)。配置与凭据就绪后执行下列命令。
+
+```sh
+python3 roomdemo/run.py --service /path/to/service.json
+```
+
+## 执行顺序与真实写入影响
+
+所有房间请求使用同一个正整数房号作为 `route_id`。
+
+1. 客户端预检本地配置、PEM 密钥证书及两个账号不同。
+2. 房主和访客分别登录 Lares 获取有效票据，核验两个 UID 不同，再分别建立 Janus 加密 TCP 会话。
+3. 建房前，房主使用该 `route_id` 请求 `RoomDetail`。仅当返回 `ErrRoomNotFound` 且 `Room` 为空时才允许发起建房。旧房（包括同房主、同类型）、错误、未知或超时均在发送建房请求前退出。
+4. 房主调用 `CreateRoom`，核验房主、唯一成员、空申请列表、`room_type` 和 `room_id`。
+5. 访客调用 `RequestToJoinRoom` 申请加入。房主调用 `RoomDetail`，核验唯一待审申请且房间基础信息未变化。
+6. 房主调用 `ApproveRequestToJoinRoom` 批准。双方重读 `RoomDetail`，核验完整成员和房间信息完全一致。
+
+> 该流程会在 Roma 的 MongoDB `spaces` 集合写入真实房间记录，并在 Redis 房间目录中登记该 `room_id`。流程结束后不会自动关闭或清理房间。
+
+所选 `room_id` 必须由开发者独占且历史未使用。已关闭的房号仍会保留永久墓碑。建房前的 `RoomDetail` 核对无法原子排除同一身份并发创建同一 `room_id` 的竞争，仍须在分配侧保证房号独占。
+
+## 失败与恢复处置
+
+流程失败即停，错误只说明失败阶段和是否可能已写入，不回显秘密或底层原始错误。业务请求绝不自动重发，也不执行补偿删除。
+
+- **写前失败**　配置、环境变量、PEM、登录、握手或建房前 `RoomDetail` 未通过时，未发起房间写入。修正问题或更换未使用 `room_id` 后可重新运行。
+- **写后失败或未决写入**　在 `CreateRoom`、`RequestToJoinRoom` 或 `ApproveRequestToJoinRoom` 期间超时、断连、丢回复，或后续重读失败、结果不一致时，服务端可能已经写入。**禁止直接用原 `room_id` 重跑**。先以只读方式查询该 `room_id` 的房间详情或开发库 `spaces` 集合记录，确认实际状态后再人工处置。需要重新验证完整流程时，必须换用新的独占未使用 `room_id`。

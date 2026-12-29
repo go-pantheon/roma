@@ -16,19 +16,20 @@ def build(janus, output):
     with tempfile.TemporaryDirectory() as tmp:
         package = Path(tmp) / "roomdemo"
         package.mkdir()
-        for repo, app, demo, name in [
-            (ROMA, "room", "roomdemo", "roma-room"),
-            (janus, "gate", "roomdemo", "janus-room"),
-            (ROMA, "player", "playerdemo", "roma-player"),
-            (janus, "gate", "playerdemo", "janus-player"),
-            (ROMA, "broadcaster", "broadcastdemo", "roma-broadcast"),
+        for repo, source, name in [
+            (ROMA, "./app/room/cmd/roomdemo", "roma-room"),
+            (janus, "./app/gate/cmd/roomdemo", "janus-room"),
+            (ROMA, "./app/player/cmd/playerdemo", "roma-player"),
+            (janus, "./app/gate/cmd/playerdemo", "janus-player"),
+            (ROMA, "./app/broadcaster/cmd/broadcastdemo", "roma-broadcast"),
+            (ROMA, "./tools/roomdemo/service", "roma-service"),
         ]:
             subprocess.run(
                 ["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false",
-                 "-o", package / name, f"./app/{app}/cmd/{demo}"],
+                 "-o", package / name, source],
                 cwd=repo, env=env, check=True,
             )
-        for name in ["run.py", "README.md"]:
+        for name in ["run.py", "README.md", "SERVICES.md", "service.example.json"]:
             shutil.copyfile(HERE / name, package / name)
         catalog = package / "catalog"
         catalog.mkdir()
