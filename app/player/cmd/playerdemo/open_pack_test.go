@@ -25,6 +25,7 @@ func TestInventoryIncludesOpenPack(t *testing.T) {
 	require.Contains(t, text, "容量不足未扣包")
 	require.Regexp(t, packGroupPattern, text)
 	require.Contains(t, text, "开包重载一致")
+	require.Contains(t, text, "重载后道具 5 余额")
 	require.Contains(t, text, "INVENTORY OK\n")
 }
 
@@ -37,6 +38,7 @@ func TestOpenPackFlow(t *testing.T) {
 	require.Contains(t, text, "容量不足未扣包")
 	require.Regexp(t, packGroupPattern, text)
 	require.Contains(t, text, "开包重载一致")
+	require.Contains(t, text, "重载后道具 5 余额")
 }
 
 func TestOpenPackShardAutoUnlockAndReload(t *testing.T) {

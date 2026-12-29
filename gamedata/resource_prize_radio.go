@@ -102,44 +102,50 @@ func (p *RadioPrizes) CloneWith(others ...*RadioPrizes) *RadioPrizes {
 	return ret
 }
 
+const maxRadioDraws = 100
+
 func (rs *RadioPrizes) Rand() *ItemPrizes {
 	totals := make(drawTotals)
-	if rs.validateDraw() != nil || rs.drawInto(totals, (*GroupWeights).Rand) != nil {
+	if _, err := rs.validateDraw(maxRadioDraws); err != nil || rs.drawInto(totals, (*GroupWeights).Rand) != nil {
 		return nil
 	}
 	prizes, _ := TryNewItemPrizes(totals)
 	return prizes
 }
 
-func (rs *RadioPrizes) validateDraw() error {
+func (rs *RadioPrizes) validateDraw(remaining uint64) (uint64, error) {
 	if rs == nil {
-		return nil
+		return remaining, nil
 	}
 	if len(rs.radioList) != len(rs.radios) {
-		return zerrors.ErrGameDataNotFound
+		return 0, zerrors.ErrGameDataNotFound
 	}
 	for _, r := range rs.radioList {
 		if r == nil || r.radioData == nil || r.radioData.ResourceRadioDataGen == nil ||
 			r.radioData.RadioDataBaseGen == nil || rs.radios[r.radioData.ID] != r {
-			return zerrors.ErrGameDataNotFound
+			return 0, zerrors.ErrGameDataNotFound
 		}
 		if r.amount == 0 {
-			return zerrors.ErrEmptyPrize
+			return 0, zerrors.ErrEmptyPrize
 		}
+		if r.amount > remaining {
+			return 0, errors.Errorf("radio draws exceed limit %d", maxRadioDraws)
+		}
+		remaining -= r.amount
 		d := r.radioData
 		if !d.GroupWeightsGroupWeights.matches(len(d.GroupItemsItemPrizesList)) {
-			return errors.Errorf("radio %d group length does not match weights", d.ID)
+			return 0, errors.Errorf("radio %d group length does not match weights", d.ID)
 		}
 		for _, items := range d.GroupItemsItemPrizesList {
 			if items == nil {
-				return zerrors.ErrGameDataNotFound
+				return 0, zerrors.ErrGameDataNotFound
 			}
 			if err := items.validate(); err != nil {
-				return err
+				return 0, err
 			}
 		}
 	}
-	return nil
+	return remaining, nil
 }
 
 func (rs *RadioPrizes) drawInto(totals drawTotals, pick func(*GroupWeights) int64) error {
@@ -148,9 +154,11 @@ func (rs *RadioPrizes) drawInto(totals drawTotals, pick func(*GroupWeights) int6
 	}
 	for _, r := range rs.radioList {
 		d := r.radioData
-		index := pick(d.GroupWeightsGroupWeights)
-		if err := totals.addGroup(d.GroupItemsItemPrizesList, index); err != nil {
-			return err
+		for range r.amount {
+			index := pick(d.GroupWeightsGroupWeights)
+			if err := totals.addGroup(d.GroupItemsItemPrizesList, index); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

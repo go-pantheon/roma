@@ -394,3 +394,100 @@ func TestUsePackRejectsMisalignedGroupsBeforeDebit(t *testing.T) {
 	require.Equal(t, map[int64]uint64{1: 25}, items)
 	require.Equal(t, map[int64]uint64{1: 1}, packs)
 }
+
+func TestUsePackIndependentRadioDrawsOverflowRejectsWholeBatch(t *testing.T) {
+	t.Parallel()
+	loadCatalog()
+
+	item2Max := gamedata.GetResourceItemData(2).Max()
+	item4Max := gamedata.GetResourceItemData(4).Max()
+	item2Start := item2Max - 18*200
+	item4Start := item4Max - 10
+
+	buildRadio2Pack := func(draws uint64) *gamedata.ResourcePackData {
+		t.Helper()
+		weights, err := gamedata.TryNewGroupWeights([]uint64{1})
+		require.NoError(t, err)
+		radios, err := gamedata.TryNewRadioPrizes(map[int64]uint64{2: draws})
+		require.NoError(t, err)
+		config := *gamedata.GetResourcePackData(1).ResourcePackDataGen
+		config.ItemsItemPrizes = gamedata.EmptyItemPrizes
+		config.RadiosRadioPrizes = gamedata.EmptyRadioPrizes
+		config.GroupWeightGroupWeights = weights
+		config.GroupItemsItemPrizesList = []*gamedata.ItemPrizes{gamedata.EmptyItemPrizes}
+		config.GroupRadiosRadioPrizesList = []*gamedata.RadioPrizes{radios}
+		return &gamedata.ResourcePackData{ResourcePackDataGen: &config}
+	}
+
+	t.Run("twenty_draws_always_overflow_without_debit_or_dirty", func(t *testing.T) {
+		t.Parallel()
+		m, row := storageManager(t, bson.M{
+			"items": bson.M{"2": int64(item2Start), "4": int64(item4Start)},
+			"packs": bson.M{"1": int64(1)},
+		})
+		var events int
+		m.RegisterEvent(core.EventStoragePackUpdated, func(core.Context, *life.EventArg) error { events++; return nil })
+		m.RegisterEvent(core.EventStorageItemUpdated, func(core.Context, *life.EventArg) error { events++; return nil })
+
+		do := NewStorageDomain(slog.Default())
+		var opened bool
+		do.OnPackOpened(func([]int64) { opened = true })
+		pack := buildRadio2Pack(20)
+
+		var (
+			prizes           *gamedata.ItemPrizes
+			useErr           error
+			dirty, immediate bool
+		)
+		err := m.ExecuteEvent(t.Context(), 17, func(c life.Context) error {
+			ctx := c.(core.Context)
+			prizes, useErr = do.UsePack(ctx, pack)
+			dirty, immediate = ctx.Changes()
+			return nil
+		})
+		require.NoError(t, err)
+		require.Error(t, useErr)
+		require.Nil(t, prizes)
+		require.False(t, dirty)
+		require.False(t, immediate)
+		require.False(t, opened)
+		require.Zero(t, events)
+		require.Equal(t, int64(1), row.raw.Lookup("version").Int64())
+
+		reloadItems, reloadPacks := snapshotStorage(t, m)
+		require.Equal(t, map[int64]uint64{2: item2Start, 4: item4Start}, reloadItems)
+		require.Equal(t, map[int64]uint64{1: 1}, reloadPacks)
+	})
+
+	t.Run("single_draw_fits_same_starting_balances", func(t *testing.T) {
+		t.Parallel()
+		m, row := storageManager(t, bson.M{
+			"items": bson.M{"2": int64(item2Start), "4": int64(item4Start)},
+			"packs": bson.M{"1": int64(1)},
+		})
+		do := NewStorageDomain(slog.Default())
+		var groups []int64
+		do.OnPackOpened(func(indices []int64) { groups = append(groups, indices...) })
+		pack := buildRadio2Pack(1)
+
+		var (
+			prizes *gamedata.ItemPrizes
+			useErr error
+		)
+		err := m.ExecuteEvent(t.Context(), 17, func(c life.Context) error {
+			prizes, useErr = do.UsePack(c.(core.Context), pack)
+			return nil
+		})
+		require.NoError(t, err)
+		require.NoError(t, useErr)
+		require.NotNil(t, prizes)
+		require.Equal(t, []int64{0}, groups)
+		require.Equal(t, int64(2), row.raw.Lookup("version").Int64())
+
+		got := prizesMap(prizes)
+		wantItems := map[int64]uint64{2: item2Start + got[2], 4: item4Start + got[4]}
+		reloadItems, reloadPacks := snapshotStorage(t, m)
+		require.Equal(t, wantItems, reloadItems)
+		require.Empty(t, reloadPacks)
+	})
+}

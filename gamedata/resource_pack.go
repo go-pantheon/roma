@@ -65,7 +65,8 @@ func (d *ResourcePackData) validateDraw() error {
 	if d == nil || d.ResourcePackDataGen == nil {
 		return zerrors.ErrGameDataNotFound
 	}
-	if err := d.RadiosRadioPrizes.validateDraw(); err != nil {
+	remaining, err := d.RadiosRadioPrizes.validateDraw(maxRadioDraws)
+	if err != nil {
 		return err
 	}
 	n := len(d.GroupItemsItemPrizesList)
@@ -83,7 +84,7 @@ func (d *ResourcePackData) validateDraw() error {
 		if err := items.validate(); err != nil {
 			return err
 		}
-		if err := d.GroupRadiosRadioPrizesList[i].validateDraw(); err != nil {
+		if _, err := d.GroupRadiosRadioPrizesList[i].validateDraw(remaining); err != nil {
 			return err
 		}
 	}

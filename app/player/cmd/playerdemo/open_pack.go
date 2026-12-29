@@ -154,8 +154,8 @@ func executeOpenPackDemo(ctx context.Context, repo *memoryUserRepo, out io.Write
 	if outcome.unlockedHero2 {
 		unlockNote = "碎片达 6 份自动解锁角色 2 并扣 6"
 	}
-	if _, err := fmt.Fprintf(out, "开包命中第 %d 组 · 回包奖品：%s · %s · 重载版本 %d，开包重载一致。\n",
-		outcome.group+1, formatPackPrizes(outcome.prizes), unlockNote, second.version); err != nil {
+	if _, err := fmt.Fprintf(out, "开包命中第 %d 组 · 回包奖品：%s · %s · 重载后道具 5 余额 %d · 重载版本 %d，开包重载一致。\n",
+		outcome.group+1, formatPackPrizes(outcome.prizes), unlockNote, outcome.expectedItems[demoShardItemID], second.version); err != nil {
 		return openPackOutcome{}, err
 	}
 	return outcome, nil

@@ -33,9 +33,9 @@ func TestPackCatalogPositions(t *testing.T) {
 		{10, 1, map[int64]uint64{1: 100, 2: 10400, 5: 1}},
 		{15, 1, map[int64]uint64{1: 100, 2: 10400, 5: 1}},
 		{19, 1, map[int64]uint64{1: 100, 2: 10400, 5: 1}},
-		{20, 2, map[int64]uint64{1: 100, 2: 500, 5: 1}},
-		{30, 2, map[int64]uint64{1: 100, 2: 500, 5: 1}},
-		{999, 2, map[int64]uint64{1: 100, 2: 500, 5: 1}},
+		{20, 2, map[int64]uint64{1: 100, 2: 2400, 5: 1}},
+		{30, 2, map[int64]uint64{1: 100, 2: 2400, 5: 1}},
+		{999, 2, map[int64]uint64{1: 100, 2: 2400, 5: 1}},
 	} {
 		prizes, group, err := pack.draw(func(w *GroupWeights) int64 {
 			var pos uint64
@@ -56,6 +56,80 @@ func TestPackCatalogPositions(t *testing.T) {
 	}
 	_, ok := pack.GroupWeightGroupWeights.Value(1000)
 	require.False(t, ok)
+}
+
+func TestPackIndependentRadioDraws(t *testing.T) {
+	t.Parallel()
+	loadPrizeCatalog()
+	pack := GetResourcePackData(1)
+	var fixed, mixed int
+	selected := false
+	prizes, group, err := pack.draw(func(w *GroupWeights) int64 {
+		if w == pack.GroupWeightGroupWeights {
+			selected = true
+			return 2
+		}
+		if !selected {
+			fixed++
+			return 0
+		}
+		require.Same(t, GetResourceRadioData(1).GroupWeightsGroupWeights, w)
+		mixed++
+		return int64((mixed - 1) % 3)
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(2), group)
+	require.Equal(t, 2, fixed)
+	require.Equal(t, 20, mixed)
+	got := make(map[int64]uint64)
+	for _, item := range prizes.Items() {
+		got[item.Data().ID] = item.Amount()
+	}
+	// The twenty draws yield seven currency, seven item 4 and six item 5 rewards.
+	require.Equal(t, map[int64]uint64{1: 100, 2: 1100, 4: 70, 5: 7}, got)
+}
+
+func TestPackRadioBudget(t *testing.T) {
+	t.Parallel()
+	loadPrizeCatalog()
+	config := *GetResourcePackData(1).ResourcePackDataGen
+	pack := &ResourcePackData{&config}
+	radios := func(amount uint64) *RadioPrizes {
+		t.Helper()
+		rs, err := TryNewRadioPrizes(map[int64]uint64{1: amount})
+		require.NoError(t, err)
+		return rs
+	}
+	// Two fixed draws leave each mutually exclusive group its own 98 draws.
+	config.GroupRadiosRadioPrizesList = []*RadioPrizes{radios(98), EmptyRadioPrizes, radios(98)}
+	calls := 0
+	_, _, err := pack.draw(func(*GroupWeights) int64 { calls++; return 0 })
+	require.NoError(t, err)
+	require.Equal(t, 101, calls) // includes one outer group selection
+	for _, amount := range []uint64{99, math.MaxUint64} {
+		config.GroupRadiosRadioPrizesList[2] = radios(amount)
+		prizes, group, err := pack.draw(func(*GroupWeights) int64 {
+			t.Fatal("sampled before checking all possible groups")
+			return 0
+		})
+		require.Error(t, err)
+		require.Nil(t, prizes)
+		require.Equal(t, int64(-1), group)
+	}
+}
+
+func TestRadioRandBudget(t *testing.T) {
+	t.Parallel()
+	loadPrizeCatalog()
+	for _, amount := range []uint64{99, 100, math.MaxUint64} {
+		rs, err := TryNewRadioPrizes(map[int64]uint64{1: amount, 2: 1})
+		require.NoError(t, err)
+		if amount == 99 {
+			require.NotNil(t, rs.Rand())
+		} else {
+			require.Nil(t, rs.Rand())
+		}
+	}
 }
 
 func TestPackGroupInputs(t *testing.T) {
