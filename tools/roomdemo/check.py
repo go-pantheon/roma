@@ -12,10 +12,10 @@ import tempfile
 
 def check(package):
     with tempfile.TemporaryDirectory() as empty:
-        def invoke(*args):
+        def invoke(*args, timeout=120):
             return subprocess.run(args, cwd=empty, env={"HOME": empty, "PATH": empty},
                                   stdin=subprocess.DEVNULL, capture_output=True,
-                                  encoding="utf-8", timeout=120)
+                                  encoding="utf-8", timeout=timeout)
 
         config = [package / "janus-registration", package / "gateway.example.json", "192.0.2.8", "42"]
         ep = "etcd-a:2379"
@@ -157,6 +157,65 @@ def check(package):
         if result.returncode or "角色 1 升到 2 级" not in result.stdout or "重载核对通过" not in result.stdout:
             raise RuntimeError(f"upgrade after catalog repair failed: {result}")
         print("missing HeroLevel rejected before READY, upgrade and reload after repair OK")
+
+        def has_table_and_id(stderr, table, item_id):
+            id_pattern = re.compile(rf"(?<!\d){item_id}(?!\d)")
+            for line in stderr.splitlines():
+                if table in line:
+                    cleaned = re.sub(r"\btime=\S+", "", line)
+                    if id_pattern.search(cleaned):
+                        return True
+            return False
+
+        for table, target_id, extra in (
+            ("ResourceItem", 3, {"Name": "Steak Dup", "Max": 11}),
+            ("ResourcePack", 1, {"Name": "Woody Treasure Dup"}),
+            ("ResourceRadio", 1, {}),
+        ):
+            target = trial / "catalog" / f"{table}.json"
+            original_rows = json.loads(target.read_text(encoding="utf-8"))
+            dup = dict(next(row for row in original_rows if row["ID"] == target_id))
+            dup.update(extra)
+            try:
+                for pos, rows in (("first", [dup] + original_rows), ("last", original_rows + [dup])):
+                    target.write_text(json.dumps(rows), encoding="utf-8")
+                    for mode in ("--admin", "--inventory", "--journey"):
+                        try:
+                            result = invoke(trial / "roma-player", mode, timeout=15)
+                        except subprocess.TimeoutExpired as exc:
+                            raise RuntimeError(f"duplicate {table} ID {target_id} ({pos}) hung on {mode}: {exc}") from exc
+                        if (result.returncode == 0 or result.stdout or "READY" in result.stderr or
+                                "panic:" in result.stderr or not has_table_and_id(result.stderr, table, target_id)):
+                            raise RuntimeError(
+                                f"duplicate {table} ID {target_id} ({pos}) not rejected on {mode}: {result}"
+                            )
+            finally:
+                shutil.copyfile(package / "catalog" / target.name, target)
+
+        items_path = trial / "catalog" / "ResourceItem.json"
+        single_max11 = json.loads(items_path.read_text(encoding="utf-8"))
+        for row in single_max11:
+            if row["ID"] == 3:
+                row["Max"] = 11
+        try:
+            items_path.write_text(json.dumps(single_max11), encoding="utf-8")
+            result = invoke(trial / "roma-player", "--admin")
+            if (result.returncode or "配置中有 5 种道具、1 种礼包" not in result.stdout or
+                    "panic:" in result.stderr or not result.stdout.endswith("ADMIN OK\n")):
+                raise RuntimeError(f"valid single ResourceItem ID 3 Max=11 rejected: {result}")
+        finally:
+            shutil.copyfile(package / "catalog" / items_path.name, items_path)
+
+        result = invoke(sys.executable, "-I", trial / "run.py", "--admin")
+        if (result.returncode or "配置中有 5 种道具、1 种礼包" not in result.stdout or
+                not result.stdout.endswith("完成 · 管理查询成功 · 未发放道具\n")):
+            raise RuntimeError(f"admin after resource catalog restore failed: {result}")
+        result = invoke(sys.executable, "-I", trial / "run.py", "--inventory")
+        if (result.returncode or
+                "道具 3 从 10 个开始，20 秒、11+9 秒、19+1 秒重载后均为 12 个" not in result.stdout or
+                not result.stdout.endswith("完成 · 道具与礼包独立计数 · 重载余额一致\n")):
+            raise RuntimeError(f"inventory after resource catalog restore failed: {result}")
+        print("duplicate ResourceItem/ResourcePack/ResourceRadio rejected before READY, control and restored catalog OK")
 
         for flags in (("--idle",), ("--room", "72")):
             result = invoke(*launcher, "--player", *flags)
