@@ -270,6 +270,7 @@ func TestDecodeGuildValidation(t *testing.T) {
 		{"_id": int64(72), "version": int64(-1), "closed": false},
 		{"_id": int64(72), "version": int64(0)},
 		{"_id": int64(72), "version": int64(0), "closed": false, "leader": int64(17)},
+		{"_id": int64(72), "version": int64(0), "closed": false, "ownership": bson.M{"commit": "abc"}},
 		{"_id": int64(72), "version": int64(1), "closed": false, "leader": int64(0), "members": []Participant{{UID: 17, SID: 1}}, "applicants": nil},
 		{"_id": int64(72), "version": int64(1), "closed": false, "leader": int64(17), "members": []Participant{{UID: 18, SID: 1}}, "applicants": nil},
 		{"_id": int64(72), "version": int64(1), "closed": false, "leader": int64(17), "members": []Participant{{UID: 17, SID: 0}}, "applicants": nil},
@@ -372,6 +373,14 @@ func TestMongoCollectionAndIndexVerification(t *testing.T) {
 	withOpts := validSpec
 	withOpts.Options = nonEmptyOpts
 	require.Error(t, verifySpecs([]mongo.CollectionSpecification{withOpts}, want))
+
+	readOnlySpec := validSpec
+	readOnlySpec.ReadOnly = true
+	require.Error(t, verifySpecs([]mongo.CollectionSpecification{readOnlySpec}, want))
+
+	viewSpec := validSpec
+	viewSpec.Type = "view"
+	require.Error(t, verifySpecs([]mongo.CollectionSpecification{viewSpec}, want))
 
 	wrongSubtype := validSpec
 	wrongSubtype.UUID = &bson.Binary{Subtype: 3, Data: want[:]}

@@ -158,10 +158,58 @@ R53 在 Room 服务内新增独立公会域（`app/room/internal/guild`），沿
 - **双端开关与作用域边界**：
   - 仅限同一 `profile`/`color` 与全局唯一 `UID`；`SID` 为经认证会话选择的正数服号（非权限凭据），跨服指同色不同 `SID` 玩家间的建会、申请、审批与查看。
   - 通过环境变量 `PANTHEON_GUILD` 控制：未设置或为 `0` 时关闭（默认），仅设为 `1` 时启用，其他取值或显式空白均拒绝启动。Janus 与 Roma 须协同配置开关；关闭期间 Janus 在解压前直接拒绝 `mod=8` 请求，绝不回落 Player。
-- **独立数据库、手工建表与最小权限**：
-  - Roma `NewProduction` 复用现有 MongoDB 客户端，但写入按 `profile`/`color` 集群隔离的独立数据库 `pantheon_guild`（原数据库严格保持 `user`/`spaces`，不混库）。
-  - 运维须在服务启动前于目标 `pantheon_guild` 库手工预置 `guilds` 集合（主键 `_id` 为正 `int64`，默认写关注 `writeConcern: majority`），并在启动配置中显式传入该集合的 32 位小写十六进制 UUID 环境变量 `PANTHEON_GUILD_UUID`。
-  - 服务启动阶段仅执行只读校验（核验 `guilds` 集合存在、集合 UUID 与 `PANTHEON_GUILD_UUID` 一致、`_id` 主键索引存在）。运行期 MongoDB 角色遵循最小权限原则，**严禁授予 `createCollection`、`createIndex`、`drop` 等 DDL 权限**。
+- **独立专用连接、账号隔离与启动校验**：
+  - **主账号保持不变**：原有 `schema.Verify` 仅允许 Player/Room 主账号 `admin.pantheon` 持有 `pantheon` 库（`user`/`spaces`）的固定精确最小权限，不能复用该账号访问公会库。原有 Player/Room 账号、`schema.Verify`、`pantheon` 库配置及 `deploy/` 部署控制器全部保持不变；Roma `app/room/internal/guild` 的 `NewProduction` 保留原签名以核验原 `db.Name()` 仍为 `pantheon`，且绝不使用原客户端访问 `pantheon_guild`。
+  - **按开关懒加载与专用参数**：当 `PANTHEON_GUILD` 未设置或为 `0` 时，服务不读取公会库环境变量，也不建立公会库连接。当 `PANTHEON_GUILD=1` 时，必须同时配置按 `profile`/`color` 隔离的独立专用连接源 `PANTHEON_GUILD_MONGO_SOURCE` 与 32 位小写十六进制集合 UUID `PANTHEON_GUILD_UUID`：
+    - `PANTHEON_GUILD_MONGO_SOURCE` 沿用 Roma 既有无协议前缀格式，**禁止**携带 `mongodb://`、`mongodb+srv://` 等协议前缀，禁止重复或歧义查询参数，禁止 `directConnection`。
+    - 认证用户必须为独立专用账号 `admin.pantheon_guild`（`authSource=admin`，非空密码），数据库路径严格为 `/pantheon_guild`，查询参数严格限定 `replicaSet=rs0`、`readPreference=primary`、`readConcernLevel=majority`、`w=majority`、`retryWrites=false`；专用客户端内部同时强制 `retryReads=false`。
+    - 服务端日志与错误返回严格禁止输出原始 URI、凭据或底层驱动原始错误文本。
+  - **单连接闭环核验与生命周期**：`NewProduction` 使用 `PANTHEON_GUILD_MONGO_SOURCE` 建立独立专用连接，并在**同一个真实连接**上按顺序完成全部核验与业务访问：
+    1. 执行 `admin.runCommand({ connectionStatus: 1, showPrivileges: true })`，核验唯一认证用户为 `admin.pantheon_guild`，且有效权限**精确等于**以下五项（严格拒绝多授、少授、越库、集群权限或 `createCollection`/`createIndex`/`drop`/`remove` 等 DDL/删除权限）：
+       - 资源 `{ db: "pantheon_guild", collection: "" }`：`["listCollections"]`
+       - 资源 `{ db: "pantheon_guild", collection: "guilds" }`：`["find", "insert", "update", "listIndexes"]`
+    2. 只读核验 `pantheon_guild` 库中仅存在手工预置的普通集合 `guilds`（无额外集合选项）、集合 UUID 与 `PANTHEON_GUILD_UUID` 一致，且仅存在默认 `_id_` 升序索引；运行期严禁执行任何 DDL。
+    3. 核验通过后，由同一专用客户端承担后续公会业务读写。任一启动核验失败时即时断开该专用连接并拒绝启动；正常停机时持有该连接至联合 `Drain` 完成后再有界断开。
+- **可独立复现的手工初始化、专属授权与配置步骤**：
+  1. 使用具备管理权限的运维账号在目标副本集（`rs0`）的 `mongosh` 中手工预建 `pantheon_guild.guilds` 并读取 32 位小写十六进制 UUID（不改动 `pantheon` 库及 `admin.pantheon`）：
+
+```js
+use pantheon_guild
+db.createCollection("guilds")
+// 核对仅存在 guilds 单集合且仅含默认 _id_ 索引
+db.getCollectionInfos()
+db.guilds.getIndexes()
+// 读取 32 位小写十六进制 UUID，作为 PANTHEON_GUILD_UUID
+db.getCollectionInfos({ name: "guilds" })[0].info.uuid.toString("hex")
+```
+
+  2. 在 `admin` 库创建精确五项权限的专用角色与独立账号 `admin.pantheon_guild`（交互输入密码，切勿将明文密码写入文档、版本库或日志）：
+
+```js
+use admin
+db.createRole({
+  role: "pantheon_guild_runtime",
+  privileges: [
+    { resource: { db: "pantheon_guild", collection: "" }, actions: ["listCollections"] },
+    { resource: { db: "pantheon_guild", collection: "guilds" }, actions: ["find", "insert", "update", "listIndexes"] }
+  ],
+  roles: []
+})
+db.createUser({
+  user: "pantheon_guild",
+  pwd: passwordPrompt(),
+  roles: [{ role: "pantheon_guild_runtime", db: "admin" }]
+})
+```
+
+  3. （可选只读自检）以 `admin.pantheon_guild` 登录目标副本集执行 `db.getSiblingDB("admin").runCommand({ connectionStatus: 1, showPrivileges: true })`，核对 `authenticatedUsers` 仅含 `admin.pantheon_guild` 且 `authenticatedUserPrivileges` 仅包含上述两项资源共五项权限。
+  4. 启动 Roma Room 时在私有进程环境中配置以下环境变量（URI 严禁加 `mongodb://` 前缀；参数仅保留下述 6 项，客户端内部自动强制 `retryReads=false`）：
+
+```sh
+export PANTHEON_GUILD=1
+export PANTHEON_GUILD_UUID="<32位小写十六进制UUID>"
+export PANTHEON_GUILD_MONGO_SOURCE="pantheon_guild:<password>@<host>:27017/pantheon_guild?authSource=admin&replicaSet=rs0&readPreference=primary&readConcernLevel=majority&w=majority&retryWrites=false"
+```
 - **冻结协议与紧凑二进制单帧字段表**：
   - 独立 Packet `mod=8`（不占用客户端既有 `1..6` 或 R52 公告下行 `mod=7`）；固定正数 `route_id` 为公会 ID（`int64 > 0`）；`Obj` 仅由 Janus 归一化（沿用 Room 外部 `Obj`/`RouteId` 约定）；`data_version=0`；禁止分片与压缩（Janus 在解压前显式拒绝压缩或分片）；`isPush` 恒为 `false`（无下行推送通知）；沿用 `TunnelResponse` 的 `index`/`obj`/`envelope`，客户端原样收到 `mod`/`seq`/`index`。
   - 操作人 `UID` 与正数 `SID` 严格取自 Janus 已认证会话，客户端不得传递操作人身份字段。

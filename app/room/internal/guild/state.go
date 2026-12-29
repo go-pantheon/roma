@@ -160,6 +160,9 @@ func decodeGuild(raw bson.Raw, id int64) (State, error) {
 				return State{}, invalid
 			}
 		}
+		if raw.Lookup("ownership", "commit").Type != 0 || raw.Lookup("ownership", "digest").Type != 0 {
+			return State{}, invalid
+		}
 		return s, nil
 	}
 

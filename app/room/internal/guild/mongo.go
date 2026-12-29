@@ -4,21 +4,36 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"log/slog"
+	"net/url"
 	"os"
+	"slices"
+	"strings"
+	"sync"
 	"time"
 
+	"github.com/go-pantheon/roma/pkg/data/mongoschema"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/sli"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 )
 
 const (
-	EnvEnabled        = "PANTHEON_GUILD"
-	EnvCollectionUUID = "PANTHEON_GUILD_UUID"
-	DatabaseName      = "pantheon_guild"
-	CollectionName    = "guilds"
+	EnvEnabled          = "PANTHEON_GUILD"
+	EnvMongoSource      = "PANTHEON_GUILD_MONGO_SOURCE"
+	EnvCollectionUUID   = "PANTHEON_GUILD_UUID"
+	PrimaryDatabaseName = "pantheon"
+	DatabaseName        = "pantheon_guild"
+	CollectionName      = "guilds"
+	RuntimeUser         = "pantheon_guild"
+	AuthSource          = "admin"
+	ReplicaSet          = "rs0"
 
 	schemaVerifyTimeout = 15 * time.Second
+	disconnectTimeout   = 3 * time.Second
 )
 
 // Enabled reports whether PANTHEON_GUILD explicitly activates the guild domain.
@@ -47,12 +62,178 @@ func expectedUUID() ([16]byte, error) {
 	return id, nil
 }
 
-// NewProduction initializes the production guild runtime backed by the
-// independent pantheon_guild database on the shared Mongo client.
-// When PANTHEON_GUILD is unset or "0", it returns (nil, safeCleanup, nil).
-// Runtime role performs read-only verification of the pre-created guilds
-// collection UUID and _id index and never executes DDL.
+func parseStrictQuery(raw string) (map[string]string, error) {
+	if raw == "" || strings.Contains(raw, ";") {
+		return nil, errors.New("invalid guild MongoDB query")
+	}
+	seen := make(map[string]string)
+	for part := range strings.SplitSeq(raw, "&") {
+		rawKey, rawVal, ok := strings.Cut(part, "=")
+		if !ok || rawKey == "" || rawVal == "" {
+			return nil, errors.New("invalid guild MongoDB query")
+		}
+		key, err := url.QueryUnescape(rawKey)
+		if err != nil || key != rawKey {
+			return nil, errors.New("invalid guild MongoDB query")
+		}
+		val, err := url.QueryUnescape(rawVal)
+		if err != nil || val == "" {
+			return nil, errors.New("invalid guild MongoDB query")
+		}
+		lower := strings.ToLower(key)
+		if _, dup := seen[lower]; dup {
+			return nil, errors.New("duplicate guild MongoDB query option")
+		}
+		seen[lower] = val
+	}
+	return seen, nil
+}
+
+func validateGuildURI(source string) (string, error) {
+	invalid := errors.New("invalid guild MongoDB target")
+	if source == "" || strings.TrimSpace(source) != source ||
+		strings.ContainsAny(source, " \t\r\n") ||
+		strings.Contains(source, "://") ||
+		strings.HasPrefix(source, "//") ||
+		!strings.HasPrefix(source, RuntimeUser+":") {
+		return "", invalid
+	}
+	uri := "mongodb://" + source
+	u, err := url.Parse(uri)
+	if err != nil || u.Scheme != "mongodb" || u.Opaque != "" || u.Fragment != "" ||
+		u.RawPath != "" || u.Host == "" || u.Path != "/"+DatabaseName || u.User == nil {
+		return "", invalid
+	}
+	pw, hasPW := u.User.Password()
+	if u.User.Username() != RuntimeUser || !hasPW || pw == "" {
+		return "", invalid
+	}
+	query, err := parseStrictQuery(u.RawQuery)
+	if err != nil || !validGuildQuery(query) {
+		return "", invalid
+	}
+	return uri, nil
+}
+
+func validGuildQuery(query map[string]string) bool {
+	return len(query) == 6 &&
+		query["authsource"] == AuthSource &&
+		query["replicaset"] == ReplicaSet &&
+		query["readpreference"] == "primary" &&
+		query["readconcernlevel"] == "majority" &&
+		query["w"] == "majority" &&
+		query["retrywrites"] == "false"
+}
+
+func validGuildClientOptions(opts *options.ClientOptions) bool {
+	return opts.Validate() == nil && len(opts.Hosts) > 0 && opts.Auth != nil &&
+		opts.Auth.Username == RuntimeUser && opts.Auth.Password != "" && opts.Auth.AuthSource == AuthSource &&
+		opts.ReplicaSet != nil && *opts.ReplicaSet == ReplicaSet &&
+		(opts.Direct == nil || !*opts.Direct) &&
+		(opts.LoadBalanced == nil || !*opts.LoadBalanced) &&
+		opts.ReadPreference != nil && opts.ReadPreference.Mode() == readpref.PrimaryMode &&
+		opts.ReadConcern != nil && opts.ReadConcern.Level == "majority" &&
+		opts.WriteConcern != nil && opts.WriteConcern.W == "majority" &&
+		(opts.WriteConcern.Journal == nil || *opts.WriteConcern.Journal) &&
+		opts.RetryWrites != nil && !*opts.RetryWrites &&
+		(opts.RetryReads == nil || !*opts.RetryReads)
+}
+
+func guildClientOptions(source string) (*options.ClientOptions, error) {
+	uri, err := validateGuildURI(source)
+	if err != nil {
+		return nil, err
+	}
+	opts := options.Client().ApplyURI(uri)
+	if !validGuildClientOptions(opts) {
+		return nil, errors.New("invalid guild MongoDB target")
+	}
+	return opts.SetReadPreference(readpref.Primary()).SetRetryReads(false), nil
+}
+
+type guildAuthUser struct {
+	User string `bson:"user"`
+	DB   string `bson:"db"`
+}
+
+type guildPrivilege struct {
+	Resource bson.M   `bson:"resource"`
+	Actions  []string `bson:"actions"`
+}
+
+type guildAuthInfo struct {
+	Users      []guildAuthUser  `bson:"authenticatedUsers"`
+	Privileges []guildPrivilege `bson:"authenticatedUserPrivileges"`
+}
+
+func (a guildAuthInfo) permits() bool {
+	if len(a.Users) != 1 || a.Users[0].User != RuntimeUser || a.Users[0].DB != AuthSource {
+		return false
+	}
+	expected := map[string][]string{
+		"":             {"listCollections"},
+		CollectionName: {"find", "insert", "listIndexes", "update"},
+	}
+	for _, p := range a.Privileges {
+		if len(p.Resource) != 2 {
+			return false
+		}
+		dbName, okDB := p.Resource["db"].(string)
+		collName, okColl := p.Resource["collection"].(string)
+		if !okDB || !okColl || dbName != DatabaseName {
+			return false
+		}
+		want, ok := expected[collName]
+		if !ok {
+			return false
+		}
+		actions := slices.Clone(p.Actions)
+		slices.Sort(actions)
+		if len(actions) == 0 || !slices.Equal(want, actions) {
+			return false
+		}
+		delete(expected, collName)
+	}
+	return len(expected) == 0
+}
+
+func authorizedGuild(ctx context.Context, client *mongo.Client) bool {
+	var status struct {
+		AuthInfo guildAuthInfo `bson:"authInfo"`
+	}
+	cmd := bson.D{{Key: "connectionStatus", Value: 1}, {Key: "showPrivileges", Value: true}}
+	return client.Database(AuthSource).RunCommand(ctx, cmd).Decode(&status) == nil && status.AuthInfo.permits()
+}
+
+func disconnectClient(client *mongo.Client) {
+	if client == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), disconnectTimeout)
+	defer cancel()
+	if err := client.Disconnect(ctx); err != nil {
+		slog.Error("guild MongoDB disconnect failed", "kind", sli.ClassifyError(err))
+	}
+}
+
+// NewProduction initializes the production guild runtime backed by a dedicated
+// MongoDB client authenticated as admin.pantheon_guild against pantheon_guild.
+// When PANTHEON_GUILD is unset or "0", it neither reads guild Mongo settings
+// nor opens a connection and returns (nil, safeCleanup, nil).
+// The primary db handle is only checked to confirm db.Name() == "pantheon" and
+// is never used to access guild data. Startup verifies exact five runtime
+// privileges, collection UUID, and _id index on the same dedicated connection
+// without executing DDL, and holds that connection until Drain completes before
+// bounded disconnect.
 func NewProduction(db *mongo.Database, node ownership.Node) (*Runtime, func(), error) {
+	return openProduction(db, node, nil)
+}
+
+func openProduction(
+	db *mongo.Database,
+	node ownership.Node,
+	configure func(*options.ClientOptions) error,
+) (*Runtime, func(), error) {
 	enabled, err := Enabled()
 	if err != nil {
 		return nil, nil, err
@@ -60,22 +241,48 @@ func NewProduction(db *mongo.Database, node ownership.Node) (*Runtime, func(), e
 	if !enabled {
 		return nil, func() {}, nil
 	}
-	if db == nil || db.Client() == nil || node == nil {
-		return nil, nil, errors.New("guild runtime requires Mongo database client and ownership node")
+	if db == nil || db.Client() == nil || db.Name() != PrimaryDatabaseName || node == nil {
+		return nil, nil, errors.New("guild runtime requires pantheon Mongo database and ownership node")
 	}
 	wantUUID, err := expectedUUID()
 	if err != nil {
 		return nil, nil, err
 	}
-	guildDB := db.Client().Database(DatabaseName)
+	source, ok := os.LookupEnv(EnvMongoSource)
+	if !ok {
+		return nil, nil, errors.New("missing PANTHEON_GUILD_MONGO_SOURCE")
+	}
+	opts, err := guildClientOptions(source)
+	if err != nil {
+		return nil, nil, err
+	}
+	if configure != nil {
+		if err := configure(opts); err != nil {
+			return nil, nil, errors.New("guild MongoDB connection failed")
+		}
+	}
+	client, err := mongo.Connect(opts)
+	if err != nil {
+		return nil, nil, errors.New("guild MongoDB connection failed")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), schemaVerifyTimeout)
 	defer cancel()
+	if !authorizedGuild(ctx, client) {
+		disconnectClient(client)
+		return nil, nil, errors.New("guild MongoDB identity or privileges unconfirmed")
+	}
+	guildDB := client.Database(DatabaseName)
 	if err := verifyCollection(ctx, guildDB, wantUUID); err != nil {
+		disconnectClient(client)
 		return nil, nil, err
 	}
 	store := ownership.NewStore(guildDB.Collection(CollectionName), "_id", node)
 	rt := New(store, node)
-	return rt, rt.Drain, nil
+	cleanup := sync.OnceFunc(func() {
+		rt.Drain()
+		disconnectClient(client)
+	})
+	return rt, cleanup, nil
 }
 
 func verifyCollection(ctx context.Context, db *mongo.Database, wantUUID [16]byte) error {
@@ -108,19 +315,12 @@ func verifySpecs(specs []mongo.CollectionSpecification, wantUUID [16]byte) error
 	if len(specs) != 1 {
 		return errors.New("unexpected guild MongoDB collections")
 	}
-	spec := specs[0]
-	if spec.Name != CollectionName || spec.Type != "collection" || spec.ReadOnly {
-		return errors.New("unexpected guild MongoDB collection specification")
-	}
-	opts, err := spec.Options.Elements()
+	opts, err := specs[0].Options.Elements()
 	if err != nil || len(opts) != 0 {
 		return errors.New("unexpected guild MongoDB collection options")
 	}
-	if spec.UUID == nil || spec.UUID.Subtype != 4 || len(spec.UUID.Data) != 16 {
-		return errors.New("unexpected guild MongoDB collection UUID")
-	}
-	got := [16]byte(spec.UUID.Data)
-	if got == [16]byte{} || got != wantUUID {
+	got, err := mongoschema.CollectionUUID(specs, CollectionName)
+	if err != nil || got != wantUUID {
 		return errors.New("guild MongoDB collection UUID mismatch")
 	}
 	return nil
