@@ -158,15 +158,6 @@ def check(package):
             raise RuntimeError(f"upgrade after catalog repair failed: {result}")
         print("missing HeroLevel rejected before READY, upgrade and reload after repair OK")
 
-        def has_table_and_id(stderr, table, item_id):
-            id_pattern = re.compile(rf"(?<!\d){item_id}(?!\d)")
-            for line in stderr.splitlines():
-                if table in line:
-                    cleaned = re.sub(r"\btime=\S+", "", line)
-                    if id_pattern.search(cleaned):
-                        return True
-            return False
-
         for table, target_id, extra in (
             ("ResourceItem", 3, {"Name": "Steak Dup", "Max": 11}),
             ("ResourcePack", 1, {"Name": "Woody Treasure Dup"}),
@@ -176,6 +167,7 @@ def check(package):
             original_rows = json.loads(target.read_text(encoding="utf-8"))
             dup = dict(next(row for row in original_rows if row["ID"] == target_id))
             dup.update(extra)
+            expected_diag = re.compile(rf"{re.escape(table)} duplicate ID={target_id}(?!\d)")
             try:
                 for pos, rows in (("first", [dup] + original_rows), ("last", original_rows + [dup])):
                     target.write_text(json.dumps(rows), encoding="utf-8")
@@ -185,7 +177,7 @@ def check(package):
                         except subprocess.TimeoutExpired as exc:
                             raise RuntimeError(f"duplicate {table} ID {target_id} ({pos}) hung on {mode}: {exc}") from exc
                         if (result.returncode == 0 or result.stdout or "READY" in result.stderr or
-                                "panic:" in result.stderr or not has_table_and_id(result.stderr, table, target_id)):
+                                "panic:" in result.stderr or not expected_diag.search(result.stderr)):
                             raise RuntimeError(
                                 f"duplicate {table} ID {target_id} ({pos}) not rejected on {mode}: {result}"
                             )

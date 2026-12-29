@@ -57,9 +57,9 @@ python3 roomdemo/run.py --room 901 --idle
 
 ### 资源表重复 ID 启动校验
 
-加载随包数据表时，`ResourceItem.json`、`ResourcePack.json` 和 `ResourceRadio.json` 不允许出现重复 ID。无论重复行放在原记录之前还是之后，`roma-player` 的 `--admin`、`--inventory` 和 `--journey`（以及 `--player`）都会在就绪前以非零状态退出，stderr 诊断定位到对应表名（`ResourceItem`、`ResourcePack` 或 `ResourceRadio`）及重复 ID，且不输出 `READY` 或业务结果。
+加载随包数据表时，`ResourceItem.json`、`ResourcePack.json` 和 `ResourceRadio.json` 不允许出现重复 ID。无论重复行放在原记录之前还是之后，`roma-player` 的 `--admin`、`--inventory`、`--journey` 以及 `python3 roomdemo/run.py --player` 都会在就绪前以非零状态退出，stderr 诊断定位到对应表名（`ResourceItem`、`ResourcePack` 或 `ResourceRadio`）及重复 ID，且不输出 `READY` 或业务结果。
 
-单条合法记录仍可正常加载（例如只保留一条 `ID=3` 且 `Max=11` 的道具记录）。可在独立临时副本中按下方命令核对重复拒启、合法单条对照和还原原表后的恢复，只改临时副本，勿修改原解包目录。
+单条合法记录仍可正常加载（例如只保留一条 `ID=3` 且 `Max=11` 的道具记录）。可在独立临时副本中按下方命令核对重复拒启、合法单条 `Max=11` 管理查询对照和还原原表后的恢复，只改临时副本，勿修改原解包目录。
 
 ```sh
 trial=$(mktemp -d)
@@ -74,6 +74,17 @@ PY
 "$trial/roomdemo/roma-player" --admin
 "$trial/roomdemo/roma-player" --inventory
 "$trial/roomdemo/roma-player" --journey
+cp roomdemo/catalog/ResourceItem.json "$trial/roomdemo/catalog/"
+python3 - "$trial/roomdemo/catalog/ResourceItem.json" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+rows = json.loads(p.read_text(encoding="utf-8"))
+for r in rows:
+    if r["ID"] == 3:
+        r["Max"] = 11
+p.write_text(json.dumps(rows), encoding="utf-8")
+PY
+"$trial/roomdemo/roma-player" --admin
 cp roomdemo/catalog/ResourceItem.json "$trial/roomdemo/catalog/"
 python3 "$trial/roomdemo/run.py" --inventory
 ```
