@@ -20,6 +20,7 @@ import (
 	"github.com/go-pantheon/roma/app/broadcaster/internal/core"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/data"
 	push "github.com/go-pantheon/roma/gen/api/server/broadcaster/service/push/v1"
+	result "github.com/go-pantheon/roma/pkg/multicast"
 	"github.com/redis/go-redis/v9"
 	"google.golang.org/protobuf/proto"
 )
@@ -63,19 +64,15 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if _, err := fmt.Fprintln(out, "公开消息演示使用本地 RESP 代理和模拟消费者。代理接收或消费者读取均不代表玩家已读。"); err != nil {
 		return err
 	}
-	if err := multicast(ctx, partial); err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintln(out, "场景一：5 名模拟玩家，21 无路由，跳过。向 3 个端点各提交一次。\n慢端暂停读取时，正常端已读取 17、18 的合并消息。慢端恢复后读取 19 的消息，20 所在端点明确拒绝。整次调用失败，未重发。"); err != nil {
-		return err
-	}
-	if err := multicast(ctx, lostReply); err != nil {
-		return err
+	for _, phase := range []scenario{noRoute, partial, lostReply, zeroThenLost} {
+		if err := multicast(ctx, phase, out); err != nil {
+			return err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_, err := fmt.Fprintln(out, "场景二：代理收到 3 条发布，只回复 1 条便断开连接。另 2 条的结果对发送方未知。整次调用失败，未重发。\n本地消费者实际读取了 3 条消息。\nBROADCAST OK")
+	_, err := fmt.Fprintln(out, "BROADCAST OK")
 	return err
 }
 
@@ -85,7 +82,26 @@ const (
 	healthy scenario = iota
 	partial
 	lostReply
+	noRoute
+	zeroThenLost
 )
+
+func showReport(out io.Writer, mode scenario, r result.Report) error {
+	var detail string
+	switch mode {
+	case noRoute:
+		_, err := fmt.Fprintf(out, "无路由 %d 人，未发布。\n", r.Missing)
+		return err
+	case partial:
+		detail = "慢端暂停时正常端收到 17 和 18 的合并消息。慢端恢复后读取 19 的消息，20 所在端点明确拒绝。"
+	case lostReply:
+		detail = "代理只回复第一条就断开。三个模拟消费端均读到消息，未重发。"
+	case zeroThenLost:
+		detail = "首条回复订阅数为 0，随后断开。零订阅仍算发布确认，不能当成用户收到。"
+	}
+	_, err := fmt.Fprintf(out, "无路由 %d 人。按端点统计，确认 %d，拒绝 %d，未知 %d。%s\n", r.Missing, r.Confirmed, r.Rejected, r.Unknown, detail)
+	return err
+}
 
 func routeKey(id int64) string {
 	return routetable.Key("janus.gate.interface", "blue", id)
@@ -98,7 +114,15 @@ func announcement() *push.MulticastRequest {
 	}
 }
 
-func multicast(ctx context.Context, mode scenario) error {
+func newService(client redis.UniversalClient) (*service.BroadcasterService, *core.RouteTableManager) {
+	log := slog.Default()
+	routes, _ := core.NewRouteTableManager(client)
+	pub := domain.NewPubDomain(data.NewPubSubManager(client, log), routes, log)
+	svc := service.NewBroadcasterService(biz.NewBroadcasterUsecase(pub, log), log)
+	return svc, routes
+}
+
+func multicast(ctx context.Context, mode scenario, out io.Writer) error {
 	p := &proxy{
 		values: map[string]string{routeKey(17): "A", routeKey(18): "A", routeKey(19): "B", routeKey(20): "C"},
 		inbox:  make(map[string]chan string), batch: 3,
@@ -106,8 +130,11 @@ func multicast(ctx context.Context, mode scenario) error {
 	switch mode {
 	case partial:
 		p.reject = "C"
-	case lostReply:
+	case lostReply, zeroThenLost:
 		p.drop = "publish"
+		p.zeroFirst = mode == zeroThenLost
+	case noRoute:
+		clear(p.values)
 	}
 	for _, topic := range []string{"A", "B", "C"} {
 		p.inbox[topic] = make(chan string, 8)
@@ -121,14 +148,11 @@ func multicast(ctx context.Context, mode scenario) error {
 	}()
 	<-ready
 
-	var resp *push.MulticastResponse
+	var report result.Report
 	var rpcErr error
 	err := p.exchange(ctx, func(client redis.UniversalClient) error {
-		log := slog.Default()
-		routes, _ := core.NewRouteTableManager(client)
-		pub := domain.NewPubDomain(data.NewPubSubManager(client, log), routes, log)
-		svc := service.NewBroadcasterService(biz.NewBroadcasterUsecase(pub, log), log)
-		resp, rpcErr = svc.Multicast(ctx, announcement())
+		svc, routes := newService(client)
+		report, rpcErr = svc.MulticastWithReport(ctx, announcement())
 		return routes.Stop(ctx)
 	})
 	for _, queue := range p.inbox {
@@ -144,31 +168,38 @@ func multicast(ctx context.Context, mode scenario) error {
 	if err := p.verify(mode, read); err != nil {
 		return err
 	}
-	if pending != 1 {
+	if mode != noRoute && mode != zeroThenLost && pending != 1 {
 		return fmt.Errorf("正常端读取时，慢端积压 %d 条，预期 1 条", pending)
 	}
-	if mode == healthy {
-		if rpcErr != nil {
-			return rpcErr
-		}
-		if resp == nil {
-			return errors.New("正常批次未返回响应")
-		}
-		return nil
+	if err := checkReport(mode, report, rpcErr); err != nil {
+		return err
 	}
-	if resp != nil || rpcErr == nil {
-		return errors.New("未观察到整次调用失败")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return showReport(out, mode, report)
+}
+
+func checkReport(mode scenario, report result.Report, rpcErr error) error {
+	want := result.Report{Missing: 1, Confirmed: 3}
+	switch mode {
+	case partial:
+		want.Confirmed, want.Rejected = 2, 1
+	case lostReply, zeroThenLost:
+		want.Confirmed, want.Unknown = 1, 2
+	case noRoute:
+		want = result.Report{Missing: 5}
+	}
+	if report != want {
+		return fmt.Errorf("服务汇总 %v 与实际场景不符，预期 %v", report, want)
+	}
+	if mode == healthy {
+		return rpcErr
 	}
 	if !errors.Is(rpcErr, xerrors.ErrAPIDBFailed) {
-		return fmt.Errorf("失败类型不符：%w", rpcErr)
+		return errors.Join(errors.New("未收到明确的失败状态"), rpcErr)
 	}
-	if mode == partial && !strings.Contains(rpcErr.Error(), "demo refused") {
-		return fmt.Errorf("缺少明确拒绝错误：%w", rpcErr)
-	}
-	if mode == lostReply && !strings.Contains(rpcErr.Error(), "EOF") {
-		return fmt.Errorf("未观察到应答中断：%w", rpcErr)
-	}
-	return ctx.Err()
+	return nil
 }
 
 func consume(queue <-chan string) []string {
@@ -190,6 +221,12 @@ func (p *proxy) verify(mode scenario, read map[string][]string) error {
 		return errors.New("未一次查询完整名单")
 	}
 	pubs := p.commands[1:]
+	if mode == noRoute {
+		if len(pubs) != 0 {
+			return errors.New("无路由时仍然发布")
+		}
+		return nil
+	}
 	if len(pubs) != len(want) {
 		return fmt.Errorf("跨 %d 个连接观测到 PUBLISH 总数 %d，预期 %d", p.connections, len(pubs), len(want))
 	}
@@ -206,21 +243,27 @@ func (p *proxy) verify(mode scenario, read map[string][]string) error {
 			return fmt.Errorf("端点 %s 的收件人或消息体不符，实际名单 %v", topic, msg.Uids)
 		}
 		delete(want, topic)
-		reply := accepted
-		if mode == lostReply && i > 0 {
-			reply = ""
+		if err := verifyReply(mode, i, cmd, read[topic]); err != nil {
+			return err
 		}
-		if mode == partial && topic == "C" {
-			reply = refused
-			if len(read[topic]) != 0 {
-				return errors.New("拒绝应答或消费记录不符")
-			}
-		} else if !slices.Equal(read[topic], []string{payload}) {
-			return fmt.Errorf("端点 %s 未恰好读取一次原消息", topic)
-		}
-		if cmd.reply != reply {
-			return fmt.Errorf("端点 %s 的代理应答异常 %q", topic, cmd.reply)
-		}
+	}
+	return nil
+}
+
+func verifyReply(mode scenario, i int, cmd *command, read []string) error {
+	topic, payload := cmd.args[1], cmd.args[2]
+	reply := accepted
+	want := []string{payload}
+	switch {
+	case mode == zeroThenLost && i == 0:
+		reply, want = zeroSubscribers, nil
+	case mode == partial && topic == "C":
+		reply, want = refused, nil
+	case (mode == lostReply || mode == zeroThenLost) && i > 0:
+		reply = ""
+	}
+	if cmd.reply != reply || !slices.Equal(read, want) {
+		return fmt.Errorf("端点 %s 的代理应答或消费记录不符", topic)
 	}
 	return nil
 }

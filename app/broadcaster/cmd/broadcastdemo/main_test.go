@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"io"
 	"log/slog"
 	"testing"
 	"time"
@@ -15,21 +16,21 @@ func TestBroadcastLostReply(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	require.NoError(t, multicast(ctx, lostReply))
+	require.NoError(t, multicast(ctx, lostReply, io.Discard))
 }
 
 func TestBroadcastHealthy(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	require.NoError(t, multicast(ctx, healthy))
+	require.NoError(t, multicast(ctx, healthy, io.Discard))
 }
 
 func TestBroadcastPartialFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	require.NoError(t, multicast(ctx, partial))
+	require.NoError(t, multicast(ctx, partial, io.Discard))
 }
 
 func TestReadPipelineRetries(t *testing.T) {

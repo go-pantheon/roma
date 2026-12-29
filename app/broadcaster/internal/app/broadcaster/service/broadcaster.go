@@ -6,6 +6,8 @@ import (
 
 	"github.com/go-pantheon/roma/app/broadcaster/internal/app/broadcaster/biz"
 	v1 "github.com/go-pantheon/roma/gen/api/server/broadcaster/service/push/v1"
+	"github.com/go-pantheon/roma/pkg/multicast"
+	"google.golang.org/grpc"
 )
 
 type BroadcasterService struct {
@@ -31,11 +33,20 @@ func (s *BroadcasterService) Push(ctx context.Context, req *v1.PushRequest) (*v1
 }
 
 func (s *BroadcasterService) Multicast(ctx context.Context, req *v1.MulticastRequest) (*v1.MulticastResponse, error) {
-	err := s.uc.Multicast(ctx, req.Uids, req.Color, req.Bodies)
+	report, err := s.MulticastWithReport(ctx, req)
+	if report != (multicast.Report{}) && grpc.ServerTransportStreamFromContext(ctx) != nil {
+		if trailerErr := grpc.SetTrailer(ctx, report.Trailer()); trailerErr != nil && err == nil {
+			return nil, trailerErr
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
 	return &v1.MulticastResponse{}, nil
+}
+
+func (s *BroadcasterService) MulticastWithReport(ctx context.Context, req *v1.MulticastRequest) (multicast.Report, error) {
+	return s.uc.MulticastWithReport(ctx, req.GetUids(), req.GetColor(), req.GetBodies())
 }
 
 func (s *BroadcasterService) Broadcast(ctx context.Context, req *v1.BroadcastRequest) (*v1.BroadcastResponse, error) {

@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	accepted = ":1\r\n"
-	refused  = "-ERR demo refused\r\n"
+	zeroSubscribers = ":0\r\n"
+	accepted        = ":1\r\n"
+	refused         = "-ERR demo refused\r\n"
 )
 
 type command struct {
@@ -33,6 +34,7 @@ type command struct {
 type proxy struct {
 	values      map[string]string
 	inbox       map[string]chan string
+	zeroFirst   bool
 	reject      string
 	batch       int
 	connections int
@@ -157,6 +159,10 @@ func (p *proxy) respond(conn net.Conn, r *bufio.Reader, id int, args []string, d
 		p.mu.Lock()
 		p.commands = append(p.commands, &batch[i])
 		p.mu.Unlock()
+		if p.zeroFirst && op == "publish" && drop && i == 0 {
+			replies[i] = zeroSubscribers
+			continue
+		}
 		reply, err := p.execute(op, args)
 		if err != nil {
 			return err

@@ -7,6 +7,7 @@ import (
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/app/broadcaster/domain"
 	v1 "github.com/go-pantheon/roma/gen/api/server/broadcaster/service/push/v1"
+	"github.com/go-pantheon/roma/pkg/multicast"
 )
 
 type BroadcasterUsecase struct {
@@ -30,10 +31,16 @@ func (uc *BroadcasterUsecase) Push(ctx context.Context, uid int64, color string,
 }
 
 func (uc *BroadcasterUsecase) Multicast(ctx context.Context, uids []int64, color string, bodies []*v1.PushBody) error {
-	if err := uc.pubDo.Multicast(ctx, uids, color, bodies); err != nil {
-		return xerrors.APIDBFailed(err.Error())
+	_, err := uc.MulticastWithReport(ctx, uids, color, bodies)
+	return err
+}
+
+func (uc *BroadcasterUsecase) MulticastWithReport(ctx context.Context, uids []int64, color string, bodies []*v1.PushBody) (multicast.Report, error) {
+	report, err := uc.pubDo.MulticastWithReport(ctx, uids, color, bodies)
+	if err != nil {
+		return report, xerrors.APIDBFailed(err.Error())
 	}
-	return nil
+	return report, nil
 }
 
 func (uc *BroadcasterUsecase) Broadcast(ctx context.Context, color string, sid int64, bodies []*v1.PushBody) error {

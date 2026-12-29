@@ -2,8 +2,12 @@ package data
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"maps"
+	"slices"
 
+	"github.com/go-pantheon/roma/pkg/multicast"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -46,4 +50,67 @@ func (p *PubSubManager) BatchPublishForEach(ctx context.Context, f func(pipe red
 	}
 	_, err := pipe.Exec(ctx)
 	return err
+}
+
+// PublishBatch publishes one message per endpoint in a single pure PUBLISH
+// pipeline and returns per-endpoint confirmation counts (leaving Missing zero).
+func (p *PubSubManager) PublishBatch(ctx context.Context, payloads map[string][]byte) (multicast.Report, error) {
+	if len(payloads) == 0 {
+		return multicast.Report{}, nil
+	}
+
+	topics := slices.Sorted(maps.Keys(payloads))
+	pipe := p.redis.Pipeline()
+	cmds := make([]*redis.IntCmd, 0, len(topics))
+	for _, topic := range topics {
+		cmd := pipe.Publish(ctx, topic, payloads[topic])
+		if cmd == nil {
+			return multicast.Report{}, errors.New("nil publish command")
+		}
+		if err := cmd.Err(); err != nil {
+			return multicast.Report{}, err
+		}
+		cmds = append(cmds, cmd)
+	}
+
+	rec := newPublishBatchRecorder(cmds)
+	_, execErr := pipe.Exec(withPublishBatchRecorder(ctx, rec))
+
+	return rec.report(cmds, execErr)
+}
+
+// go-redis may stamp an earlier success with a later transport error.
+// Only the initial decode proves confirmation in a failed pipeline.
+func (r *publishBatchRecorder) report(cmds []*redis.IntCmd, execErr error) (multicast.Report, error) {
+	var report multicast.Report
+	firstErr := execErr
+	for _, cmd := range cmds {
+		seen, err := r.lookup(cmd)
+		if !seen {
+			err = cmd.Err()
+			if err == nil && execErr != nil {
+				report.Unknown++
+				continue
+			}
+		}
+		if err == nil && cmd.Val() < 0 {
+			err = errors.New("invalid negative subscriber count")
+		}
+		var rejection redis.Error
+		switch {
+		case err == nil:
+			report.Confirmed++
+		case !errors.Is(err, redis.Nil) && errors.As(err, &rejection):
+			report.Rejected++
+		default:
+			report.Unknown++
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr != nil && report.Confirmed == len(cmds) {
+		return multicast.Report{Unknown: len(cmds)}, firstErr
+	}
+	return report, firstErr
 }

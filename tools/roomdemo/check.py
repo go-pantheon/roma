@@ -23,7 +23,11 @@ def check(package):
                 raise RuntimeError(f"conflicting broadcast modes accepted: {result}")
         for _ in range(2):
             result = invoke(*launcher, "--broadcast")
-            if result.returncode or not result.stdout.endswith("完成 · 公开多播 · 部分失败未重发\n"):
+            if (result.returncode or
+                    "无路由 5 人，未发布" not in result.stdout or
+                    "确认 2，拒绝 1，未知 0" not in result.stdout or
+                    "确认 1，拒绝 0，未知 2" not in result.stdout or
+                    not result.stdout.endswith("完成 · 公开多播 · 部分失败未重发\n")):
                 raise RuntimeError(f"broadcast failed: {result}")
         # A launcher by itself must never produce a success marker.
         alone = shutil.copy(package / "run.py", empty)

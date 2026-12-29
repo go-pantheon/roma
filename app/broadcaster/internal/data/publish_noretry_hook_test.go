@@ -3,6 +3,7 @@ package data
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"testing"
 
@@ -175,4 +176,63 @@ func TestPublishHookPreservesClientAndCleanup(t *testing.T) {
 			require.Empty(t, rec.hooks)
 		}
 	}
+}
+
+func TestPublishPipelineNoRetryHookCapturesFirstDecodeAndPreservesErr(t *testing.T) {
+	t.Parallel()
+
+	hook := publishPipelineNoRetryHook{}
+	baseCtx := t.Context()
+
+	pub1 := redis.NewIntCmd(baseCtx, "publish", "gw-a", "m1")
+	pub2 := redis.NewIntCmd(baseCtx, "publish", "gw-b", "m2")
+	pub3 := redis.NewIntCmd(baseCtx, "publish", "gw-c", "m3")
+	rec := newPublishBatchRecorder([]*redis.IntCmd{pub1, pub2, pub3})
+	ctx := withPublishBatchRecorder(baseCtx, rec)
+
+	err := hook.ProcessPipelineHook(func(_ context.Context, cmds []redis.Cmder) error {
+		// Simulate go-redis v9.24.1 pipelineReadCmdsWithFlags + generalProcessPipelineFrom:
+		// pub1 decodes :0 (SetErr(nil)), pub2 hits io.EOF, pub3 is stamped with io.EOF,
+		// and then setCmdsErr overwrites pub1 because its rawErr() is still nil.
+		cmds[0].SetErr(nil)
+		cmds[1].SetErr(io.EOF)
+		cmds[2].SetErr(io.EOF)
+		cmds[0].SetErr(io.EOF)
+		return io.EOF
+	})(ctx, []redis.Cmder{pub1, pub2, pub3})
+
+	require.ErrorIs(t, err, io.EOF)
+	// Original error propagation onto the command itself must be preserved.
+	require.ErrorIs(t, pub1.Err(), io.EOF)
+	require.ErrorIs(t, pub2.Err(), io.EOF)
+	require.ErrorIs(t, pub3.Err(), io.EOF)
+
+	require.Len(t, rec.entries, 3)
+	seen1, err1 := rec.lookup(pub1)
+	require.True(t, seen1)
+	require.NoError(t, err1)
+	seen2, err2 := rec.lookup(pub2)
+	require.True(t, seen2)
+	require.ErrorIs(t, err2, io.EOF)
+	seen3, err3 := rec.lookup(pub3)
+	require.True(t, seen3)
+	require.ErrorIs(t, err3, io.EOF)
+
+	// Batch isolation: another pure PUBLISH pipeline sharing ctx or without recorder
+	// must still enforce NoRetry without leaking into rec.
+	other := redis.NewIntCmd(baseCtx, "publish", "gw-other", "m-other")
+	otherErr := errors.New("other batch error")
+	var otherSeen []redis.Cmder
+	err = hook.ProcessPipelineHook(func(_ context.Context, cmds []redis.Cmder) error {
+		otherSeen = cmds
+		cmds[0].SetErr(otherErr)
+		return otherErr
+	})(ctx, []redis.Cmder{other})
+	require.ErrorIs(t, err, otherErr)
+	require.Len(t, otherSeen, 1)
+	require.True(t, otherSeen[0].NoRetry())
+	require.ErrorIs(t, other.Err(), otherErr)
+	seenOther, errOther := rec.lookup(other)
+	require.False(t, seenOther)
+	require.NoError(t, errOther)
 }
