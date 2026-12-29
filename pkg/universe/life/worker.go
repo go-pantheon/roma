@@ -202,6 +202,16 @@ func (e *emitter) EmitEvent(t WorkerEventType, args ...WithArg) error {
 	})
 }
 
+// Only the caller starting a normal drain after offline work or idle expiry
+// may let Connect wait for this worker. Release can invalidate p before done.
+func (w *Worker) stopIdleLocked() {
+	if w.stopping {
+		return
+	}
+	w.idleStop = w.mgr.accepting() && w.p.Valid() && w.mgr.node.Valid()
+	w.stopLocked()
+}
+
 func (w *Worker) stopLocked() {
 	if w.stopping {
 		return
@@ -279,9 +289,8 @@ func (w *Worker) tick(f EventFunc) error {
 	ownership.Progress(w.mgr.node)
 	w.mu.Lock()
 	s := w.session
-	if s == nil && !w.idleUntil.IsZero() && !time.Now().Before(w.idleUntil) && !w.stopping {
-		w.idleStop = true
-		w.stopLocked()
+	if s == nil && !w.idleUntil.IsZero() && !time.Now().Before(w.idleUntil) {
+		w.stopIdleLocked()
 	}
 	w.mu.Unlock()
 	if s == nil || !w.mgr.accepting() {

@@ -104,7 +104,7 @@ def check(package):
             if result.returncode != 2 or result.stdout:
                 raise RuntimeError(f"conflicting player idle modes accepted: {result}")
         result = invoke(*launcher, "--player-idle")
-        if (result.returncode or "短期限连接已超时退出" not in result.stdout or
+        if (result.returncode or "奖励仅入账一次" not in result.stdout or "短期限连接已超时退出" not in result.stdout or
                 "余额为 1" not in result.stdout or
                 not result.stdout.endswith("完成 · 玩家 17 · 第 2 代 · 已重载并释放\n")):
             raise RuntimeError(f"idle rebind failed: {result}")

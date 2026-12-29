@@ -161,7 +161,7 @@ func (m *Manager) Execute(ctx context.Context, oid int64, r Responsive, f EventF
 	w.mu.Lock()
 	unbound := w.session == nil && w.idleUntil.IsZero()
 	if unbound {
-		w.stopLocked()
+		w.stopIdleLocked()
 	}
 	w.mu.Unlock()
 	if unbound {
