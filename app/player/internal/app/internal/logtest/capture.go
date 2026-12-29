@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-pantheon/roma/pkg/sli"
 	"github.com/stretchr/testify/require"
@@ -122,11 +123,14 @@ func (h *captureHandler) Handle(ctx context.Context, r slog.Record) error {
 	}
 	r.Attrs(recordAttr)
 
+	clean := r.Clone()
+	clean.Time = time.Time{}
+
 	ctxLeak := false
 	if ctx != nil {
 		if v, ok := ctx.Value(ctxKey{}).(string); ok && v != "" {
 			ctxLeak = true
-			r.AddAttrs(slog.String("leaked_ctx", v))
+			clean.AddAttrs(slog.String("leaked_ctx", v))
 		}
 		if _, ok := ctx.(interface{ UID() int64 }); ok {
 			ctxLeak = true
@@ -141,7 +145,7 @@ func (h *captureHandler) Handle(ctx context.Context, r slog.Record) error {
 		Dups:    dups,
 		CtxLeak: ctxLeak,
 	})
-	err := h.next.Handle(ctx, r)
+	err := h.next.Handle(ctx, clean)
 	h.capture.mu.Unlock()
 	return err
 }
