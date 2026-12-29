@@ -218,7 +218,7 @@ func (do *StorageDomain) UsePack(ctx core.Context, packData *gamedata.ResourcePa
 			staged.Items[id] = object.NewItemInfo(existing.Data(), current)
 		}
 		if current > maxAmt || amount > maxAmt-current {
-			return nil, errors.Errorf("storage item %d exceeds max %d", id, maxAmt)
+			return nil, errors.Wrapf(zerrors.ErrStorageItemCapacity, "storage item %d exceeds max %d", id, maxAmt)
 		}
 		if err := staged.AddItemAt(d, amount, now); err != nil {
 			return nil, err

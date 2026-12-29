@@ -20,6 +20,7 @@ var (
 )
 
 var (
+	ErrStorageItemCapacity = errors.New("insufficient storage item capacity")
 	ErrStoragePackNotFound = errors.New("storage pack not found")
 	ErrStorageItemNotFound = errors.New("storage item not found")
 )

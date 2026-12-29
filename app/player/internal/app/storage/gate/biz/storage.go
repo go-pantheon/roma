@@ -48,7 +48,7 @@ func (uc *StorageUseCase) onSecondTick(ctx core.Context) error {
 }
 
 func (uc *StorageUseCase) UsePack(ctx core.Context, cs *climsg.CSUsePack) (*climsg.SCUsePack, error) {
-	sc := &climsg.SCUsePack{}
+	sc := &climsg.SCUsePack{Id: cs.Id}
 
 	packData := gamedata.GetResourcePackData(cs.Id)
 	if packData == nil {
@@ -58,9 +58,12 @@ func (uc *StorageUseCase) UsePack(ctx core.Context, cs *climsg.CSUsePack) (*clim
 
 	prizes, err := uc.do.UsePack(ctx, packData)
 	if err != nil {
-		if errors.Is(err, zerrors.ErrStoragePackNotFound) {
+		switch {
+		case errors.Is(err, zerrors.ErrStoragePackNotFound):
 			sc.Code = climsg.SCUsePack_ErrPackNotExist
-		} else {
+		case errors.Is(err, zerrors.ErrStorageItemCapacity):
+			sc.Code = climsg.SCUsePack_ErrPackLimit
+		default:
 			uc.log.ErrorContext(ctx, "use pack failed", "uid", ctx.UID(), "error", err)
 
 			sc.Code = climsg.SCUsePack_ErrUnspecified

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	dev "github.com/go-pantheon/roma/app/player/internal/app/dev/gate/biz"
+	inventoryCmd "github.com/go-pantheon/roma/app/player/internal/app/dev/gate/cmds/storage"
 	commands "github.com/go-pantheon/roma/app/player/internal/app/dev/gate/cmds/system"
 	devsvc "github.com/go-pantheon/roma/app/player/internal/app/dev/gate/service"
 	hero "github.com/go-pantheon/roma/app/player/internal/app/hero/gate/biz"
@@ -51,6 +52,9 @@ func journeyRuntime(repo *memoryUserRepo) (*core.Manager, intra.TunnelServiceSer
 	commands.NewShowTimeCommander(developer)
 	commands.NewChangeTimeCommander(developer)
 	inventory := items.NewStorageDomain(log)
+	inventoryCmd.NewAddItemCommander(developer, inventory)
+	inventoryCmd.NewSubItemCommander(developer, inventory)
+	inventoryCmd.NewAddPackCommander(developer, inventory)
 	h := hero.NewHeroUseCase(mgr, log, heroes.NewHeroDomain(log), inventory)
 	s := storage.NewStorageUseCase(mgr, log, inventory, plunder.NewPlunderDomain(log))
 	clock := system.NewSystemUseCase(mgr, log)

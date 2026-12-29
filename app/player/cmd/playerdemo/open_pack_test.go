@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"regexp"
 	"testing"
 
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	"github.com/go-pantheon/roma/gamedata"
+	msg "github.com/go-pantheon/roma/gen/api/client/message"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/stretchr/testify/require"
@@ -123,4 +125,27 @@ func TestOpenPackFullCapacityLeavesSaveUnchanged(t *testing.T) {
 	require.Equal(t, item1Max, afterItems[demoGuaranteedID])
 	require.GreaterOrEqual(t, afterItems[demoRecoveryID], uint64(10))
 	require.LessOrEqual(t, afterItems[demoRecoveryID], item3Max)
+}
+
+func TestPackNotFoundEchoesID(t *testing.T) {
+	t.Parallel()
+	require.NoError(t, loadTestCatalog())
+	repo := newMemoryUserRepo(newLocalNode("absent"), false)
+	mgr, _, uc := newOpenPackRuntime(repo, nil)
+	session, err := connectDemo(mgr, t.Context(), "missing")
+	require.NoError(t, err)
+	err = session.Call(func(c life.Context, _ *ownership.Window) error {
+		for _, id := range []int64{demoPackID, 99999} {
+			reply, e := uc.UsePack(c.(core.Context), &msg.CSUsePack{Id: id})
+			if e != nil {
+				return e
+			}
+			if reply.GetId() != id || reply.GetCode() != msg.SCUsePack_ErrPackNotExist || len(reply.GetPrizes()) != 0 {
+				return fmt.Errorf("missing pack %d: %v", id, reply)
+			}
+		}
+		return nil
+	})
+	session.Close()
+	require.NoError(t, finishPlayer(t.Context(), mgr, err))
 }

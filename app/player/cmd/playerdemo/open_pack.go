@@ -195,8 +195,8 @@ func verifyFullPackRejected(ctx core.Context, storageUC *storagebiz.StorageUseCa
 	if err != nil {
 		return err
 	}
-	if reply == nil || reply.Code != msg.SCUsePack_ErrUnspecified || len(reply.Prizes) != 0 {
-		return fmt.Errorf("满额开包应被拒绝，实际返回 code=%v prizes=%v", reply.GetCode(), reply.GetPrizes())
+	if reply == nil || reply.Id != demoPackID || reply.Code != msg.SCUsePack_ErrPackLimit || len(reply.Prizes) != 0 {
+		return fmt.Errorf("满额开包应被拒绝，实际返回 id=%d code=%v prizes=%v", reply.GetId(), reply.GetCode(), reply.GetPrizes())
 	}
 	if dirty, _ := ctx.Changes(); dirty {
 		return errors.New("满额开包失败后不应标记脏状态")
@@ -224,7 +224,7 @@ func openSinglePack(ctx core.Context, storageUC *storagebiz.StorageUseCase, pack
 	if err != nil {
 		return openPackOutcome{}, err
 	}
-	if reply == nil || reply.Code != msg.SCUsePack_Succeeded || len(reply.Prizes) == 0 {
+	if reply == nil || reply.Id != demoPackID || reply.Code != msg.SCUsePack_Succeeded || len(reply.Prizes) == 0 {
 		return openPackOutcome{}, fmt.Errorf("正常开包失败：code=%v prizes=%v", reply.GetCode(), reply.GetPrizes())
 	}
 	if len(*openedGroups) != 1 {
