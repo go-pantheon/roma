@@ -28,6 +28,10 @@ func TestRecoveryFractionalPeriod(t *testing.T) {
 	t.Parallel()
 	start := time.Unix(1700000000, 0)
 	rec := RecoveryInfo{max: 100, updatedAt: start, recoverPerSec: 0.4}
+	rec.StartAfterSpend(start.Add(2*time.Second), 100)
+	if grant, ok := rec.PreviewRecover(start.Add(3 * time.Second)); !ok || grant != 1 {
+		t.Fatalf("fractional recovery after spend: %d, %t", grant, ok)
+	}
 	now := start.Add(4 * time.Second)
 	if got := rec.Recover(now); got != 1 || rec.updatedAt != now || rec.Recover(now.Add(time.Second)) != 0 {
 		t.Fatalf("grant=%d timer=%v", got, rec.updatedAt)

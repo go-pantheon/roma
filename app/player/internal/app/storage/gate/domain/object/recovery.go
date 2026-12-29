@@ -63,14 +63,13 @@ func (o *RecoveryInfo) PreviewBalance(ctime time.Time, balance uint64) (uint64, 
 	}
 
 	// Use the same second precision as the stored checkpoint, even before reload.
-	period := 1 / o.recoverPerSec
-	if period >= 1 && period < math.MaxInt64 && period == math.Trunc(period) {
+	if period := o.wholePeriod(); period != 0 {
 		now, start := ctime.Unix(), o.updatedAt.Unix()
 		if now <= start {
 			return 0, o.updatedAt, false
 		}
 		elapsed := uint64(now) - uint64(start)
-		count := elapsed / uint64(period)
+		count := elapsed / period
 		if count == 0 {
 			return 0, o.updatedAt, false
 		}
@@ -78,7 +77,7 @@ func (o *RecoveryInfo) PreviewBalance(ctime time.Time, balance uint64) (uint64, 
 		if balance >= o.max || count >= o.max-balance {
 			return min(count, o.max), ctime, true
 		}
-		return count, time.Unix(now-int64(elapsed%uint64(period)), 0), true
+		return count, time.Unix(now-int64(elapsed%period), 0), true
 	}
 
 	seconds := int64(ctime.Sub(o.updatedAt).Seconds())
@@ -103,9 +102,17 @@ func (o *RecoveryInfo) PreviewBalance(ctime time.Time, balance uint64) (uint64, 
 	return toAdd, ctime, true
 }
 
+func (o *RecoveryInfo) wholePeriod() uint64 {
+	p := 1 / o.recoverPerSec
+	if p >= 1 && p < math.MaxInt64 && p == math.Trunc(p) {
+		return uint64(p)
+	}
+	return 0
+}
+
 // StartAfterSpend discards time spent at or above capacity without rewinding the clock.
 func (o *RecoveryInfo) StartAfterSpend(ctime time.Time, before uint64) {
-	if before >= o.max && ctime.After(o.updatedAt) {
+	if before >= o.max && o.wholePeriod() != 0 && ctime.After(o.updatedAt) {
 		o.updatedAt = ctime
 	}
 }
