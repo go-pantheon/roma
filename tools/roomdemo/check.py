@@ -39,6 +39,33 @@ def check(package):
         if bad_notice.returncode == 0 or "NOTICE_OK" in bad_notice.stdout or not bad_notice.stderr:
             raise RuntimeError(f"unexpected notice demo arguments accepted: {bad_notice}")
         print("lares notice admission, log sanitization and drain OK")
+
+        registry_dir = package / "registry"
+        for name in ("layout.py", "registration.py", "controller.py", "registry_demo.py"):
+            if not (registry_dir / name).is_file():
+                raise RuntimeError(f"missing packaged registry file: {name}")
+        registry_script = registry_dir / "registry_demo.py"
+        # Use -B (not -I) so flat sibling imports inside roomdemo/registry resolve cleanly.
+        registry = invoke(sys.executable, "-B", registry_script)
+        for marker in (
+            "正式状态转换与校验均由 controller.py 和 registration.py 执行",
+            "两代正常启停与同名重启通过：7 节点（含 broadcaster-0/notice-0）",
+            "两代进程身份完全隔离",
+            "写前预检拒绝通过：不支持布局/槽位、缺失广播来源名单及公告建表前提均在启动写前阻断",
+            "外来标记拒绝通过：外来 pending 标记在预检拒启且原样保留，外来广播投票在注册核验拒绝并阻断清理",
+            "错代拒绝通过：排空回执代次不匹配立即中止，0 次清理事务，7 条 pending 完整保留",
+            "未排空拒绝通过：在途未归零且 readyz 未关闭时立即中止，0 次清理事务，7 条 pending 完整保留",
+            "业务失败拒绝通过：released 完成后业务核账返回未知立即中止，0 次清理事务，7 条 pending 完整保留",
+            "清理后丢回复重建阻断通过：单次提交丢回复后持久化意图生效，重建控制器仅允许只读 status 查询，阻断重发与重启",
+        ):
+            if registry.returncode or marker not in registry.stdout:
+                raise RuntimeError(f"registry controller demo missing {marker!r}: {registry}")
+        if not registry.stdout.endswith("REGISTRY_OK\n"):
+            raise RuntimeError(f"registry controller demo missing final marker: {registry}")
+        bad_registry = invoke(sys.executable, "-B", registry_script, "--unexpected")
+        if bad_registry.returncode != 2 or bad_registry.stdout or not bad_registry.stderr:
+            raise RuntimeError(f"unexpected registry demo arguments accepted: {bad_registry}")
+        print("registry controller lifecycle, isolation and refusal checks OK")
         launcher = [sys.executable, "-I", package / "run.py"]
         example = package / "service.example.json"
         for mode in ("--service", "--inspect"):

@@ -1,4 +1,4 @@
-# Go Pantheon R39 · 本地演示与开发服务客户端
+# Go Pantheon R40 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -9,8 +9,9 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r39-darwin-arm64.tar.gz
+tar -xzf roomdemo-r40-darwin-arm64.tar.gz
 ./roomdemo/lares-notice
+python3 -B roomdemo/registry/registry_demo.py
 python3 roomdemo/run.py --inventory
 python3 roomdemo/run.py --admin
 python3 roomdemo/run.py --broadcast
@@ -173,6 +174,16 @@ PY
 
 正式部署 Notice 服务时需同步迁移配置模板：服务名固定为 `lares.notice.interface`（不可与账号服务互替），使用独立健康端口 `/readyz` 并为进程准备独占控制目录 `/run/pantheon/control`（排空等待上限 30 秒），公开 HTTP 仅暴露公告查询、管理 HTTP 仅在 `dev` 环境启用，管理 gRPC 需部署在受信集群网络内。
 
+### 共用注册控制器与按代回收
+
+在空目录解压后执行 `python3 -B roomdemo/registry/registry_demo.py`（不带参数；请勿使用会屏蔽同目录导入的 `-I`）。包内 `roomdemo/registry/` 原样打包了父目录 `deploy/` 的 `layout.py`、`registration.py`、`controller.py` 与 `registry_demo.py`，复用现有 `DEV`/`local`、单 etcd 与固定端口注册契约，不另建第二套回收协议。
+
+1. 在原主服务布局上可选扩展固定节点 `broadcaster-0`（独立 `boot` 与 `challenge` 租约，无 Janus `votes`）与 `notice-0`（同 `account` 两端点，无独立 `boot`）。启动写入前会执行预检：不支持的角色或拓扑、启用 `broadcaster-0` 却缺少合法的 `PANTHEON_BROADCAST_CALLERS` 直连来源名单，或启用 `notice-0` 却未满足公告数据库 schema/建表权限前提（`notice_schema_ready`，正式环境需预先完成 `notices` 建表或授予对应数据库账号 schema/CREATE 权限），都会在写入前拒绝。
+2. 正式控制器（`controller.py`）与注册核验（`registration.py`）按顺序掌控启动与重启前置、按代排空、`released`、业务对账、持久意图与 `clear_pending`；外部进程启停/排空、持久介质、业务核账与 Kube/etcd 通过显式适配器注入。
+3. 演示覆盖 7 节点两代正常启停、按代回收与同名节点重启（两代进程身份完全隔离），以及写前预检拒绝、外来 `pending`/广播投票拒绝、错代排空回执拒绝、在途未排空拒绝、业务核账返回未知拒绝、清理提交丢回复后持久化意图生效（重建控制器仅允许只读 `status` 查询，阻断重发与重启）。成功时输出以 `REGISTRY_OK` 结尾且退出码为 0；传入多余参数返回退出码 2 且不输出 `REGISTRY_OK`。
+
+替代与运行边界：`registry_demo.py` 仅用进程内内存 Kube/etcd 适配器、模拟节点进程运行时与模拟业务核账替代外部集群、真实进程与数据库依赖，适配器不伪造回执、不代行控制器状态转换或校验逻辑。该命令仅演示可调用的控制器能力，不是新的部署入口，不会激活或部署服务，不修改默认 sim/bench 拓扑，也不构建镜像、变更集群或数据库权限、连接真实环境或重开已裁剪验证。
+
 ### 公开消息
 
 单独运行 `--broadcast`。程序只启动 `roma-broadcast`，在本机临时回环端口模拟 Redis 对端。实际使用 Roma 的广播服务、路由分组、消息编码和 Redis 客户端，无需安装 Redis。
@@ -312,10 +323,10 @@ python3 "$trial/roomdemo/run.py" --player
 
 ## 从源码构建
 
-在包含同版 Roma、Janus、Lares 源码和各自固定的三个 Fabrica 子模块的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus` 和 `lares`（可通过 `--janus`、`--lares` 指定），并将 Roma 的 `gen/gamedata/json` 数据表复制到发行包中。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
+在包含同版 Roma、Janus、Lares 源码、各自固定的三个 Fabrica 子模块及父目录 `deploy/`（含 `layout.py`、`registration.py`、`controller.py`、`registry_demo.py`）的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus`、`lares` 和 `deploy`（可通过 `--janus`、`--lares`、`--deploy` 指定），将 Roma 的 `gen/gamedata/json` 数据表复制到 `roomdemo/catalog/`，并将 `deploy/` 上述四个非 Git 文件按精确快照原样复制到 `roomdemo/registry/`。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r39-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r40-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。
