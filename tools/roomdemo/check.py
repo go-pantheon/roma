@@ -1,5 +1,6 @@
 """Black-box checks against an unpacked release. No server or client fixtures."""
 import argparse
+import json
 from pathlib import Path
 import re
 import shutil
@@ -113,6 +114,21 @@ def check(package):
                 raise RuntimeError(f"invalid initial hero accepted: {result}")
         shutil.copyfile(package / "catalog" / heroes.name, heroes)
         print("invalid starting heroes rejected before READY, catalog restored")
+
+        levels = trial / "catalog" / "HeroLevel.json"
+        data = json.loads(levels.read_text(encoding="utf-8"))
+        data[0]["ID"] = 99999
+        levels.write_text(json.dumps(data), encoding="utf-8")
+        for mode in ("--journey", "--unlock"):
+            result = invoke(trial / "roma-player", mode)
+            if (result.returncode != 1 or result.stdout or "HeroLevel ID=1" not in result.stderr
+                    or "heroID=1" not in result.stderr or "panic" in result.stderr):
+                raise RuntimeError(f"missing hero level not rejected before {mode}: {result}")
+        shutil.copyfile(package / "catalog" / levels.name, levels)
+        result = invoke(sys.executable, "-I", trial / "run.py", "--unlock")
+        if result.returncode or "角色 1 升到 2 级" not in result.stdout or "重载核对通过" not in result.stdout:
+            raise RuntimeError(f"upgrade after catalog repair failed: {result}")
+        print("missing HeroLevel rejected before READY, upgrade and reload after repair OK")
 
         for flags in (("--idle",), ("--room", "72")):
             result = invoke(*launcher, "--player", *flags)

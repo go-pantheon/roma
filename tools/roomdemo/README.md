@@ -1,4 +1,4 @@
-# Go Pantheon R29 · 本地演示与开发服务客户端
+# Go Pantheon R30 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -7,7 +7,7 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r29-darwin-arm64.tar.gz
+tar -xzf roomdemo-r30-darwin-arm64.tar.gz
 python3 roomdemo/run.py --inventory
 python3 roomdemo/run.py --admin
 python3 roomdemo/run.py --broadcast
@@ -160,6 +160,17 @@ PY
 
 客户端用票据对应的 UID 执行身份核对。玩家资料中的 ID 是编码字符串，房间中的创建者和成员使用十进制字符串。两种表示都必须与相应 UID 一致。房间成员资格以当前房间详情为准。玩家和房间分别确认保存后，才开始第二段。
 
+英雄等级表缺失、重复或从起始等级起断级时，服务会在建档前退出。可用独立副本重放下面的例子。第一次运行应报告英雄 1 引用的等级表 1 缺失。恢复配置后角色 1 升到 2 级，重载结果一致。
+
+```sh
+trial=$(mktemp -d)
+cp -R roomdemo "$trial/"
+printf '%s' '[]' > "$trial/roomdemo/catalog/HeroLevel.json"
+python3 "$trial/roomdemo/run.py" --unlock --verbose
+cp roomdemo/catalog/HeroLevel.json "$trial/roomdemo/catalog/"
+python3 "$trial/roomdemo/run.py" --unlock
+```
+
 可在解包目录旁运行下面的命令，观察初始英雄引用错误。只改临时副本。第一次应提示 `HeroConstant` 和 `99999` 并退出，玩家服务不会就绪。还原配置后重新运行，玩家 17 能正常建档和重载。若建档回调失败，管理器释放写权，允许在版本 0 重新创建。已有正式存档不会自动补发。
 
 ```sh
@@ -210,7 +221,7 @@ python3 "$trial/roomdemo/run.py" --player
 在包含同版 Roma、Janus 源码和各自固定的三个 Fabrica 子模块的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器会将 Roma 的 `gen/gamedata/json` 数据表复制到发行包中。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r29-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r30-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。
