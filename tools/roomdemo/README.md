@@ -1,4 +1,4 @@
-# Go Pantheon R4 · 玩家重连与双人房间
+# Go Pantheon R5 · 玩家恢复、重连与双人房间
 
 在可信的本地电脑上运行。预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本，允许进程使用本机回环端口。解包后无需联网、Go、Git、数据库、证书文件或项目源码。
 
@@ -7,13 +7,24 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r4-darwin-arm64.tar.gz
+tar -xzf roomdemo-r5-darwin-arm64.tar.gz
+python3 roomdemo/run.py --unlock
 python3 roomdemo/run.py --player
 python3 roomdemo/run.py
 python3 roomdemo/run.py --room 901 --idle
 ```
 
 每次运行都从空数据开始，结束后自动退出。只在本机可信的单用户环境中运行。各模式需使用同一个压缩包中的程序。
+
+### 角色解锁和重载
+
+运行 `--unlock`，请保留可执行文件旁的 `catalog` 目录。此模式只运行本地 `roma-player`，无需数据库或网关。
+
+玩家 17 起初拥有角色 1。获得 5 份材料后仍不足以解锁角色 2。再获得 1 份，余额达到 6，随后扣至 0。程序会核对材料变化和一次有效的角色 2 解锁通知。通知可能先于保存到达。
+
+程序接着停止第一代玩家，核对保存版本和写权释放。新的管理器从同一个内存仓读取 BSON 快照，必须看到角色 1 和 2、材料余额 0、原来的保存版本。第二次加载不创建玩家，不再次授予、扣料或保存。正常退出会显示“重载核对通过”。
+
+这个流程演示同一进程中的重新加载，不能据此推断进程崩溃后的恢复结果。若数据目录缺失，请重新解压完整发行包。可使用旧版 R4 的独立包继续运行其余模式。
 
 ### 玩家加载和服务重连
 
@@ -47,10 +58,10 @@ python3 roomdemo/run.py --room 901 --idle
 
 ## 从源码构建
 
-在包含同版 Roma、Janus 源码和各自固定的三个 Fabrica 子模块的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
+在包含同版 Roma、Janus 源码和各自固定的三个 Fabrica 子模块的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器会将 Roma 的 `gen/gamedata/json` 数据表复制到发行包中。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r4-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r5-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

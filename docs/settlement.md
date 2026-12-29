@@ -59,6 +59,14 @@ printf '%s\n' '{"match_id":7}' | bin/settle -conf "$conf" match
 
 ## 验证
 
+只检查 PostgreSQL 侧的迟到结果、重复提交和并发投影时，可以从工作区父目录执行以下命令。需要非 root 用户，PATH 中有 PostgreSQL 19 的 `initdb`、`pg_ctl` 和 `postgres`。测试在 /tmp 新建私有目录和实例，只监听目录内的 Unix 套接字，退出时清理。无需提供外部连接地址。此范围从已知结果进入 SQL 确认，不验证 MongoDB 封存。
+
+```sh
+go -C roma test -tags=localpostgres -race -count=1 -run '^TestLateResultAndDuplicateProjection$' ./pkg/settlement
+```
+
+### 跨库联调
+
 在工作区父目录加载约定 Go 环境后运行下列命令。lab 提供独立 PostgreSQL 和三节点 Mongo 副本集，测试使用 `D2_POSTGRES_DSN`（指向 `/postgres`，具有创建和删除自建库权限）和 `D2_MONGO_URI`，无需 `D2_ETCD_ENDPOINT`。每个测试及存储基准单独创建随机库并清理，缺少配置直接失败。禁止指向共享服务。
 
 ```sh

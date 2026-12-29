@@ -29,6 +29,10 @@ def build(janus, output):
             )
         for name in ["run.py", "README.md"]:
             shutil.copyfile(HERE / name, package / name)
+        catalog = package / "catalog"
+        catalog.mkdir()
+        for src in (ROMA / "gen/gamedata/json").glob("*.json"):
+            shutil.copyfile(src, catalog / src.name)
         with tarfile.open(output, "x:gz") as bundle:
             bundle.add(package, arcname=package.name)
     print(output.resolve())

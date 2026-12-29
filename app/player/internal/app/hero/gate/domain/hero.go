@@ -3,10 +3,11 @@ package domain
 import (
 	"log/slog"
 
+	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/roma/app/player/internal/app/hero/gate/domain/object"
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	"github.com/go-pantheon/roma/gamedata"
-	"github.com/pkg/errors"
+	"github.com/go-pantheon/roma/pkg/zerrors"
 )
 
 type HeroDomain struct {
@@ -19,9 +20,12 @@ func NewHeroDomain(logger *slog.Logger) *HeroDomain {
 	}
 }
 
-func (do *HeroDomain) UnlockHero(ctx core.Context, d *gamedata.HeroBaseData) (*object.Hero, error) {
-	heroList := ctx.User().HeroList()
-	if heroList.Heroes[d.ID] != nil {
+func (do *HeroDomain) PrepareUnlockHero(ctx core.Context, d *gamedata.HeroBaseData) (*object.Hero, error) {
+	if d == nil {
+		return nil, errors.Wrap(zerrors.ErrGameDataNotFound, "hero base data is nil")
+	}
+
+	if ctx.User().HeroList().Heroes[d.ID] != nil {
 		return nil, errors.Errorf("hero already unlocked. id=%d", d.ID)
 	}
 
@@ -31,7 +35,25 @@ func (do *HeroDomain) UnlockHero(ctx core.Context, d *gamedata.HeroBaseData) (*o
 	}
 
 	hero.Level = d.Level
-	heroList.Heroes[d.ID] = hero
+
+	return hero, nil
+}
+
+func (do *HeroDomain) InstallHero(ctx core.Context, hero *object.Hero) {
+	if hero == nil {
+		return
+	}
+
+	ctx.User().HeroList().Heroes[hero.Id] = hero
+}
+
+func (do *HeroDomain) UnlockHero(ctx core.Context, d *gamedata.HeroBaseData) (*object.Hero, error) {
+	hero, err := do.PrepareUnlockHero(ctx, d)
+	if err != nil {
+		return nil, err
+	}
+
+	do.InstallHero(ctx, hero)
 
 	return hero, nil
 }

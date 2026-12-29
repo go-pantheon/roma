@@ -3,7 +3,6 @@ package biz
 import (
 	"log/slog"
 
-	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/roma/app/player/internal/app/hero/gate/domain"
 	"github.com/go-pantheon/roma/app/player/internal/app/hero/gate/domain/object"
 	storagedo "github.com/go-pantheon/roma/app/player/internal/app/storage/gate/domain"
@@ -101,22 +100,19 @@ func (uc *HeroUseCase) OnStorageUpdated(ctx core.Context, arg *life.EventArg) er
 }
 
 func (uc *HeroUseCase) unlockHero(ctx core.Context, d *gamedata.HeroBaseData, cost *gamedata.Costs) (*object.Hero, error) {
-	if ctx.User().HeroList().Heroes[d.ID] != nil {
-		return nil, errors.Errorf("hero already unlocked. heroId=%d", d.ID)
+	hero, err := uc.heroDo.PrepareUnlockHero(ctx, d)
+	if err != nil {
+		return nil, err
 	}
 
 	if err := uc.storageDo.Cost(ctx, cost); err != nil {
 		return nil, err
 	}
 
-	r, err := uc.heroDo.UnlockHero(ctx, d)
-	if err != nil {
-		return nil, err
-	}
-
+	uc.heroDo.InstallHero(ctx, hero)
 	ctx.Changed(object.ModuleKey)
 
-	return r, nil
+	return hero, nil
 }
 
 func (uc *HeroUseCase) HeroLevelUpgrade(ctx core.Context, cs *climsg.CSHeroLevelUpgrade) (*climsg.SCHeroLevelUpgrade, error) {

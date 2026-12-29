@@ -1,4 +1,4 @@
-"""Run the two packaged processes on a local, trusted machine."""
+"""在可信本机运行独立的玩家或房间示例。"""
 import argparse
 from contextlib import contextmanager
 from pathlib import Path
@@ -52,7 +52,7 @@ def run_client(cmd, marker, verbose, timeout):
         print(result.stderr, end="", file=sys.stderr)
     print("\n".join(lines[:-1] if success else lines), flush=True)
     if not success:
-        raise RuntimeError("网关或客户端未完成流程")
+        raise RuntimeError("演示程序未完成流程")
 
 
 @contextmanager
@@ -110,13 +110,18 @@ if __name__ == "__main__":
     parser.add_argument("--room", type=room_id, help="正整数房间号，默认 72")
     parser.add_argument("--verbose", action="store_true", help="显示网关诊断日志")
     parser.add_argument("--idle", action="store_true", help="等待空闲释放后让两名用户重新读取房间")
-    parser.add_argument("--player", action="store_true", help="运行玩家断开与服务重连流程")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--player", action="store_true", help="运行玩家断开与服务重连流程")
+    mode.add_argument("--unlock", action="store_true", help="使用材料解锁角色，重载玩家核对结果")
     args = parser.parse_args()
-    if args.player and (args.room is not None or args.idle):
-        parser.error("--player 不能与 --room 或 --idle 同用")
+    if (args.player or args.unlock) and (args.room is not None or args.idle):
+        parser.error("玩家模式不能与 --room 或 --idle 同用")
     signal.signal(signal.SIGTERM, interrupt)
     try:
-        if args.player:
+        if args.unlock:
+            run_client([HERE / "roma-player", "--unlock"], "UNLOCKED 17 2", args.verbose, 30)
+            print("完成 · 玩家 17 · 角色 2 已解锁 · 重载核对通过")
+        elif args.player:
             run_player(args.verbose)
         else:
             run(args.room or "72", args.verbose, args.idle)
