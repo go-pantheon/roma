@@ -1,4 +1,4 @@
-// Command roma-service runs a two-account room flow against a configured development environment.
+// Command roma-service creates or inspects a room in a configured development environment.
 package main
 
 import (
@@ -28,21 +28,37 @@ func checkIdentities(owner, guest identity) error {
 	return nil
 }
 
+func parseArgs(args []string) (path string, inspect bool, ok bool) {
+	if len(args) == 2 && args[0] == "--inspect" {
+		inspect = true
+		args = args[1:]
+	}
+	if len(args) != 1 || strings.TrimSpace(args[0]) == "" || strings.HasPrefix(args[0], "-") {
+		return "", false, false
+	}
+	return args[0], inspect, true
+}
+
 func main() {
-	if len(os.Args) != 2 || os.Args[1] == "" {
-		fmt.Fprintln(os.Stderr, "用法: roma-service 配置文件")
+	path, inspect, ok := parseArgs(os.Args[1:])
+	if !ok {
+		fmt.Fprintln(os.Stderr, "用法: roma-service [--inspect] 配置文件")
 		os.Exit(2)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	err := run(ctx, os.Args[1])
+	err := run(ctx, path, inspect)
 	stop()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "服务模式失败 ·", err)
+		if inspect {
+			fmt.Fprintln(os.Stderr, "查房未确认 ·", err)
+		} else {
+			fmt.Fprintln(os.Stderr, "服务模式失败 ·", err)
+		}
 		os.Exit(1)
 	}
 }
 
-func run(parent context.Context, path string) error {
+func run(parent context.Context, path string, inspect bool) error {
 	cfg, err := config.Load(path)
 	if err != nil {
 		return fmt.Errorf("配置错误 · %w", err)
@@ -58,7 +74,9 @@ func run(parent context.Context, path string) error {
 	}
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
-	fmt.Printf("开发服务 · 房间 %d · 将登录两个账号并写入房间数据\n", cfg.RoomID)
+	if !inspect {
+		fmt.Printf("开发服务 · 房间 %d · 将登录两个账号并写入房间数据\n", cfg.RoomID)
+	}
 	a, err := client.Login(ctx, cfg.AccountURL, cfg.Color, owner.user, owner.password)
 	if err != nil {
 		return errors.New("房主登录失败，请检查账号与 Lares 地址")
@@ -67,8 +85,14 @@ func run(parent context.Context, path string) error {
 	if err != nil {
 		return errors.New("访客登录失败，请检查账号与 Lares 地址")
 	}
+	if a.UID() <= 0 || b.UID() <= 0 {
+		return errors.New("登录身份无效")
+	}
 	if a.UID() == b.UID() {
 		return errors.New("两次登录指向同一用户")
+	}
+	if inspect {
+		return inspectSession(ctx, cfg, keys, a, b.UID())
 	}
 	if err = play(ctx, cfg, keys, a, b); err != nil {
 		return err
@@ -77,6 +101,23 @@ func run(parent context.Context, path string) error {
 		return errors.New("操作中止，请按原房号核对结果")
 	}
 	_, err = fmt.Printf("完成 · 房间 %d · 已建房、申请并批准，双方重读一致，成员 2 人，待审 0 人\n", cfg.RoomID)
+	return err
+}
+
+func inspectSession(ctx context.Context, cfg config.Config, keys *client.Credentials, account *client.Account, guestID int64) error {
+	owner, err := client.ConnectTCP(ctx, cfg.GateTCP, account, keys, cfg.ServerID)
+	if err != nil {
+		return errors.New("房主网关握手失败")
+	}
+	state, err := inspectRoom(ctx, owner, guestID, cfg.RoomID, cfg.RoomType)
+	closeErr := owner.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil || ctx.Err() != nil {
+		return errors.New("查询中止，请保留原房号，勿重放写入")
+	}
+	_, err = fmt.Printf("只读查询 · 房间 %d · %s\n", cfg.RoomID, state)
 	return err
 }
 

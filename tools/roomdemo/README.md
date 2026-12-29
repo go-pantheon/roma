@@ -1,13 +1,13 @@
-# Go Pantheon R13 · 本地演示与开发服务客户端
+# Go Pantheon R14 · 本地演示与开发服务客户端
 
-预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。只有显式指定 `--service` 才会登录已部署的开发服务并写入房间数据。
+预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
 ## 运行本地演示
 
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r13-darwin-arm64.tar.gz
+tar -xzf roomdemo-r14-darwin-arm64.tar.gz
 python3 roomdemo/run.py --inventory
 python3 roomdemo/run.py --admin
 python3 roomdemo/run.py --broadcast
@@ -30,27 +30,40 @@ python3 roomdemo/run.py --room 901 --idle
 
 运行 `python3 roomdemo/run.py --admin`。本机玩家 17 初始获得 1 份道具 1。程序通过进程内 gRPC 请求查询随包物品表，再尝试管理端发放。该接口尚未开放，应返回不支持。重新读取玩家余额仍为 1。演示使用内存仓，不连接实际管理端。
 
+## 写入结果未确认时查原房
+
+保留原配置、原房号、原房间类型和原来的房主与访客账号。使用[下方的服务和凭据准备说明](#用两个已有账号操作开发服务)，跳过分配新房号的步骤。在已设置四个账号环境变量的私有进程中执行以下命令。
+
+```sh
+python3 roomdemo/run.py --inspect service.json
+```
+
+也可以交互输入原账号。下方命令只查房，凭据只传给子进程。
+
+```sh
+python3 - --inspect <<'PY'
+import getpass, os, sys
+for role, label in (("OWNER", "房主"), ("GUEST", "访客")):
+    for field, prompt in (("USER", "用户名"), ("PASSWORD", "密码")):
+        os.environ[f"PANTHEON_{role}_{field}"] = getpass.getpass(label + prompt + " > ")
+os.execv(sys.executable, [sys.executable, "-I", "roomdemo/run.py", sys.argv[1], "service.json"])
+PY
+```
+
+两个账号会重新登录 Lares，可能影响已有会话。仅房主连接网关，向原房间发送一次详情查询。不会建房、申请、审批或重试。
+
+- 成功时查看指定访客是否待审、已加入、有邀请或未见相应记录。结果只代表当前可见状态，无法证明先前写入何时落盘。
+- 未找到可能表示已关闭，不能据此复用房号。身份或视图受限时显示当前不可见。结果冲突、超时或无法确认时以非零状态退出。保留原房号核对，勿重放写入。
+
 ## 用两个已有账号操作开发服务
 
 先阅读[服务清单和配置说明](SERVICES.md)。需要已部署的 Lares、Janus、Roma Player 和 Roma Room、两个独立开发账号、客户端私钥和匹配的服务端证书。包内的 `roma-service` 直接调用 Lares 用户名登录接口，在 Janus 完成加密 TCP 握手后使用 Room 模块。它不会注册账号、进入 Player 角色或启动服务器。正式 Janus 仍需 Player 和 Room 的探测结果都正常才接受握手。
 
 1. 在解压目录的上一级执行 `cp roomdemo/service.example.json service.json`，将地址、密钥和证书路径、区服、颜色、房间类型改为目标开发环境的值。文件相对路径以配置文件所在目录为准。
 2. 指定一个**独占且从未使用过**的正整数房号。仅在开发环境操作。房间会保留在服务中，退出不会销毁。查到开放房间时客户端直接退出。已关闭的房间在查询时也显示为未找到，服务端会拒绝随后的一次建房请求，原关闭记录不变。查房和创建是两次请求，请避免其他客户端同时使用该房号。
-3. 在同一目录运行以下命令。示例在子进程内收集账号和密码，不写入配置文件或命令行参数。
+3. 如已在私有进程环境设置两组凭据，可直接执行 `python3 roomdemo/run.py --service service.json`。如需交互输入，请在上方查房示例中将第一行的 `--inspect` 改成 `--service`，这会写入房间数据。请勿在共享环境保留这些变量。`--service` 单独使用，房号取自配置文件。
 
-```sh
-python3 - <<'PY'
-import getpass, os, sys
-for role, label in (("OWNER", "房主"), ("GUEST", "访客")):
-    for field, prompt in (("USER", "用户名"), ("PASSWORD", "密码")):
-        os.environ[f"PANTHEON_{role}_{field}"] = getpass.getpass(label + prompt + " > ")
-os.execv(sys.executable, [sys.executable, "-I", "roomdemo/run.py", "--service", "service.json"])
-PY
-```
-
-如已在私有进程环境设置上述四个变量，可直接执行 `python3 roomdemo/run.py --service service.json`。请勿在共享环境保留这些变量。`--service` 单独使用，房号取自配置文件。
-
-完成时双方均已从服务重读同一房间，成员 2 人，待审 0 人。成功只说明本次请求与视图符合预期。登录和网络交换各有 1 秒期限，整个网络流程上限 20 秒。连接中断、超时或未获确认时程序以非零状态退出，不自动重发。请先通过开发环境的房间详情按原房号核对成员和申请，不要直接重跑。退回上一版 仅影响本地程序，不会撤销服务写入。
+完成时双方均已从服务重读同一房间，成员 2 人，待审 0 人。成功只说明本次请求与视图符合预期。登录和网络交换各有 1 秒期限，整个网络流程上限 20 秒。连接中断、超时或未获确认时程序以非零状态退出，不自动重发。请先运行 `--inspect` 核对原房间，不要直接重跑。退回上一版仅影响本地程序，不会撤销服务写入。
 
 ## 本地模式详解
 
@@ -130,7 +143,7 @@ PY
 在包含同版 Roma、Janus 源码和各自固定的三个 Fabrica 子模块的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器会将 Roma 的 `gen/gamedata/json` 数据表复制到发行包中。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r13-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r14-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

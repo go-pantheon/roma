@@ -1,6 +1,6 @@
 # 开发服务房间模式
 
-`python3 roomdemo/run.py --service /path/to/service.json` 面向已部署的可信开发服务，使用两个已有账号完成登录、加密 TCP 握手、建房、入房申请、审批和双方重读。该模式与其余 8 种无外部依赖的本地模式互斥，不能与 `--room`、`--idle`、`--player`、`--player-idle`、`--unlock`、`--admin`、`--inventory`、`--broadcast` 或 `--verbose` 同时使用。
+`python3 roomdemo/run.py --service /path/to/service.json` 面向已部署的可信开发服务，使用两个已有账号完成登录、加密 TCP 握手、建房、入房申请、审批和双方重读。它与 `--inspect` 及 8 种本地模式互斥，不能与 `--room`、`--idle`、`--player`、`--player-idle`、`--unlock`、`--admin`、`--inventory`、`--broadcast` 或 `--verbose` 同时使用。
 
 此入口不部署服务、不初始化数据库、不注册账号，也不修改服务端配置。该流程不能替代实机或生产验收。
 
@@ -52,7 +52,13 @@
 python3 roomdemo/run.py --service /path/to/service.json
 ```
 
-## 执行顺序与真实写入影响
+## 只查询原房间
+
+`python3 roomdemo/run.py --inspect /path/to/service.json` 必须单独使用。复用原配置和两组凭据，不换号、不交换账号。两次登录取得不同的 UID，登录可能更新会话。只有房主与 Janus 握手，按原房号发送一次 `RoomDetail`，请求中的 `room_id` 与 `route_id` 一致。此流程不发房间写命令。服务端仍可按正常读取逻辑激活房间、维护租约或目录。
+
+只在房号、类型和房主视图一致时判断指定访客的状态。邀请和申请可以同时存在。没有申请或成员记录不能说明过去的请求从未执行。未找到、当前不可见和结果冲突均以非零状态退出，不能据此复用原房号。查询不会重发写请求，也不会执行补偿或清理。
+
+## `--service` 执行顺序与真实写入影响
 
 所有房间请求使用同一个正整数房号作为 `route_id`。
 
@@ -72,4 +78,4 @@ python3 roomdemo/run.py --service /path/to/service.json
 流程失败即停，错误只说明失败阶段和是否可能已写入，不回显秘密或底层原始错误。业务请求绝不自动重发，也不执行补偿删除。
 
 - **写前失败**　配置、环境变量、PEM、登录、握手或建房前 `RoomDetail` 未通过时，未发起房间写入。修正问题或更换未使用 `room_id` 后可重新运行。
-- **写后失败或未决写入**　在 `CreateRoom`、`RequestToJoinRoom` 或 `ApproveRequestToJoinRoom` 期间超时、断连、丢回复，或后续重读失败、结果不一致时，服务端可能已经写入。**禁止直接用原 `room_id` 重跑**。先以只读方式查询该 `room_id` 的房间详情或开发库 `spaces` 集合记录，确认实际状态后再人工处置。需要重新验证完整流程时，必须换用新的独占未使用 `room_id`。
+- **写后失败或未决写入**　在 `CreateRoom`、`RequestToJoinRoom` 或 `ApproveRequestToJoinRoom` 期间超时、断连、丢回复，或后续重读失败、结果不一致时，服务端可能已经写入。**禁止直接用原 `room_id` 重跑**。先用 `--inspect` 查询原房间，必要时再核对开发库 `spaces` 集合记录，确认实际状态后再人工处置。需要重新验证完整流程时，必须换用新的独占未使用 `room_id`。

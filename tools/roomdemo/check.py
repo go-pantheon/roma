@@ -18,16 +18,24 @@ def check(package):
 
         launcher = [sys.executable, "-I", package / "run.py"]
         example = package / "service.example.json"
-        for flags in (("--idle",), ("--player",), ("--player-idle",), ("--room", "72"),
-                      ("--unlock",), ("--broadcast",), ("--verbose",), ("--admin",), ("--inventory",), ("--service", example)):
-            result = invoke(*launcher, "--service", example, *flags)
-            if result.returncode != 2 or result.stdout:
-                raise RuntimeError(f"conflicting service modes accepted: {result}")
-        for path, expected in ((example, "PANTHEON_OWNER_"), ("missing.json", "配置错误")):
-            result = invoke(*launcher, "--service", path)
-            if result.returncode != 1 or result.stdout or expected not in result.stderr:
-                raise RuntimeError(f"unexpected service startup: {result}")
-        print("service mode conflicts, missing config and missing identities OK")
+        for mode in ("--service", "--inspect"):
+            for flags in (("--idle",), ("--player",), ("--player-idle",), ("--room", "72"),
+                          ("--unlock",), ("--broadcast",), ("--verbose",), ("--admin",),
+                          ("--inventory",), ("--service", example), ("--inspect", example)):
+                result = invoke(*launcher, mode, example, *flags)
+                if result.returncode != 2 or result.stdout:
+                    raise RuntimeError(f"conflicting service modes accepted: {result}")
+            for path, expected in ((example, "PANTHEON_OWNER_"), ("missing.json", "配置错误")):
+                result = invoke(*launcher, mode, path)
+                if result.returncode != 1 or result.stdout or expected not in result.stderr:
+                    raise RuntimeError(f"unexpected service startup: {result}")
+        for command in (launcher, [package / "roma-service"]):
+            for flags in (("--inspect",), ("--inspect", " "), ("--inspect", "--service"),
+                          ("--inspect", example, example), ("--inspec", example)):
+                result = invoke(*command, *flags)
+                if result.returncode != 2 or result.stdout:
+                    raise RuntimeError(f"invalid inspect arguments accepted: {result}")
+        print("service and inspection modes, conflicts, missing config and missing identities OK")
         for flags in (("--player",), ("--idle",), ("--room", "72"), ("--unlock",)):
             result = invoke(*launcher, "--broadcast", *flags)
             if result.returncode != 2 or result.stdout:
