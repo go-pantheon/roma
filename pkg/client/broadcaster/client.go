@@ -7,6 +7,7 @@ import (
 	"github.com/go-kratos/kratos/v3/metadata"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	servicev1 "github.com/go-pantheon/roma/gen/api/server/broadcaster/service/push/v1"
+	"github.com/go-pantheon/roma/pkg/downlink"
 	"github.com/go-pantheon/roma/pkg/multicast"
 	"github.com/pkg/errors"
 	"google.golang.org/grpc"
@@ -90,20 +91,26 @@ func (c *Publisher) multicast(ctx context.Context, uids []int64, bodies []*servi
 }
 
 func (c *Publisher) Broadcast(ctx context.Context, bodies []*servicev1.PushBody) error {
+	return errors.Wrap(c.broadcast(ctx, bodies), "broadcast message failed")
+}
+
+// BroadcastWithReport returns ordered per-gate statuses for direct-gate broadcast.
+// A missing, malformed, or contradictory trailer yields downlink.ErrUnavailable without a retry.
+func (c *Publisher) BroadcastWithReport(ctx context.Context, bodies []*servicev1.PushBody) (downlink.Report, error) {
+	var trailer grpcmd.MD
+	err := c.broadcast(ctx, bodies, grpc.Trailer(&trailer))
+	return downlink.ParseReport(trailer, err)
+}
+
+func (c *Publisher) broadcast(ctx context.Context, bodies []*servicev1.PushBody, opts ...grpc.CallOption) error {
 	color, err := requestColor(ctx)
 	if err != nil {
 		return err
 	}
-	req := &servicev1.BroadcastRequest{
+	_, err = c.conn.Broadcast(ctx, &servicev1.BroadcastRequest{
 		Color:  color,
 		Sid:    xcontext.SIDOrZero(ctx),
 		Bodies: bodies,
-	}
-
-	_, err = c.conn.Broadcast(ctx, req)
-	if err != nil {
-		return errors.Wrap(err, "broadcast message failed")
-	}
-
-	return nil
+	}, opts...)
+	return err
 }

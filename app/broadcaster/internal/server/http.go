@@ -2,6 +2,7 @@ package server
 
 import (
 	"log/slog"
+	nethttp "net/http"
 
 	"github.com/go-kratos/kratos/contrib/otel/v3/tracing"
 	"github.com/go-kratos/kratos/v3/middleware"
@@ -16,13 +17,27 @@ import (
 	"github.com/go-pantheon/roma/pkg/broadcastlog"
 )
 
+func rejectHTTPBroadcast(next nethttp.Handler) nethttp.Handler {
+	return nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		if r.Method == nethttp.MethodPost && r.URL.Path == "/broadcast" {
+			w.WriteHeader(nethttp.StatusNotImplemented)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func NewHTTPServer(
 	c *conf.Server, logger *slog.Logger,
 	broadcasterSvc *service.BroadcasterService, gate *admission.Gate, callers *Callers,
 ) *http.Server {
+	filters := []http.FilterFunc{callers.http, gate.HTTP}
+	if broadcasterSvc.DirectBroadcastEnabled() {
+		filters = append(filters, rejectHTTPBroadcast)
+	}
 	var opts = []http.ServerOption{
 		protohttp.JSON,
-		http.Filter(callers.http, gate.HTTP),
+		http.Filter(filters...),
 		http.Middleware(
 			middleware.Chain(
 				broadcastlog.Recovery(logger, broadcastlog.RoleServer, broadcastlog.TransportHTTP),

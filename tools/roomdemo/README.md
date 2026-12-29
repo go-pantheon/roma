@@ -1,21 +1,22 @@
-# Go Pantheon R51 · 本地演示与开发服务客户端
+# Go Pantheon R52 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
-附带 [Janus 注册配置检查器](SERVICES.md#自定义网关部署)、Roma/Lares 多地址 etcd 注册预检入口（见 [多地址 etcd 注册配置](SERVICES.md#多地址-etcd-注册配置)）以及新结算订单自动兑现离线核对入口（见 [结算订单自动兑现配置](SERVICES.md#结算订单自动兑现配置)）。
+附带 [Janus 注册配置检查器](SERVICES.md#自定义网关部署)、Roma/Lares 多地址 etcd 注册预检入口（见 [多地址 etcd 注册配置](SERVICES.md#多地址-etcd-注册配置)）、新结算订单自动兑现离线核对入口（见 [结算订单自动兑现配置](SERVICES.md#结算订单自动兑现配置)）以及双网关全服公开广播直连下行核对入口（见 [全服公开广播直连网关下行配置](SERVICES.md#全服公开广播直连网关下行配置)）。
 
 ## 运行本地演示
 
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r51-darwin-arm64.tar.gz
+tar -xzf roomdemo-r52-darwin-arm64.tar.gz
 ./roomdemo/lares-notice
 ./roomdemo/roma-registry
 ./roomdemo/lares-registry
 ./roomdemo/roma-player --routes
 ./roomdemo/roma-player --check-progression
 ./roomdemo/roma-player --delivery
+./roomdemo/janus-room --downlink
 python3 -B roomdemo/registry/registry_demo.py
 python3 roomdemo/run.py --inventory
 python3 roomdemo/run.py --admin
@@ -542,7 +543,29 @@ python3 -B roomdemo/registry/registry_demo.py
 
 同一个客户端先查到空地址，再把目录从 A 切到 B，单推会跟随切换。C 明确拒绝，Z 回复零订阅。最后分别丢弃一次单推和一次全服广播的回复，程序会显示结果未知，并核对各次只发出一条发布命令。看到“完成 · 公开多播 · 部分失败未重发”且退出码为 0 表示全部场景符合预期。
 
-确认只表示 Redis 回复了发布结果，订阅数可以为 0。演示没有接入 Janus 订阅、真实 Redis 集群或玩家私密下行。慢消费者暂停读取与 Redis 延迟回复也是两种不同的情况。独立 Janus Push 在服务端返回不支持，玩家绑定流仍可使用。包内 `--broadcast` 仅覆盖 HTTP 与 gRPC 服务端请求日志脱敏核对；内部 gRPC 客户端 `NewConn` 日志脱敏由 Go 测试单独验证；框架监听/发现日志与 OTel 追踪日志不在本项声明范围内。
+确认只表示 Redis 回复了发布结果，订阅数可以为 0。该旧入口（`python3 roomdemo/run.py --broadcast`）只验证默认 Redis 发布路径，不接入 Janus 下行连接、真实 Redis 集群或玩家私密下行。慢消费者暂停读取与 Redis 延迟回复也是两种不同的情况。Janus HTTP Push 仍永久禁用，Janus gRPC `PushService.Push` 默认禁用、仅在显式配置 `PANTHEON_GATE_BROADCAST_CALLERS` 后接受受信直连的全服公开公告推送，玩家私密下行继续走绑定流。包内 `--broadcast` 仅覆盖 HTTP 与 gRPC 服务端请求日志脱敏核对；内部 gRPC 客户端 `NewConn` 日志脱敏由 Go 测试单独验证；框架监听/发现日志与 OTel 追踪日志不在本项声明范围内。
+
+#### 全服公开广播直连网关下行核对
+
+在空目录解包后直接运行 `./roomdemo/janus-room --downlink`（独立直接执行，不新增 `run.py` 模式，纯本机回环，所有超时有界）。该新入口复用 Janus 真实生产 TCP + gRPC Push 网关、真实加密 TCP 握手收包与同目录 `roma-broadcast` 正式直连广播服务，用于核对 R52 全服公开广播直连网关下行链路，与旧入口 `python3 roomdemo/run.py --broadcast`（默认 Redis 发布路径）职责独立、互不替代。
+
+```sh
+./roomdemo/janus-room --downlink
+```
+
+执行与核对过程：
+
+1. `janus-room --downlink` 在本机回环端口自启两套正式 Janus TCP + gRPC Push 网关与加密 TCP 客户端（包含匹配 `blue`/SID `1` 的双网关客户端以及错色、错区对照客户端）。
+2. 调用同目录兄弟程序 `./roomdemo/roma-broadcast --downlink 127.0.0.1:<port1>,127.0.0.1:<port2>` 向 `blue`、SID `1` 发送单条公开公告 UTF-8 正文 `"公告一"`；子程序核对直连发送成功并输出独立行 `DOWNLINK_SENT`（退出码 `0`）。
+3. 将第二个网关地址替换为未监听端口，调用 `./roomdemo/roma-broadcast --downlink-partial 127.0.0.1:<port1>,127.0.0.1:<port3>` 发送 `"公告二"`；子程序核对按网关回执为 `queued,unknown` 且无业务重发，输出独立行 `DOWNLINK_PARTIAL`（退出码 `0`）。
+4. `janus-room --downlink` 独立核对：双网关匹配客户端各实收 `"公告一"` 一次，部分失败时仅首个匹配客户端收到 `"公告二"` 且无重发，错色与错区客户端均不收包；全部通过后末行输出独立行 `DOWNLINK_OK` 且退出码为 `0`。传入多余/混用参数、缺失兄弟程序 `roma-broadcast`，或向 `roma-broadcast --downlink` / `--downlink-partial` 传入缺失、多余或非回环地址时，均以非零状态退出且不输出成功标记。
+
+新旧入口与协议约束：
+
+- **仅扩展全服公开 `Broadcast`**：默认未设置 `PANTHEON_BROADCAST_GATES` 时，Broadcaster 沿原 Redis `gate.broadcast.message` 发布，HTTP 与 gRPC 行为保持不变。启用 `PANTHEON_BROADCAST_GATES`（1–16 个唯一受信静态 `IPv4:port`）后，仅 Broadcaster 原授权 gRPC `Broadcast` 改为逐网关一次有界直连 Janus gRPC `PushService.Push`（无业务重试，不回落 Redis），HTTP `Broadcast` 启用期明确返回 501 拒绝（避免丢失按网关回执），单推 `Push` 与多播 `Multicast` 不变。
+- **冻结公开公告下行契约（无 proto/gitlink 变更）**：两侧严格校验单条公开公告专用 `Packet`：`mod=7`（不占用客户端既有 `1..6` 或握手）、`seq=1`、`obj=0`、`data_version=0`、`data` 为 `1..1024` 字节合法 UTF-8 纯文本且不含控制字符，私信及一切其他载荷均拒绝。`PushRequest.body` 直接投影，通过单值 gRPC metadata `x-pantheon-color`（`[a-z][a-z0-9-]{0,31}`）与 `x-pantheon-sid`（规范正 `int64`）精确匹配已认证存活 TCP 会话（Lares `ServerId=0`，公开公告的 SID 为选服范围而非授权身份）。
+- **信任网前提与边界**：两端均仅限受信隔离内网，由上游完成业务鉴权。Broadcaster 绑定静态受信网关清单，Janus 以 `PANTHEON_GATE_BROADCAST_CALLERS` 校验精确直连 IPv4 白名单（默认禁用、不信任转发头、HTTP Push 永久禁用）。入队计数与状态仅代表写入网关单写队列的结果，不承诺玩家端实收，也不自动重发或补发；换代并发、队列满、排空、非法来源与失回执等细粒度场景由 Roma 与 Janus 源仓测试覆盖。
+- **回退顺序**：正式环境切回默认 Redis 发布时，必须**先停 Broadcaster 直发（移除 `PANTHEON_BROADCAST_GATES`），再停 Janus 接收（移除 `PANTHEON_GATE_BROADCAST_CALLERS`）**；确需回退服务端代码时切换至 Roma `166dba3` 与 Janus `9a19fc8`；若仅本地演示包本身异常，另建空目录整体回退至 R51 独立包（`roomdemo-r51-darwin-arm64.tar.gz`），勿混用各版程序。详细部署与尾部回执字段见 [全服公开广播直连网关下行配置](SERVICES.md#全服公开广播直连网关下行配置)。
 
 #### 调用已部署的 Broadcaster
 
@@ -558,11 +581,11 @@ python3 -B roomdemo/registry/registry_demo.py
 | --- | --- | --- |
 | Push | `POST /push` | 传 `color`、正数 `uid` 和 `bodies`。按当前目录查询单个端点，无路由则不发布。单推不按 `sid` 选路 |
 | Multicast | `POST /multicast` | 传 `color`、非空且不重复的正数 `uids` 和 `bodies`。一次读完整名单，按端点合并发布 |
-| Broadcast | `POST /broadcast` | 传 `color`、目标 `sid` 和 `bodies`。向 `gate.broadcast.message` 发布一次，不查个人路由 |
+| Broadcast | `POST /broadcast` | 传 `color`、目标 `sid` 和 `bodies`。默认向 `gate.broadcast.message` 发布一次，不查个人路由；启用 `PANTHEON_BROADCAST_GATES` 后仅 gRPC `Broadcast` 改为直连已配置 Janus 网关发送单条 `mod=7, seq=1` 公开公告，HTTP `Broadcast` 明确返回 501 拒绝 |
 
-服务需要 Redis，单推和多播还需要对应颜色下有效的 Janus 路由记录。请求体遵循 `broadcaster.service.push.v1`。每个 PushBody 的模块、操作号、对象、数据版本和序列化内容由调用双方约定。HTTP 按 Protobuf JSON 编码，字节字段用 Base64。颜色用于选路，身份与发布权限由上游核对。
+服务需要 Redis，单推和多播还需要对应颜色下有效的 Janus 路由记录。请求体遵循 `broadcaster.service.push.v1`。每个 PushBody 的模块、操作号、对象、数据版本和序列化内容由调用双方约定（启用直连网关模式时 `Broadcast` 仅接受单条 `mod=7`、`seq=1`、`obj=0`、`data_version=0` 且 `data` 为 1–1024 字节无控制符 UTF-8 文本的公开公告）。HTTP 按 Protobuf JSON 编码，字节字段用 Base64。颜色用于选路，身份与发布权限由上游核对。
 
-需要区分部分结果时，优先使用 gRPC 客户端的 `MulticastWithReport`，同时检查报告和错误。非空报告通过 `roma-multicast-v1` 尾部元数据传递，依次为缺路由人数、确认端点数、拒绝端点数、未知端点数。HTTP 没有这份报告，成功响应中的 `pushed` 或 `pushed_uids` 也不能作为送达凭据。服务进程内保留原始错误链，跨网络时请按状态和可用报告判断。缺少报告、部分失败或结果未知时均不要自动重发。
+需要区分部分结果时，多播优先使用 gRPC 客户端的 `MulticastWithReport`（通过 `roma-multicast-v1` 尾部元数据传递缺路由人数、确认/拒绝/未知端点数）；启用直连网关模式的全服公开广播优先使用 gRPC 客户端的 `Publisher.BroadcastWithReport`（解析并校验 `x-pantheon-gates` 与 `x-pantheon-results` 尾部元数据，见 [全服公开广播直连网关下行配置](SERVICES.md#全服公开广播直连网关下行配置)）。HTTP 没有这两份尾部报告，成功响应中的 `pushed` 或 `pushed_uids` 也不能作为送达凭据。服务进程内保留原始错误链，跨网络时请按状态和可用报告判断。缺少报告、报告矛盾、部分失败或结果未知时均不要自动重发。
 
 ### 角色解锁、升级和重载
 
@@ -667,7 +690,7 @@ python3 "$trial/roomdemo/run.py" --player
 在包含同版 Roma、Janus、Lares 源码、各自固定的三个 Fabrica 子模块及父目录 `deploy/`（含 `layout.py`、`registration.py`、`controller.py`、`registry_demo.py`）的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus`、`lares` 和 `deploy`（可通过 `--janus`、`--lares`、`--deploy` 指定），将 Roma 的 `gen/gamedata/json` 数据表复制到 `roomdemo/catalog/`，并将 `deploy/` 上述四个非 Git 文件按精确快照原样复制到 `roomdemo/registry/`。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r51-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r52-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

@@ -258,5 +258,105 @@ class VerifyPlayerDeliveryTests(unittest.TestCase):
                     check.verify_player_delivery(binary, fake_invoke)
 
 
+class VerifyGateDownlinkTests(unittest.TestCase):
+    def test_accepts_final_standalone_downlink_ok(self):
+        for stdout in (
+            "DOWNLINK_OK\n",
+            "dual gateway delivered\npartial verified\nDOWNLINK_OK\n",
+        ):
+            with self.subTest(stdout=stdout):
+                check.verify_gate_downlink_output(stdout, "", 0)
+
+    def test_rejects_bad_downlink_output(self):
+        cases = (
+            ("nonzero_exit", "DOWNLINK_OK\n", "", 1),
+            ("panic_in_stderr", "DOWNLINK_OK\n", "panic: boom\n", 0),
+            ("empty_stdout", "", "", 0),
+            ("missing_newline", "DOWNLINK_OK", "", 0),
+            ("crlf", "DOWNLINK_OK\r\n", "", 0),
+            ("missing_marker", "step 1\nstep 2\n", "", 0),
+            ("not_final_line", "DOWNLINK_OK\nextra\n", "", 0),
+            ("substring_prefix", "PRE_DOWNLINK_OK\n", "", 0),
+            ("substring_suffix", "DOWNLINK_OK_EXTRA\n", "", 0),
+            ("duplicate_marker", "DOWNLINK_OK\nDOWNLINK_OK\n", "", 0),
+        )
+        for name, stdout, stderr, code in cases:
+            with self.subTest(case=name), self.assertRaises(RuntimeError):
+                check.verify_gate_downlink_output(stdout, stderr, code)
+
+    def test_verify_gate_downlink_invokes_expected_commands_and_rejects_bad_args(self):
+        calls = []
+
+        def fake_invoke(*args, timeout=None):
+            calls.append((args, timeout))
+            if len(args) == 2 and args[1] == "--downlink" and args[0].name == "janus-room":
+                return subprocess.CompletedProcess(args, 0, "step\nDOWNLINK_OK\n", "")
+            return subprocess.CompletedProcess(args, 1, "", "usage error\n")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            janus = Path(tmp) / "janus-room"
+            broadcaster = Path(tmp) / "roma-broadcast"
+            janus.write_text("#!/bin/sh\n", encoding="utf-8")
+            broadcaster.write_text("#!/bin/sh\n", encoding="utf-8")
+            check.verify_gate_downlink(janus, broadcaster, fake_invoke)
+
+        self.assertEqual(len(calls), 10)
+        self.assertEqual(calls[0][0], (janus, "--downlink"))
+        self.assertGreaterEqual(calls[0][1], 120)
+        self.assertEqual(
+            [c[0] for c in calls[1:4]],
+            [
+                (janus, "--downlink", "--unexpected"),
+                (janus, "--downlink", "extra"),
+                (janus, "--downlink", "--room", "72"),
+            ],
+        )
+        self.assertEqual(
+            [c[0] for c in calls[4:]],
+            [
+                (broadcaster, "--downlink"),
+                (broadcaster, "--downlink", "127.0.0.1:1", "extra"),
+                (broadcaster, "--downlink", "192.0.2.1:9100"),
+                (broadcaster, "--downlink-partial"),
+                (broadcaster, "--downlink-partial", "127.0.0.1:1", "extra"),
+                (broadcaster, "--downlink-partial", "192.0.2.1:9100"),
+            ],
+        )
+
+    def test_verify_gate_downlink_rejects_missing_binaries_and_accepted_bad_args(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            janus = Path(tmp) / "janus-room"
+            broadcaster = Path(tmp) / "roma-broadcast"
+            with self.assertRaises(RuntimeError):
+                check.verify_gate_downlink(janus, broadcaster, lambda *a, **kw: None)
+
+            janus.write_text("#!/bin/sh\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                check.verify_gate_downlink(janus, broadcaster, lambda *a, **kw: None)
+
+            broadcaster.write_text("#!/bin/sh\n", encoding="utf-8")
+            bad_cases = (
+                ("janus_extra_exit_zero", "janus-room", subprocess.CompletedProcess((), 0, "", "usage\n")),
+                ("janus_extra_stdout", "janus-room", subprocess.CompletedProcess((), 1, "DOWNLINK_OK\n", "usage\n")),
+                ("janus_extra_empty_stderr", "janus-room", subprocess.CompletedProcess((), 1, "", "")),
+                ("janus_extra_panic", "janus-room", subprocess.CompletedProcess((), 1, "", "panic: bad\n")),
+                ("broadcast_exit_zero", "roma-broadcast", subprocess.CompletedProcess((), 0, "", "usage\n")),
+                ("broadcast_stdout_sent", "roma-broadcast", subprocess.CompletedProcess((), 1, "DOWNLINK_SENT\n", "usage\n")),
+                ("broadcast_stdout_partial", "roma-broadcast", subprocess.CompletedProcess((), 1, "DOWNLINK_PARTIAL\n", "usage\n")),
+                ("broadcast_empty_stderr", "roma-broadcast", subprocess.CompletedProcess((), 1, "", "")),
+                ("broadcast_panic", "roma-broadcast", subprocess.CompletedProcess((), 1, "", "panic: bad\n")),
+            )
+            for name, fail_bin, bad_res in bad_cases:
+                def fake_invoke(*args, timeout=None, target=fail_bin, res=bad_res):
+                    if len(args) == 2 and args[1] == "--downlink" and args[0].name == "janus-room":
+                        return subprocess.CompletedProcess(args, 0, "DOWNLINK_OK\n", "")
+                    if args[0].name == target:
+                        return res
+                    return subprocess.CompletedProcess(args, 1, "", "usage\n")
+
+                with self.subTest(case=name), self.assertRaises(RuntimeError):
+                    check.verify_gate_downlink(janus, broadcaster, fake_invoke)
+
+
 if __name__ == "__main__":
     unittest.main()

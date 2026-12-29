@@ -46,13 +46,7 @@ func initApp(srv *conf.Server, label *conf.Label, registry *conf.Registry, dataC
 	}
 	pubSubManager := data.NewPubSubManager(universalClient, logger)
 	routeTableManager, cleanup4 := core.NewRouteTableManager(universalClient)
-	pubDomain := domain.NewPubDomain(pubSubManager, routeTableManager, logger)
-	broadcasterUsecase := biz.NewBroadcasterUsecase(pubDomain, logger)
-	broadcasterService := service.NewBroadcasterService(broadcasterUsecase, logger)
-	gate := admission.New(node)
-	httpServer := server.NewHTTPServer(srv, logger, broadcasterService, gate, callers)
-	grpcServer := server.NewGRPCServer(srv, logger, broadcasterService, gate, callers)
-	registrar, cleanup5, err := admission.NewRegistrar(client, gate, probe)
+	gateDispatcher, cleanup5, err := data.NewGateDispatcherFromEnv()
 	if err != nil {
 		cleanup4()
 		cleanup3()
@@ -60,7 +54,13 @@ func initApp(srv *conf.Server, label *conf.Label, registry *conf.Registry, dataC
 		cleanup()
 		return nil, nil, err
 	}
-	app, err := newApp(node, httpServer, grpcServer, health2, label, registrar, gate)
+	pubDomain := domain.NewPubDomain(pubSubManager, routeTableManager, gateDispatcher, logger)
+	broadcasterUsecase := biz.NewBroadcasterUsecase(pubDomain, logger)
+	broadcasterService := service.NewBroadcasterService(broadcasterUsecase, logger)
+	gate := admission.New(node)
+	httpServer := server.NewHTTPServer(srv, logger, broadcasterService, gate, callers)
+	grpcServer := server.NewGRPCServer(srv, logger, broadcasterService, gate, callers)
+	registrar, cleanup6, err := admission.NewRegistrar(client, gate, probe)
 	if err != nil {
 		cleanup5()
 		cleanup4()
@@ -69,7 +69,18 @@ func initApp(srv *conf.Server, label *conf.Label, registry *conf.Registry, dataC
 		cleanup()
 		return nil, nil, err
 	}
+	app, err := newApp(node, httpServer, grpcServer, health2, label, registrar, gate)
+	if err != nil {
+		cleanup6()
+		cleanup5()
+		cleanup4()
+		cleanup3()
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
 	return app, func() {
+		cleanup6()
 		cleanup5()
 		cleanup4()
 		cleanup3()

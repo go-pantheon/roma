@@ -180,7 +180,7 @@ func newTestBroadcasterService(t *testing.T, hook *logTestRedisHook) *service.Br
 	rt, stopRT := core.NewRouteTableManager(rdb)
 	t.Cleanup(stopRT)
 	ps := data.NewPubSubManager(rdb, discard)
-	dom := domain.NewPubDomain(ps, rt, discard)
+	dom := domain.NewPubDomain(ps, rt, nil, discard)
 	uc := biz.NewBroadcasterUsecase(dom, discard)
 
 	return service.NewBroadcasterService(uc, discard)

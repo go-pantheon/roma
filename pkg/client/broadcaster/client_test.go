@@ -13,6 +13,7 @@ import (
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	v1 "github.com/go-pantheon/roma/gen/api/server/broadcaster/service/push/v1"
+	"github.com/go-pantheon/roma/pkg/downlink"
 	"github.com/go-pantheon/roma/pkg/multicast"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -86,7 +87,10 @@ func (r *receiver) Push(ctx context.Context, req *v1.PushRequest) (*v1.PushRespo
 func (r *receiver) Broadcast(ctx context.Context, req *v1.BroadcastRequest) (*v1.BroadcastResponse, error) {
 	r.check(ctx, req.Color, req.Bodies)
 	assert.Equal(r.t, int64(42), req.Sid)
-	return &v1.BroadcastResponse{}, nil
+	if r.trailer != nil {
+		assert.NoError(r.t, grpc.SetTrailer(ctx, r.trailer))
+	}
+	return &v1.BroadcastResponse{}, r.err
 }
 
 func (r *receiver) Multicast(ctx context.Context, req *v1.MulticastRequest) (*v1.MulticastResponse, error) {
@@ -152,8 +156,88 @@ func TestPublisherDiscoveryWithoutUID(t *testing.T) {
 		got, err := p.MulticastWithReport(invalid, uids, bodies)
 		require.ErrorIs(t, err, multicast.ErrUnavailable)
 		require.Zero(t, got)
+		gotBroadcast, err := p.BroadcastWithReport(invalid, bodies)
+		require.ErrorIs(t, err, downlink.ErrUnavailable)
+		require.Empty(t, gotBroadcast.Results)
 	}
 	require.EqualValues(t, 3, r.calls.Load())
+}
+
+func TestBroadcastWithReport(t *testing.T) {
+	t.Parallel()
+	failed := status.Error(codes.Internal, "direct gate broadcast incomplete")
+	for _, tc := range []struct {
+		name        string
+		trailer     metadata.MD
+		rpcErr      error
+		want        []downlink.Status
+		unavailable bool
+	}{
+		{
+			name:    "queued and empty",
+			trailer: metadata.Pairs(downlink.TrailerGates, "2", downlink.TrailerResults, "queued,empty"),
+			want:    []downlink.Status{downlink.StatusQueued, downlink.StatusEmpty},
+		},
+		{
+			name:    "partial unknown",
+			trailer: metadata.Pairs(downlink.TrailerGates, "2", downlink.TrailerResults, "queued,unknown"),
+			rpcErr:  failed,
+			want:    []downlink.Status{downlink.StatusQueued, downlink.StatusUnknown},
+		},
+		{
+			name:    "rejected and failed",
+			trailer: metadata.Pairs(downlink.TrailerGates, "2", downlink.TrailerResults, "rejected,failed"),
+			rpcErr:  failed,
+			want:    []downlink.Status{downlink.StatusRejected, downlink.StatusFailed},
+		},
+		{
+			name:        "legacy no trailer ok",
+			unavailable: true,
+		},
+		{
+			name:        "legacy no trailer err",
+			rpcErr:      failed,
+			unavailable: true,
+		},
+		{
+			name:        "malformed status",
+			trailer:     metadata.Pairs(downlink.TrailerGates, "1", downlink.TrailerResults, "invalid"),
+			rpcErr:      failed,
+			unavailable: true,
+		},
+		{
+			name:        "gate count mismatch",
+			trailer:     metadata.Pairs(downlink.TrailerGates, "2", downlink.TrailerResults, "queued"),
+			unavailable: true,
+		},
+		{
+			name:        "false success",
+			trailer:     metadata.Pairs(downlink.TrailerGates, "2", downlink.TrailerResults, "queued,unknown"),
+			unavailable: true,
+		},
+		{
+			name:        "false failure",
+			trailer:     metadata.Pairs(downlink.TrailerGates, "2", downlink.TrailerResults, "queued,empty"),
+			rpcErr:      failed,
+			unavailable: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := &receiver{t: t, trailer: tc.trailer, err: tc.rpcErr}
+			p := r.publisher()
+			ctx := xcontext.AppendToServerContext(t.Context(), xcontext.CtxColor, "blue", xcontext.CtxSID, "42")
+			got, err := p.BroadcastWithReport(ctx, []*v1.PushBody{{Data: []byte("notice")}})
+			require.EqualValues(t, 1, r.calls.Load())
+			require.Equal(t, tc.want, got.Results)
+			require.Equal(t, tc.unavailable, errors.Is(err, downlink.ErrUnavailable))
+			if tc.rpcErr != nil {
+				require.ErrorIs(t, err, tc.rpcErr)
+			} else if !tc.unavailable {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestMulticastWithReport(t *testing.T) {

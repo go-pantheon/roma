@@ -25,6 +25,7 @@ import (
 	"github.com/go-pantheon/roma/app/broadcaster/internal/conf"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/server"
 	"github.com/go-pantheon/roma/pkg/admission"
+	"github.com/go-pantheon/roma/pkg/downlink"
 	"github.com/go-pantheon/roma/pkg/ownership"
 )
 
@@ -127,6 +128,9 @@ func loadConfig(path string, bc *conf.Bootstrap, rc *conf.Registry) (err error) 
 
 func run(path string) error {
 	if _, err := admission.SchemaMode(false); err != nil {
+		return err
+	}
+	if _, err := downlink.LoadGatesFromEnv(); err != nil {
 		return err
 	}
 	var bc conf.Bootstrap

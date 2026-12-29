@@ -56,8 +56,16 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, out io.Writer) error {
+	if len(args) == 2 {
+		switch args[0] {
+		case "--downlink":
+			return runDownlink(ctx, args[1], false, out)
+		case "--downlink-partial":
+			return runDownlink(ctx, args[1], true, out)
+		}
+	}
 	if len(args) != 0 {
-		return errors.New("用法：roma-broadcast")
+		return errors.New("用法：roma-broadcast [--downlink <ip1:port1,ip2:port2> | --downlink-partial <ip1:port1,ip2:port3>]")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
@@ -126,7 +134,7 @@ func announcement() *push.MulticastRequest {
 func newService(client redis.UniversalClient) (*service.BroadcasterService, *core.RouteTableManager) {
 	log := slog.Default()
 	routes, _ := core.NewRouteTableManager(client)
-	pub := domain.NewPubDomain(data.NewPubSubManager(client, log), routes, log)
+	pub := domain.NewPubDomain(data.NewPubSubManager(client, log), routes, nil, log)
 	svc := service.NewBroadcasterService(biz.NewBroadcasterUsecase(pub, log), log)
 	return svc, routes
 }

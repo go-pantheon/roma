@@ -2,12 +2,16 @@ package biz
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/app/broadcaster/domain"
 	v1 "github.com/go-pantheon/roma/gen/api/server/broadcaster/service/push/v1"
+	"github.com/go-pantheon/roma/pkg/downlink"
 	"github.com/go-pantheon/roma/pkg/multicast"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type BroadcasterUsecase struct {
@@ -43,9 +47,28 @@ func (uc *BroadcasterUsecase) MulticastWithReport(ctx context.Context, uids []in
 	return report, nil
 }
 
+func (uc *BroadcasterUsecase) DirectBroadcastEnabled() bool {
+	return uc.pubDo.DirectBroadcastEnabled()
+}
+
 func (uc *BroadcasterUsecase) Broadcast(ctx context.Context, color string, sid int64, bodies []*v1.PushBody) error {
+	if uc.pubDo.DirectBroadcastEnabled() {
+		_, err := uc.BroadcastWithReport(ctx, color, sid, bodies)
+		return err
+	}
 	if err := uc.pubDo.Broadcast(ctx, color, sid, bodies); err != nil {
 		return xerrors.APIDBFailed(err.Error()).WithCause(err)
 	}
 	return nil
+}
+
+func (uc *BroadcasterUsecase) BroadcastWithReport(ctx context.Context, color string, sid int64, bodies []*v1.PushBody) (downlink.Report, error) {
+	report, err := uc.pubDo.BroadcastWithReport(ctx, color, sid, bodies)
+	if err != nil {
+		if errors.Is(err, domain.ErrInvalidAnnouncement) {
+			return report, status.Error(codes.InvalidArgument, err.Error())
+		}
+		return report, xerrors.APIDBFailed(err.Error()).WithCause(err)
+	}
+	return report, nil
 }

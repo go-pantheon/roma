@@ -83,6 +83,14 @@ Roma 内部业务失败路径的日志在源头收敛，覆盖三类路径：Pla
 
 部分缺少路由且已发布的端点都确认时调用仍成功。有拒绝或结果未知时调用失败，报告仍可用。不要因调用失败或报告丢失重发整批。即使全部确认也无法判断玩家是否收到消息。
 
+### 直连网关全服公开广播（R52）
+
+默认未设置 `PANTHEON_BROADCAST_GATES` 时，全服 `Broadcast` 继续沿用原 Redis `gate.broadcast.message` 发布路径，`Push` 与 `Multicast` 不受影响。设置 `PANTHEON_BROADCAST_GATES` 后（显式空值、空白或非法配置在启动阶段直接拒绝），须配置 `1..16` 个去重、规范的受信静态 `IPv4:port` Janus 网关地址；`Broadcast` 仅经 Broadcaster 原授权 gRPC 入口逐网关直连调用 Janus 既有 gRPC `gate.service.push.v1.PushService/Push`（禁用自动重试与代理、单网关有界超时、按配置顺序各调用一次），**不重试也不回落 Redis**。启用期 HTTP `POST /broadcast` 在直连地址名单（403）与准入（503）之后明确返回 **HTTP 501 Not Implemented**，避免丢失每网关回执；HTTP `Push` 与 `Multicast` 保持不变。
+
+- **冻结全服公开公告契约**：直连模式下仅放行单条公开公告包，调用任何网关前先校验 `color`（`^[a-z][a-z0-9-]{0,31}$`）、`sid`（正 `int64`）与唯一 `PushBody`（冻结下行模块与消息号 `mod=7`、`seq=1`，不与现有模块及握手冲突；`obj=0`、`data_version=0`；`data` 为 `1..1024` 字节合法 UTF-8 纯文本且不含控制字符），不符合时直接返回 `InvalidArgument` 且零网关调用。向 Janus 发出的出站元数据仅携带单值 `x-pantheon-color` 与 `x-pantheon-sid`，不透传转发头。
+- **每网关回执与正式客户端**：按 Janus 返回与尾部元数据（`x-pantheon-queued`、`x-pantheon-failed`、`x-pantheon-rejected`）逐网关归类为六态之一：`queued`、`empty`、`partial`、`failed`、`rejected`、`unknown`（任何缺失、多值、格式异常、与 `pushed` 矛盾或传输/超时/未明示拒绝的错误均判为 `unknown`）。Broadcaster gRPC `Broadcast` 在尾部元数据返回 `x-pantheon-gates`（配置网关数）与按配置顺序逗号分隔的 `x-pantheon-results`；全部为 `queued` 或 `empty` 时返回 OK，任一网关为 `partial`/`failed`/`rejected`/`unknown` 时返回非 OK 且保留尾部报告（不统包吞掉单网关结果）。正式客户端 `pkg/client/broadcaster.Publisher` 保留既有 `Broadcast` 兼容并新增 `BroadcastWithReport` 解析并校验尾部与 RPC 状态一致性，缺失、损坏或矛盾时返回 `downlink.ErrUnavailable` 且不重试；队列接收仍不承诺终端已读或可靠送达。
+- **演示与回退**：`app/broadcaster/cmd/broadcastdemo`（产物 `roma-broadcast`）保持无参默认演示不变，新增环回专用子命令 `--downlink <ip1:port1,ip2:port2>`（通过正式 `NewGRPCServer`、`GateDispatcher` 与 `Publisher.BroadcastWithReport` 发送公告并核对 `queued,queued` 后单行输出 `DOWNLINK_SENT`）与 `--downlink-partial <ip1:port1,ip2:port3>`（核对非 OK 与 `queued,unknown` 且无重试后单行输出 `DOWNLINK_PARTIAL`）。启用与回退须严格遵循顺序：回退时先关闭 Broadcaster 直连发送（取消 `PANTHEON_BROADCAST_GATES` 或回退版本）并确认不再向网关发直连广播，再关闭 Janus 侧接收。
+
 ## Player 不依赖广播客户端
 
 Player 在绑定流上发送私有更新。启动时不再为未使用的发布路径建立 Broadcaster 连接，Redis 仍参与依赖检查。其他服务需要公开发布时使用 `pkg/client/broadcaster`。已移除旧 Go 类型 `PushRepo`、`WorkerBroadcaster` 和管理器的 `Pusher()`。调用 `life.NewManager` 时去掉原第三个参数，Player 内部 `core.NewManager` 去掉原第四个参数。存档和线上消息不变。

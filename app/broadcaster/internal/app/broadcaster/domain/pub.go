@@ -2,12 +2,15 @@ package domain
 
 import (
 	"context"
+	stderrors "errors"
+	"fmt"
 	"log/slog"
 
 	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/core"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/data"
 	v1 "github.com/go-pantheon/roma/gen/api/server/broadcaster/service/push/v1"
+	"github.com/go-pantheon/roma/pkg/downlink"
 	"github.com/go-pantheon/roma/pkg/multicast"
 	"google.golang.org/protobuf/proto"
 )
@@ -16,18 +19,26 @@ const (
 	broadcastTopic = "gate.broadcast.message"
 )
 
+var ErrInvalidAnnouncement = stderrors.New("invalid public announcement")
+
 type PubDomain struct {
 	pubsub     *data.PubSubManager
 	routeTable *core.RouteTableManager
+	dispatcher *data.GateDispatcher
 	logger     *slog.Logger
 }
 
-func NewPubDomain(pubsub *data.PubSubManager, routeTable *core.RouteTableManager, logger *slog.Logger) *PubDomain {
+func NewPubDomain(pubsub *data.PubSubManager, routeTable *core.RouteTableManager, dispatcher *data.GateDispatcher, logger *slog.Logger) *PubDomain {
 	return &PubDomain{
 		pubsub:     pubsub,
 		routeTable: routeTable,
+		dispatcher: dispatcher,
 		logger:     logger,
 	}
+}
+
+func (r *PubDomain) DirectBroadcastEnabled() bool {
+	return r.dispatcher.Enabled()
 }
 
 func (r *PubDomain) Push(ctx context.Context, uid int64, color string, bodies []*v1.PushBody) error {
@@ -50,6 +61,10 @@ func (r *PubDomain) Push(ctx context.Context, uid int64, color string, bodies []
 }
 
 func (r *PubDomain) Broadcast(ctx context.Context, color string, sid int64, bodies []*v1.PushBody) error {
+	if r.DirectBroadcastEnabled() {
+		_, err := r.BroadcastWithReport(ctx, color, sid, bodies)
+		return err
+	}
 	msg := toBroadcastMessage(color, sid, bodies)
 	bytes, err := proto.Marshal(msg)
 	if err != nil {
@@ -61,6 +76,21 @@ func (r *PubDomain) Broadcast(ctx context.Context, color string, sid int64, bodi
 	}
 
 	return nil
+}
+
+func (r *PubDomain) BroadcastWithReport(ctx context.Context, color string, sid int64, bodies []*v1.PushBody) (downlink.Report, error) {
+	if !r.DirectBroadcastEnabled() {
+		return downlink.Report{}, errors.New("direct gate broadcast is not enabled")
+	}
+	body, err := downlink.ValidateAnnouncement(color, sid, bodies)
+	if err != nil {
+		return downlink.Report{}, fmt.Errorf("%w: %w", ErrInvalidAnnouncement, err)
+	}
+	report := r.dispatcher.Broadcast(ctx, color, sid, body)
+	if !report.AllAccepted() {
+		return report, errors.New("direct gate broadcast incomplete")
+	}
+	return report, nil
 }
 
 func (r *PubDomain) Multicast(ctx context.Context, uids []int64, color string, bodies []*v1.PushBody) error {

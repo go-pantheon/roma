@@ -255,3 +255,21 @@ func TestBroadcasterPreservesStartupGRPCError(t *testing.T) {
 		t.Fatal("startup failure timed out")
 	}
 }
+
+//nolint:paralleltest // mutates process environment via t.Setenv.
+func TestInvalidBroadcastGatesRejectsStartup(t *testing.T) {
+	t.Setenv("PANTHEON_SCHEMA_MODE", "verify")
+	for _, bad := range []string{
+		"",
+		"   ",
+		"not-an-endpoint",
+		"[::1]:9001",
+		"127.0.0.1:9001,127.0.0.1:9001",
+	} {
+		t.Run("val="+bad, func(t *testing.T) {
+			t.Setenv("PANTHEON_BROADCAST_GATES", bad)
+			err := run("../../configs.tmpl")
+			require.Error(t, err)
+		})
+	}
+}

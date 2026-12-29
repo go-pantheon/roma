@@ -255,6 +255,45 @@ def verify_player_delivery(player_bin, invoke):
             raise RuntimeError(f"unexpected player --delivery arguments accepted {extra!r}: exit={bad.returncode}")
 
 
+def verify_gate_downlink_output(stdout, stderr, returncode):
+    if returncode != 0 or "panic:" in stderr:
+        raise RuntimeError(f"janus --downlink failed: exit={returncode}")
+    if not stdout or "\r" in stdout or not stdout.endswith("\n"):
+        raise RuntimeError("janus --downlink stdout must use LF line endings and end with newline")
+    lines = stdout[:-1].split("\n")
+    if lines[-1] != "DOWNLINK_OK" or lines.count("DOWNLINK_OK") != 1:
+        raise RuntimeError(f"janus --downlink missing final standalone 'DOWNLINK_OK': {lines[-5:]!r}")
+
+
+def verify_gate_downlink(janus_bin, broadcast_bin, invoke):
+    if not janus_bin.is_file():
+        raise RuntimeError(f"missing packaged binary: {janus_bin.name}")
+    if not broadcast_bin.is_file():
+        raise RuntimeError(f"missing packaged binary: {broadcast_bin.name}")
+    res = invoke(janus_bin, "--downlink", timeout=120)
+    verify_gate_downlink_output(res.stdout, res.stderr, res.returncode)
+    for extra in (("--unexpected",), ("extra",), ("--room", "72")):
+        bad = invoke(janus_bin, "--downlink", *extra, timeout=15)
+        if (bad.returncode == 0 or bad.stdout or not bad.stderr or
+                "panic:" in bad.stderr or "DOWNLINK_OK" in bad.stdout):
+            raise RuntimeError(f"unexpected janus --downlink arguments accepted {extra!r}: exit={bad.returncode}")
+    for bad_args in (
+        ("--downlink",),
+        ("--downlink", "127.0.0.1:1", "extra"),
+        ("--downlink", "192.0.2.1:9100"),
+        ("--downlink-partial",),
+        ("--downlink-partial", "127.0.0.1:1", "extra"),
+        ("--downlink-partial", "192.0.2.1:9100"),
+    ):
+        bad = invoke(broadcast_bin, *bad_args, timeout=15)
+        if (bad.returncode == 0 or bad.stdout or not bad.stderr or
+                "panic:" in bad.stderr or
+                "DOWNLINK_SENT" in bad.stdout or "DOWNLINK_PARTIAL" in bad.stdout):
+            raise RuntimeError(
+                f"unexpected roma-broadcast downlink arguments accepted {bad_args!r}: exit={bad.returncode}"
+            )
+
+
 def check(package):
     with tempfile.TemporaryDirectory() as empty:
         def invoke(*args, timeout=120, input_text=None):
@@ -415,6 +454,16 @@ def check(package):
         if result.returncode != 1 or "完成" in result.stdout:
             raise RuntimeError(f"missing broadcaster accepted: {result}")
         print("broadcast, missing binary and mode conflicts OK")
+
+        verify_gate_downlink(package / "janus-room", package / "roma-broadcast", invoke)
+        janus_only = Path(empty) / "janus-only"
+        janus_only.mkdir()
+        lonely_janus = shutil.copy(package / "janus-room", janus_only / "janus-room")
+        missing_sibling = invoke(lonely_janus, "--downlink", timeout=15)
+        if (missing_sibling.returncode == 0 or "DOWNLINK_OK" in missing_sibling.stdout or
+                "panic:" in missing_sibling.stderr or not missing_sibling.stderr):
+            raise RuntimeError(f"janus --downlink without sibling roma-broadcast accepted: {missing_sibling}")
+        print("dual-gateway direct broadcast downlink, isolation and partial-failure checks OK")
 
         for flags in (("--player",), ("--idle",), ("--room", "72")):
             result = invoke(*launcher, "--unlock", *flags)

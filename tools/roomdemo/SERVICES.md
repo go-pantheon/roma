@@ -132,3 +132,21 @@ R51 在既有订单结算域与 Player 服务间建立基于不可变持久化�
 - **登录后延迟可见、周期顺序与阻塞重试**：Player 仅在既有 `life.Worker` 单键串行内按真实玩家对象的 UID 限时拉取本用户待发新单，绝不由外部指定发货。登录流程先独立生成登录回包再静默兑现，用户看到的登录返回为本轮兑现之前的状态；在线周期兑现严格置于全部库存恢复与通知之后，防止同轮其他回调泄露未保存余额。兑现仅对合法正数库存道具（正数已配置道具 ID、正数且不超过 `MaxInt64`）先整单预检再一次变更，若冻结 `Prize` 含零值、非法道具或异常数量，或任一项满仓溢出，待发整单均不进背包、原样保留待发（不拆单、不截断，也不通过改表自动换奖），按 UID 稳定顺序单单推进：满仓溢出待容量恢复后整单自动重试入账；含零值或异常数量的待发单会阻塞同玩家后续订单，须停写排空并人工对账处理。静默入包后仅设置待持久化标记并触发 `ChangedImmediately`，交由既有 Worker 随事件异步 checkpoint，本轮不推送、不 ack，也不新增发奖通知或同步 checkpoint；持久化确认后的新库存通过现有正式查询或下次重新登录查看，不更改登录或传输协议。
 - **不可变持久化证明与恢复规则**：待发内容随背包同 token/version CAS 快照落盘成功（或换主重载见到同一证明）后才产生不可变持久化证明（包含 `scope`、订单键、完整冻结内容、保存版本与保存时 token），普通保存不改写历史证明；每名玩家同一时刻仅推进一单，未确认上个已持久化证明完成独立幂等 ack 前不得覆盖。`Save` 结果未知时停止写入并重载核对；PG `Ack` 结果未知时，下一步由 Worker 复验写权有效后再重读 PostgreSQL 核对；换主后新主可凭同一历史证明完成未确认单的幂等 ack，失权后禁止发起新请求，换主前已发出的迟到提交仅能凭完全匹配条件确认旧主自己已持久化的原单，无法覆盖或确认新单。历史无标记旧存档向下兼容，损坏标记拒绝加载。
 - **停写迁移、离线核对与回退**：切换或回退至关闭态/旧版服务端（Roma 源码基线 `678b51f`）前，必须先停写并排空在途玩家会话与结算任务，完成 PostgreSQL 待发队列与玩家存档持久化标记对账，**保留待发队列数据与玩家存档中的历史标记**，禁止清理未核账数据或新旧版本混用写者。独立发行包提供无参离线入口 `./roomdemo/roma-player --delivery`（仅此 flag，成功输出单独行 `DELIVERY_OK`），仅模拟外部持久化与已核验支付源，不连接真实数据库或支付商店，不宣称已有真人支付。
+
+### 全服公开广播直连网关下行配置
+
+R52 仅扩展全服公开 `Broadcast` 下行通道，使 Broadcaster 在受信隔离内网内可按静态网关清单直连 Janus 既有 gRPC `PushService.Push`，将公开公告推送至匹配的已认证存活 TCP 会话。默认未启用时沿用原 Redis `gate.broadcast.message` 发布，单推 `Push`、多播 `Multicast` 与玩家绑定流不变。
+
+- **双端开关与受信隔离网**：
+  - Broadcaster 通过环境变量 `PANTHEON_BROADCAST_GATES` 启用（逗号分隔的 1–16 个互不重复的受信静态 `IPv4:port`）；显式空白或格式错误拒绝启动。启用期间，仅 Broadcaster 原授权 gRPC `Broadcast` 走直连模式（按配置顺序逐网关单次有界调用，禁用 gRPC 自动重试与代理，无业务重试，不回落 Redis）；HTTP `Broadcast` 在启用期间明确返回 501 拒绝，避免丢失按网关尾部回执。
+  - Janus 通过环境变量 `PANTHEON_GATE_BROADCAST_CALLERS` 配置允许调用 gRPC `PushService.Push` 的精确直连 IPv4 白名单（逗号分隔、无空白、互不重复）；默认禁用，显式空白或格式错误拒绝启动。校验仅采信实际网络对端 IPv4，不信任任何代理转发头；Janus HTTP Push 永久禁用。两端均运行于受信隔离内网，由上游完成业务鉴权。
+- **冻结公开公告 Packet 与匹配语义（无 proto/gitlink 变更）**：
+  - 两侧严格校验单条公开公告专用 `Packet`：`mod=7`（不占用客户端既有 `1..6` 或握手）、`seq=1`、`obj=0`、`data_version=0`、`data` 为 `1..1024` 字节合法 UTF-8 纯文本且不含控制字符，其他均拒绝（含私信、多条 `bodies`、非法模块/操作号或控制字符）。
+  - `PushRequest.body` 直接投影，gRPC metadata 必须携带单值 `x-pantheon-color`（匹配 `[a-z][a-z0-9-]{0,31}`）与 `x-pantheon-sid`（规范正 `int64`）。公开公告中的 `sid` 仅用于选服匹配，不作为授权身份（Lares 签发 `ServerId=0`）。
+  - Janus 仅挂接 TCP 会话（不涉及 KCP/WS），经 `afterConnect`/`afterDisconnect` 按连接引用安全维护登记，核验 `svc.routes.CheckSession` 并通过既有 `PushGuarded`（在 `BeforeWrite` 再次确认仍为当前活动会话）限时入队到原单写队列，不在 `Routes.mu` 或 `Gate.mu` 持锁阻塞；换代后绝不写入旧连接，不撤回已入队在途消息，排空期间、限时超时或队列满均不得伪报成功。
+- **尾部回执、状态分类与客户端契约**：
+  - Janus 正常执行完成返回 gRPC `OK`，通过单值规范非负整数 trailer `x-pantheon-queued` 与 `x-pantheon-failed` 报告计数：`q>0, f=0, pushed=true` 对应 `queued`；`q=0, f=0, pushed=false` 对应 `empty`；`q>0, f>0, pushed=false` 对应 `partial`；`q=0, f>0, pushed=false` 对应 `failed`。入队前明确拒绝返回 `PermissionDenied` 或 `InvalidArgument` 并附单值 trailer `x-pantheon-rejected=1`；其余错误、状态/计数矛盾或缺失回执一律判为 `unknown`。
+  - Broadcaster 通过 gRPC trailer 返回 `x-pantheon-gates=<N>` 与按固定配置顺序逗号分隔的 `x-pantheon-results`（每项取 `queued`、`empty`、`partial`、`failed`、`rejected`、`unknown` 之一）；仅全部为 `queued` 或 `empty` 时返回 `OK`，其余情况均返回非 `OK`。正式调用方应使用 `Publisher.BroadcastWithReport` 解析并校验完整回执；缺失或矛盾仅返回不可确认，不做业务重发，不承诺玩家端实收，也不提供补发。
+- **离线验证与回退顺序**：
+  - 独立发行包提供纯回环验证入口 `./roomdemo/janus-room --downlink`（联动同目录 `roma-broadcast --downlink` 与 `--downlink-partial`，末行输出 `DOWNLINK_OK`），用于核对双网关匹配实收、错色错区隔离与部分失败不重发，与旧入口 `python3 roomdemo/run.py --broadcast`（默认 Redis 发布路径）独立；不连接真实外部网络，不替代源仓换代并发/队列满/排空/非法来源/失回执单元测试或生产网络验收。
+  - **回退顺序**：回退默认 Redis 发布时，必须**先停 Broadcaster 直发（移除 `PANTHEON_BROADCAST_GATES` 并确认切回 Redis 发布），再停 Janus 接收（移除 `PANTHEON_GATE_BROADCAST_CALLERS`）**；确需回退服务端代码时分别切换至 Roma `166dba3` 与 Janus `9a19fc8`，本地演示包异常时另建空目录整体回退至 R51 独立包，勿混用各版程序。
