@@ -30,6 +30,8 @@
 
 离线跨表诊断位于 `app/player/cmd/playerdemo` 的只读入口 `./roomdemo/roma-player --check-progression`（不新增 `run.py` 模式，不启动服务、网络、账号或写入），复用正式 `loadCatalog` 后按各英雄实际 `HeroBase.Level` 与 `LevelData` 遍历高于起始等级的目标等级（共享等级表不去重，前级不可达仍报后级），以 `uint64` 对比 `CostCosts.ItemList()` 需求与有效上限 `Data().Max()`（`0` 为默认上限且以 `MaxInt64` 截顶），仅在需求大于上限时按英雄、等级、道具稳定排序输出 `升级材料上限不足 hero=<hero> from=<from> to=<to> item=<item> need=<need> max=<max>`，末行输出 `PROGRESSION WARNINGS <N>`（无提示为 `0`，不附 `OK`）。无提示与存在提示均退出 0；坏表、混参或输出失败非零退出且不误报正常。该诊断仅从新玩家正常积攒视角提示升级材料上限可达性，不改加载拒载策略、库存或升级规则，不涉及英雄解锁与升级赠礼，继续保留 `Max=11` 可加载契约；移除该离线诊断须回退 Roma 源码至 `d6afe07`，本地演示包异常时另建空目录整体回退至 R46 独立包（`roomdemo-r46-darwin-arm64.tar.gz`），两者不能混用。
 
+启动加载阶段同时复用 `validateResourceTable` 按 `RechargeProduct.ID` 校验 `RechargeProduct` 列表与映射（不改生成文件），无论顺序如何均拒绝同 `ID` 的完全相同记录、异价记录或不同 `ProductID`（商店 SKU），就绪前报错包含 `RechargeProduct duplicate ID=<id>`，并沿用失败同步重置 `gamedata` 与 `gen/gamedata/base` 两层全局及修复后重载恢复。本次唯一键仅限 `ID`，同 `ProductID` 不同 `ID` 仍可加载；不改动原表价格与奖励、验票、老档或 CLI 模式，也不涉及真实资金。服务端如需回退该重复 ID 校验须切换 Roma 源码至 `fcabf8c`，本地演示包异常时另建空目录整体回退至 R47 独立包（`roomdemo-r47-darwin-arm64.tar.gz`），两者不能混用。
+
 开发环境的库存命令要求正整数 ID 和数量。道具和礼包各有余额，扣礼包不会开奖，也不会扣同号道具。普通新增按配置上限入账，首笔和追加都只记录实际增加的数量。旧存档已有超限余额时，加法保留原值。开包前的容量检查和恢复计时仍各自执行。
 
 开包回包始终带请求中的礼包 ID。未持有或未知礼包返回 `ErrPackNotExist`。奖励无法装入剩余容量时返回 `ErrPackLimit`，礼包和物品均保持原值。配置异常仍返回通用错误。成功回包列出扣除解锁材料前的奖励，最终库存和英雄以保存后重新登录的结果为准。

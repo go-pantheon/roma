@@ -1,4 +1,4 @@
-# Go Pantheon R47 · 本地演示与开发服务客户端
+# Go Pantheon R48 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -9,7 +9,7 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r47-darwin-arm64.tar.gz
+tar -xzf roomdemo-r48-darwin-arm64.tar.gz
 ./roomdemo/lares-notice
 ./roomdemo/roma-player --routes
 ./roomdemo/roma-player --check-progression
@@ -297,6 +297,33 @@ cp roomdemo/catalog/ResourceItem.json "$trial/roomdemo/catalog/"
 
 回退说明：本项仅在 `roma-player` 增加离线只读诊断入口，不影响服务端启动拒载与运行期逻辑；若需移除该离线诊断入口，可回退 Roma 源码至 `d6afe07`；仅在本地演示包本身异常时，另建空目录整体回退至 R46 独立包（`roomdemo-r46-darwin-arm64.tar.gz`），两者不能混用。
 
+### 充值商品表重复 ID 启动校验
+
+加载配置阶段复用既有表校验按 `RechargeProduct.ID` 检查 `RechargeProduct.json` 的列表与映射，拒绝同 `ID` 的完全相同记录、异价正反序或不同 `ProductID`（商店 SKU），在就绪前以非零状态退出并报告 `RechargeProduct duplicate ID=<id>`，同时沿用两层全局状态清空与修复后重载恢复。本项唯一键仅限 `ID`，不同 `ID` 共享相同 `ProductID` 仍可加载；不新增 CLI 模式，不改动生成文件、原表价格与奖励、验票、老档，也不涉及真实资金或支付。
+
+可在独立临时副本中按下方命令直接运行 `roma-player --check-progression` 与 `roma-player --admin`，核对重复 `ID=1` 拒启与还原原表后的恢复（只改临时副本，勿修改原解包目录）：
+
+```sh
+trial=$(mktemp -d)
+cp -R roomdemo "$trial/"
+python3 - "$trial/roomdemo/catalog/RechargeProduct.json" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+rows = json.loads(p.read_text(encoding="utf-8"))
+dup = dict(next(r for r in rows if r["ID"] == 1), Price=199)
+p.write_text(json.dumps([dup] + rows), encoding="utf-8")
+PY
+"$trial/roomdemo/roma-player" --check-progression
+"$trial/roomdemo/roma-player" --admin
+cp roomdemo/catalog/RechargeProduct.json "$trial/roomdemo/catalog/"
+"$trial/roomdemo/roma-player" --check-progression
+"$trial/roomdemo/roma-player" --admin
+```
+
+核对要点：坏表时两个入口均在就绪前以非零状态退出，stderr 包含 `RechargeProduct duplicate ID=1`，且不输出 `PROGRESSION WARNINGS 0` 或管理端成功结果；还原 `RechargeProduct.json` 后，`--check-progression` 输出 `PROGRESSION WARNINGS 0`、`--admin` 正常通过。
+
+回退说明：若服务端因既有重复 `RechargeProduct` 配置被拦截，应先修正重复 `ID` 配置，确需回退校验行为须切换 Roma 服务端源码至 `fcabf8c`；仅在本地演示包本身异常时，另建空目录整体回退至 R47 独立包（`roomdemo-r47-darwin-arm64.tar.gz`），两者不能混用。
+
 ## 写入结果未确认时查原房
 
 保留原配置、原房号、原房间类型和原来的房主与访客账号。使用[下方的服务和凭据准备说明](#用两个已有账号操作开发服务)，跳过分配新房号的步骤。在已设置四个账号环境变量的私有进程中执行以下命令。
@@ -502,7 +529,7 @@ python3 "$trial/roomdemo/run.py" --player
 在包含同版 Roma、Janus、Lares 源码、各自固定的三个 Fabrica 子模块及父目录 `deploy/`（含 `layout.py`、`registration.py`、`controller.py`、`registry_demo.py`）的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus`、`lares` 和 `deploy`（可通过 `--janus`、`--lares`、`--deploy` 指定），将 Roma 的 `gen/gamedata/json` 数据表复制到 `roomdemo/catalog/`，并将 `deploy/` 上述四个非 Git 文件按精确快照原样复制到 `roomdemo/registry/`。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r47-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r48-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。
