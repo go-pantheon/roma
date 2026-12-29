@@ -1,4 +1,4 @@
-# Go Pantheon R28 · 本地演示与开发服务客户端
+# Go Pantheon R29 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -7,7 +7,7 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r28-darwin-arm64.tar.gz
+tar -xzf roomdemo-r29-darwin-arm64.tar.gz
 python3 roomdemo/run.py --inventory
 python3 roomdemo/run.py --admin
 python3 roomdemo/run.py --broadcast
@@ -182,7 +182,11 @@ python3 "$trial/roomdemo/run.py" --player
 
 ### 双人房间
 
-房间玩家通过 Janus 绑定隧道操作，不能直接调用 Room 的开发 HTTP 接口。演示中只有公开发布目录模拟拒绝连接。两人登录加房主换连共触发 3 次登记失败，程序应显示“公开发布受限”，正常完成审批与双方重读。空闲回收后的重读另有 2 次登记。此处只演示已启动网关中的发布故障，不绕过正式服务的启动或健康检查，也不承诺公告送达。
+房间玩家通过 Janus 绑定隧道操作，不能直接调用 Room 的开发 HTTP 接口。演示先让公开发布目录模拟拒绝连接。两人登录加房主换连共触发 3 次登记失败，程序应显示“公开发布受限”，正常完成审批与双方重读。空闲回收后的重读另有 2 次登记。
+
+审批后，在房主原连接上再观察两次详情请求。第一次将注册健康报告设为不可用，网关返回 `gateway unavailable`，发给 Room 的业务命令增加 0 条。恢复健康后单独发起第二次读取，转发增加 1 条，仍能看到成员 17 和 82。期间不重新建房或审批。空闲回收后的只读步骤不重复这段故障。
+
+演示使用正式准入判断和下游路由。本地进程在本次运行期限内提供模拟的注册和服务健康结果，不操作真实 Redis 或 etcd。登记失败不保证公告送达，整体故障时也不承诺部分业务可用。[开发服务的实际注册条件](SERVICES.md#当前-janus-服务端注册限制)包括节点名称、六个固定端点和单个 etcd 地址。
 
 不加参数或使用 `--room`。默认房间号为 72。可输入 1 至 9223372036854775807 的十进制整数。程序自动执行以下操作。
 
@@ -206,7 +210,7 @@ python3 "$trial/roomdemo/run.py" --player
 在包含同版 Roma、Janus 源码和各自固定的三个 Fabrica 子模块的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器会将 Roma 的 `gen/gamedata/json` 数据表复制到发行包中。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r28-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r29-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

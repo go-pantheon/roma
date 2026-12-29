@@ -17,10 +17,29 @@
 
 ## 服务端对齐条件
 
-- Janus 与 Roma 使用同一可信 etcd 集群，使用相同的 `label.profile`（如 DEV）。两端的 `label.color` 与客户端 `color` 一致。分片总数 `PANTHEON_SHARDS` 必须一致，默认 1。每个 Room 实例的偏好分片 `PANTHEON_SHARD` 默认 0。
+- Janus 与 Roma 使用同一可信 etcd 集群，使用相同的 `label.profile`。当前 Janus 注册要求 `DEV`。两端的 `label.color` 与客户端 `color` 一致。分片总数 `PANTHEON_SHARDS` 必须一致，默认 1。每个 Room 实例的偏好分片 `PANTHEON_SHARD` 默认 0。
 - Lares `secret.yaml` 中的 `token_key` 与 Janus `secret.yaml` 中的 `account_aes_key` 一致。Lares `label.zone` 与已有账号所属区一致。
 - Janus `label.encrypted` 为 `true`。客户端 `client_key`（Ed25519 私钥 PEM）与 Janus `client_cert` 匹配。客户端 `server_cert`（X.509 证书 PEM）与 Janus `server_cert_private_key` 匹配且未过期。
 - 客户端与 Janus 节点的系统时钟偏差在 `±5` 秒内（Janus 握手时间窗）。
+
+### 当前 Janus 服务端注册限制
+
+随包的开发服务客户端连接已部署的服务。下列条件由当前 Janus 服务端检查。只改客户端地址或颜色不能改变服务端的注册条件。
+
+- 网关只接受一个非空的 etcd 端点。注册时要求同一目标连接、有效租约和可确认的注册归属。
+- 服务名为 `janus.gate.interface`，版本为 `v0.0.1`。实例 ID 由 26 个大写字母 A–Z 或数字 2–7 组成。元数据恰有六项，`svc` 和 `ver` 与服务名和版本一致，`profile=DEV`、`color=local`，`node` 为 `gate-a`、`gate-b`、`gate-c` 或 `gate-d`，`pantheon.boot` 等于实例 ID。
+- 注册记录必须恰好包含下面六个不同的端点。将 H 替换为同一个规范单播 IP 地址。允许私网单播地址，不用主机名、回环地址、带区域标识的 IPv6 或 IPv4 映射 IPv6。IPv6 地址加方括号。
+
+```text
+http://H:8000
+http://H:8100
+grpc://H:9100
+tcp://H:7001
+ws://H:7002/ws
+kcp://H:7003
+```
+
+公开目录单次登记遇到暂时连接错误，已生效的会话仍可继续操作。正式网关还会核对注册归属、Redis PING、Player 和 Room 的探测结果。整体不可用时，已连接的普通业务请求也会被拒绝。健康恢复只允许新请求，不能推定此前未确认的写入一定失败。排空或失去归属时不能靠恢复健康报告重新取得权限。
 
 ## 配置与账号准备
 
