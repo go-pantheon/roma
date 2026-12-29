@@ -69,6 +69,59 @@ func enqueueOrder(t *testing.T, ctx context.Context, db *pg.DB, d Delivery) {
 	require.NoError(t, err)
 }
 
+// recoverAfterUnknownAck verifies the caller recovery contract after an unknown Ack outcome:
+// re-read PG first; replay the exact same proof only when still pending (nil),
+// require exact proof equality with no replay when already committed,
+// and reject any conflicting proof with ErrConflict without mutating stored state.
+func recoverAfterUnknownAck(
+	t *testing.T,
+	ctx context.Context,
+	store DeliveryStore,
+	rec *sqlRecorder,
+	order Delivery,
+	expected DeliveryProof,
+) bool {
+	t.Helper()
+
+	rec.reset()
+	got, err := store.Get(ctx, order)
+	require.NoError(t, err)
+	getStmts := rec.snapshot()
+	require.Len(t, getStmts, 1)
+	require.True(t, strings.HasPrefix(getStmts[0], "SELECT "))
+
+	replayed := false
+	if got == nil {
+		rec.reset()
+		require.NoError(t, store.Ack(ctx, expected))
+		ackStmts := rec.snapshot()
+		require.Len(t, ackStmts, 1)
+		require.True(t, strings.HasPrefix(ackStmts[0], "UPDATE payment_deliveries"))
+
+		confirmed, err := store.Get(ctx, order)
+		require.NoError(t, err)
+		require.NotNil(t, confirmed)
+		require.Equal(t, expected, *confirmed)
+		replayed = true
+	} else {
+		require.Equal(t, expected, *got)
+	}
+
+	conflict := expected
+	conflict.Version++
+	rec.reset()
+	require.ErrorIs(t, store.Ack(ctx, conflict), ErrConflict)
+	conflictStmts := rec.snapshot()
+	require.Len(t, conflictStmts, 1)
+	require.True(t, strings.HasPrefix(conflictStmts[0], "UPDATE payment_deliveries"))
+
+	finalProof, err := store.Get(ctx, order)
+	require.NoError(t, err)
+	require.NotNil(t, finalProof)
+	require.Equal(t, expected, *finalProof)
+	return replayed
+}
+
 func TestDeliveryStoreLifecycleAndOrdering(t *testing.T) {
 	t.Parallel()
 
@@ -304,14 +357,68 @@ func TestDeliveryAckUnknownReplyAndConcurrency(t *testing.T) {
 
 	require.NoError(t, lockTx.Rollback(ctx))
 
-	// Explicit caller recovery after checking authority: Get observes pending, Ack succeeds cleanly.
-	gotAfterTimeout, err := tracedStore.Get(ctx, *pendingTimeout)
+	// After a client-side timeout, the server may have either aborted (pending/nil)
+	// or committed the same proof. Caller recovery must distinguish both states.
+	_ = recoverAfterUnknownAck(t, ctx, tracedStore, rec, *pendingTimeout, timeoutProof)
+
+	// Deterministic branch 1 (uncommitted -> Get returns nil -> replay exact same proof -> confirmed).
+	enqueueOrder(t, ctx, db, Delivery{
+		Scope: scope, Store: "GooglePlay", TransID: "tx-unknown-pending", UID: 79,
+		Product: 1, Cents: 99, Prize: map[int64]uint64{1: 1000},
+	})
+	pendingUncommitted, err := store.NextPending(ctx, 79)
 	require.NoError(t, err)
-	require.Nil(t, gotAfterTimeout)
-	require.NoError(t, tracedStore.Ack(ctx, timeoutProof))
-	gotConfirmed, err := tracedStore.Get(ctx, *pendingTimeout)
+	require.NotNil(t, pendingUncommitted)
+	uncommittedProof := DeliveryProof{Order: *pendingUncommitted, Version: 1, Epoch: 1, BootID: "boot-p", ActivationID: "act-p"}
+	rec.reset()
+	require.ErrorIs(t, tracedStore.Ack(canceled, uncommittedProof), context.Canceled)
+	require.Empty(t, rec.snapshot())
+	require.True(t, recoverAfterUnknownAck(t, ctx, tracedStore, rec, *pendingUncommitted, uncommittedProof))
+
+	// Deterministic branch 2 (already committed same proof -> Get matches strictly -> no replay; delivered_at unchanged).
+	enqueueOrder(t, ctx, db, Delivery{
+		Scope: scope, Store: "GooglePlay", TransID: "tx-unknown-committed", UID: 80,
+		Product: 1, Cents: 99, Prize: map[int64]uint64{1: 1000},
+	})
+	pendingCommitted, err := store.NextPending(ctx, 80)
 	require.NoError(t, err)
-	require.Equal(t, timeoutProof, *gotConfirmed)
+	require.NotNil(t, pendingCommitted)
+	committedProof := DeliveryProof{Order: *pendingCommitted, Version: 2, Epoch: 1, BootID: "boot-c", ActivationID: "act-c"}
+	require.NoError(t, store.Ack(ctx, committedProof))
+	var committedAtBefore time.Time
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT delivered_at FROM payment_deliveries WHERE trans_id='tx-unknown-committed'").Scan(&committedAtBefore))
+	rec.reset()
+	require.ErrorIs(t, tracedStore.Ack(canceled, committedProof), context.Canceled)
+	require.Empty(t, rec.snapshot())
+	require.False(t, recoverAfterUnknownAck(t, ctx, tracedStore, rec, *pendingCommitted, committedProof))
+	var committedAtAfter time.Time
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT delivered_at FROM payment_deliveries WHERE trans_id='tx-unknown-committed'").Scan(&committedAtAfter))
+	require.True(t, committedAtBefore.Equal(committedAtAfter))
+
+	// Deterministic conflict branch (already committed with a different proof -> Get detects mismatch, Ack fails ErrConflict).
+	enqueueOrder(t, ctx, db, Delivery{
+		Scope: scope, Store: "GooglePlay", TransID: "tx-unknown-conflict", UID: 81,
+		Product: 1, Cents: 99, Prize: map[int64]uint64{1: 1000},
+	})
+	pendingConflict, err := store.NextPending(ctx, 81)
+	require.NoError(t, err)
+	require.NotNil(t, pendingConflict)
+	winnerProof := DeliveryProof{Order: *pendingConflict, Version: 3, Epoch: 1, BootID: "boot-w", ActivationID: "act-w"}
+	loserProof := DeliveryProof{Order: *pendingConflict, Version: 4, Epoch: 2, BootID: "boot-l", ActivationID: "act-l"}
+	require.NoError(t, store.Ack(ctx, winnerProof))
+	rec.reset()
+	require.ErrorIs(t, tracedStore.Ack(canceled, loserProof), context.Canceled)
+	require.Empty(t, rec.snapshot())
+	gotWinner, err := tracedStore.Get(ctx, *pendingConflict)
+	require.NoError(t, err)
+	require.NotNil(t, gotWinner)
+	require.Equal(t, winnerProof, *gotWinner)
+	require.NotEqual(t, loserProof, *gotWinner)
+	rec.reset()
+	require.ErrorIs(t, tracedStore.Ack(ctx, loserProof), ErrConflict)
+	stmts = rec.snapshot()
+	require.Len(t, stmts, 1)
+	require.True(t, strings.HasPrefix(stmts[0], "UPDATE payment_deliveries"))
 }
 
 func TestDeliveryInvalidPrizeBlocksHeadWithoutSkipping(t *testing.T) {
