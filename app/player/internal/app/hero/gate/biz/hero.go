@@ -111,13 +111,6 @@ func (uc *HeroUseCase) HeroLevelUpgrade(ctx core.Context, cs *climsg.CSHeroLevel
 	return uc.upgradeHero(ctx, hero, gamedata.GetHeroBaseData(hero.Id)), nil
 }
 
-func validHeroLevel(row *gamedata.HeroLevelSubDataGen, level int64) bool {
-	if row == nil || row.LevelSubDataBaseGen == nil || row.Level != level || level <= 0 {
-		return false
-	}
-	return len(row.Cost) == 0 || (row.CostCosts != nil && !row.CostCosts.IsEmpty())
-}
-
 func (uc *HeroUseCase) upgradeHero(ctx core.Context, hero *object.Hero, d *gamedata.HeroBaseData) *climsg.SCHeroLevelUpgrade {
 	sc := &climsg.SCHeroLevelUpgrade{Code: climsg.SCHeroLevelUpgrade_ErrUnspecified}
 	if d == nil || d.HeroBaseDataGen == nil || d.BaseDataBaseGen == nil || d.ID != hero.Id || d.Level <= 0 || hero.Level < d.Level {
@@ -128,23 +121,24 @@ func (uc *HeroUseCase) upgradeHero(ctx core.Context, hero *object.Hero, d *gamed
 		return sc
 	}
 	levels := table.SubDataMap
-	if len(levels) != len(table.SubDataList) || !validHeroLevel(levels[hero.Level], hero.Level) {
+	if len(levels) != len(table.SubDataList) || levels[d.Level] == nil || levels[hero.Level] == nil {
 		return sc
+	}
+	for _, row := range table.SubDataList {
+		if row == nil || row.LevelSubDataBaseGen == nil || levels[row.Level] != row {
+			return sc
+		}
+	}
+	for level, row := range levels {
+		if !row.ValidCost() || level <= 0 || row.Level != level || (level > d.Level && levels[level-1] == nil) {
+			return sc
+		}
 	}
 	levelData, found := levels[hero.Level+1]
 	if !found {
-		for level := range levels {
-			if level > hero.Level {
-				return sc
-			}
-		}
 		sc.Code = climsg.SCHeroLevelUpgrade_ErrMaxLevel
 		return sc
 	}
-	if !validHeroLevel(levelData, hero.Level+1) {
-		return sc
-	}
-
 	var notify func()
 	if len(levelData.Cost) > 0 {
 		if err := uc.storageDo.Recover(ctx); err != nil {

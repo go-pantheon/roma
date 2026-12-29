@@ -62,6 +62,20 @@ func TestHeroLevelUpgradeGuard(t *testing.T) {
 		{"wrong next", 1, func(d *gamedata.HeroBaseData) {
 			d.LevelData.SubDataMap[2].Level = 3
 		}, climsg.SCHeroLevelUpgrade_ErrUnspecified},
+		{"missing intermediate before max", 3, func(d *gamedata.HeroBaseData) {
+			delete(d.LevelData.SubDataMap, 2)
+			d.LevelData.SubDataList = []*gamedata.HeroLevelSubDataGen{d.LevelData.SubDataMap[1], d.LevelData.SubDataMap[3]}
+		}, climsg.SCHeroLevelUpgrade_ErrUnspecified},
+		{"partial costs", 1, func(d *gamedata.HeroBaseData) {
+			d.LevelData.SubDataMap[2].CostCosts = gamedata.NewCosts(gamedata.NewItemCost(gamedata.GetResourceItemData(3), 20))
+		}, climsg.SCHeroLevelUpgrade_ErrUnspecified},
+		{"wrong costs", 1, func(d *gamedata.HeroBaseData) {
+			d.LevelData.SubDataMap[2].CostCosts = d.LevelData.SubDataMap[3].CostCosts
+		}, climsg.SCHeroLevelUpgrade_ErrUnspecified},
+		{"duplicate costs", 1, func(d *gamedata.HeroBaseData) {
+			item := gamedata.NewItemCost(gamedata.GetResourceItemData(4), 2)
+			d.LevelData.SubDataMap[2].CostCosts = gamedata.NewCosts(item, item)
+		}, climsg.SCHeroLevelUpgrade_ErrUnspecified},
 		{"missing costs", 1, func(d *gamedata.HeroBaseData) {
 			d.LevelData.SubDataMap[2].CostCosts = nil
 		}, climsg.SCHeroLevelUpgrade_ErrUnspecified},

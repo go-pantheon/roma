@@ -16,7 +16,7 @@ func validateHeroLevels() error {
 			if row.Level <= 0 || table.SubDataMap[row.Level] != row {
 				return fmt.Errorf("HeroLevel ID=%d invalid or duplicate Level=%d", table.ID, row.Level)
 			}
-			if len(row.Cost) > 0 && (row.CostCosts == nil || row.CostCosts.IsEmpty()) {
+			if !row.ValidCost() {
 				return fmt.Errorf("HeroLevel ID=%d Level=%d missing costs", table.ID, row.Level)
 			}
 		}
@@ -36,4 +36,30 @@ func validateHeroLevels() error {
 		}
 	}
 	return nil
+}
+
+// ValidCost requires a one-to-one match between the source and spendable items.
+func (row *HeroLevelSubDataGen) ValidCost() bool {
+	if row == nil || row.LevelSubDataBaseGen == nil {
+		return false
+	}
+	if row.CostCosts == nil {
+		return len(row.Cost) == 0
+	}
+	items := row.CostCosts.ItemList()
+	if len(items) != len(row.Cost) {
+		return false
+	}
+	seen := make(map[int64]bool, len(items))
+	for _, cost := range items {
+		if cost == nil || cost.Data() == nil || cost.Data().ResourceItemDataGen == nil || cost.Data().ItemDataBaseGen == nil {
+			return false
+		}
+		id := cost.Data().ID
+		if seen[id] || GetResourceItemData(id) != cost.Data() || cost.Amount() <= 0 || row.Cost[id] != cost.Amount() {
+			return false
+		}
+		seen[id] = true
+	}
+	return true
 }
