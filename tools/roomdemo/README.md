@@ -1,4 +1,4 @@
-# Go Pantheon R48 · 本地演示与开发服务客户端
+# Go Pantheon R49 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -9,7 +9,7 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r48-darwin-arm64.tar.gz
+tar -xzf roomdemo-r49-darwin-arm64.tar.gz
 ./roomdemo/lares-notice
 ./roomdemo/roma-player --routes
 ./roomdemo/roma-player --check-progression
@@ -377,11 +377,112 @@ PY
 
 正式部署 Notice 服务时需同步迁移配置模板：服务名固定为 `lares.notice.interface`（不可与账号服务互替），使用独立健康端口 `/readyz` 并为进程准备独占控制目录 `/run/pantheon/control`（排空等待上限 30 秒），公开 HTTP 仅暴露公告查询、管理 HTTP 仅在 `dev` 环境启用，管理 gRPC 需部署在受信集群网络内。
 
+### 公告表显式初始化与只读校验
+
+发行包附带独立的 `lares-notice-schema` 命令（仅支持 `init` 或 `verify` 单个子命令），用于将公告表 DDL 从服务启动期彻底剥离。命令仅从 stdin 读取单行有界 PostgreSQL DSN（必须显式指定 `dbname`，禁止经命令行参数传递 DSN），输出固定结果且不回显密码、DSN 或底层原始错误；成功退出码为 `0`（不承诺具体成功文本），空 stdin、多行输入、混参/多余参数、缺少 `dbname` 或初始化/校验失败均以非零状态退出。
+
+职责与前提说明：
+
+- **显式初始化（`init`）**：仅 `init` 执行 DDL，在单个事务内加锁创建 `public.notices` 并复验已有表结构；兼容已存在的正确 `public.notices` 表且不破坏旧数据，重复执行幂等；不自动迁移旧表结构、不自动建角色、不自动 `GRANT`，隔离库与权限由运维提前预置。
+- **只读校验（`verify`）与运行期无 DDL**：Notice 服务端启动时两个仓储复用同一只读 `verify`，运行期不再执行任何 DDL。`verify` 校验 `public.notices` 的列类型、非空约束、主键、`id` 默认值与实际关联序列，拒绝额外无默认值的必填列，并核验当前角色具备 `public.notices` 的 `SELECT`/`INSERT`/`UPDATE`/`DELETE` 权限及关联序列的 `USAGE` 权限；不要求也不授予 `CREATE` 权限，且 `verify` 不消耗序列值。
+- **`public` schema 与历史表前提**：所有 SQL 显式指向 `public.notices`，避免因 `search_path` 不同在切换后静默读空。若历史公告表位于其他 schema，运维须在切换前先迁移至 `public.notices` 并核对数据；若 `public.notices` 已存在但不符合目标结构（如旧版四列表），`init` 与 `verify` 均在事务回滚后拒绝，原表与旧数据原样保留。
+
+如需在干净环境验证（仅依赖本机 PostgreSQL 公共命令行工具 `initdb`、`pg_ctl`、`createdb`、`psql`，使用全新临时目录与私有 Unix socket 并禁用 TCP，无需 Redis，不连接本机任何既有数据库，无敏感数据，结束自动停库并由 Python `TemporaryDirectory` 清理），在解包目录运行：
+
+```sh
+python3 - <<'PY'
+import pathlib, shutil, subprocess, tempfile
+
+if not shutil.which("initdb"):
+    raise SystemExit("未找到 initdb，请先将本机 PostgreSQL bin 目录加入 PATH")
+
+schema_bin = str(pathlib.Path("roomdemo/lares-notice-schema").resolve())
+
+def run(cmd, *, input_text=None, check=True):
+    return subprocess.run(cmd, input=input_text, text=True, capture_output=True, check=check)
+
+with tempfile.TemporaryDirectory(dir="/tmp", prefix="notice-pg-") as tmp:
+    data_dir = str(pathlib.Path(tmp) / "data")
+    log_file = str(pathlib.Path(tmp) / "pg.log")
+    run(["initdb", "-D", data_dir, "-U", "postgres", "--auth=trust", "--no-sync"])
+    run(["pg_ctl", "-D", data_dir, "-l", log_file,
+         "-o", f"-c listen_addresses= -c unix_socket_directories={tmp}", "start"])
+    try:
+        run(["createdb", "-h", tmp, "-U", "postgres", "notice_demo"])
+        run(["createdb", "-h", tmp, "-U", "postgres", "notice_legacy"])
+
+        admin_dsn = f"host={tmp} dbname=notice_demo user=postgres sslmode=disable\n"
+        app_dsn = f"host={tmp} dbname=notice_demo user=notice_app sslmode=disable\n"
+        legacy_dsn = f"host={tmp} dbname=notice_legacy user=postgres sslmode=disable\n"
+
+        # 1. 缺表时 verify 拒绝
+        assert run([schema_bin, "verify"], input_text=admin_dsn, check=False).returncode != 0
+
+        # 2. 显式 init 建表、写入数据并重复 init（兼容不破坏旧数据）
+        run([schema_bin, "init"], input_text=admin_dsn)
+        run(["psql", "-h", tmp, "-U", "postgres", "-d", "notice_demo", "-v", "ON_ERROR_STOP=1", "-c",
+             "INSERT INTO public.notices (title, content, start_time, end_time) "
+             "VALUES ('existing', 'keep', NOW(), NOW() + INTERVAL '1 hour');"])
+        run([schema_bin, "init"], input_text=admin_dsn)
+        kept = run(["psql", "-h", tmp, "-U", "postgres", "-d", "notice_demo", "-A", "-t", "-c",
+                    "SELECT count(*) FROM public.notices WHERE title = 'existing';"]).stdout.strip()
+        assert kept == "1", kept
+
+        # 3. 错误旧表拒绝且原样保留
+        run(["psql", "-h", tmp, "-U", "postgres", "-d", "notice_legacy", "-v", "ON_ERROR_STOP=1", "-c",
+             "CREATE TABLE public.notices (id BIGINT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL);"
+             "INSERT INTO public.notices VALUES (1, 'legacy', 'data', NOW());"])
+        assert run([schema_bin, "init"], input_text=legacy_dsn, check=False).returncode != 0
+        assert run([schema_bin, "verify"], input_text=legacy_dsn, check=False).returncode != 0
+        legacy_kept = run(["psql", "-h", tmp, "-U", "postgres", "-d", "notice_legacy", "-A", "-t", "-c",
+                           "SELECT count(*) FROM public.notices WHERE id = 1;"]).stdout.strip()
+        assert legacy_kept == "1", legacy_kept
+
+        # 4. 运维预置受限运行角色（表 CRUD + 序列 USAGE，禁止 CREATE）
+        run(["psql", "-h", tmp, "-U", "postgres", "-d", "notice_demo", "-v", "ON_ERROR_STOP=1"],
+            input_text=(
+                "REVOKE CREATE ON SCHEMA public FROM PUBLIC;\n"
+                "CREATE ROLE notice_app LOGIN;\n"
+                "GRANT CONNECT ON DATABASE notice_demo TO notice_app;\n"
+                "GRANT USAGE ON SCHEMA public TO notice_app;\n"
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.notices TO notice_app;\n"
+                "DO $$ DECLARE seq text := pg_get_serial_sequence('public.notices', 'id');"
+                " BEGIN EXECUTE format('GRANT USAGE ON SEQUENCE %s TO notice_app', seq); END $$;\n"
+            ))
+
+        # 5. 受限角色 verify 成功且不消耗序列，真实读写成功，CREATE 被拒
+        seq_name = run(["psql", "-h", tmp, "-U", "postgres", "-d", "notice_demo", "-A", "-t", "-c",
+                        "SELECT pg_get_serial_sequence('public.notices', 'id');"]).stdout.strip()
+        seq_before = run(["psql", "-h", tmp, "-U", "postgres", "-d", "notice_demo", "-A", "-t", "-c",
+                          f"SELECT last_value, is_called FROM {seq_name};"]).stdout.strip()
+        run([schema_bin, "verify"], input_text=app_dsn)
+        seq_after = run(["psql", "-h", tmp, "-U", "postgres", "-d", "notice_demo", "-A", "-t", "-c",
+                         f"SELECT last_value, is_called FROM {seq_name};"]).stdout.strip()
+        assert seq_before == seq_after, (seq_before, seq_after)
+
+        new_id = run(["psql", "-h", tmp, "-U", "notice_app", "-d", "notice_demo", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c",
+                      "INSERT INTO public.notices (title, content, start_time, end_time) "
+                      "VALUES ('app', 'rw', NOW(), NOW() + INTERVAL '1 hour') RETURNING id;"]).stdout.strip()
+        assert new_id.isdigit(), new_id
+        run(["psql", "-h", tmp, "-U", "notice_app", "-d", "notice_demo", "-v", "ON_ERROR_STOP=1", "-c",
+             f"SELECT title FROM public.notices WHERE id = {new_id};"
+             f"UPDATE public.notices SET title = 'app-updated' WHERE id = {new_id};"
+             f"DELETE FROM public.notices WHERE id = {new_id};"])
+        assert run(["psql", "-h", tmp, "-U", "notice_app", "-d", "notice_demo", "-c",
+                    "CREATE TABLE public.should_fail(id int);"], check=False).returncode != 0
+        print("NOTICE_SCHEMA_PG_PLAYBACK_OK")
+    finally:
+        run(["pg_ctl", "-D", data_dir, "-m", "fast", "stop"], check=False)
+PY
+```
+
+恢复与回退说明：初始化失败时事务回滚；若 `init` 提交状态未知，先运行只读 `verify` 确认表结构与权限，切勿删表。回退至旧版 Notice 服务端前须先恢复旧版依赖的数据库权限前提，**严禁删除 `public.notices`**。若仅本地演示包异常，另建空目录整体回退至 R48 独立包（`roomdemo-r48-darwin-arm64.tar.gz`），勿混用各版程序。
+
 ### 共用注册控制器与按代回收
 
 在空目录解压后执行 `python3 -B roomdemo/registry/registry_demo.py`（不带参数；请勿使用会屏蔽同目录导入的 `-I`）。包内 `roomdemo/registry/` 原样打包了父目录 `deploy/` 的 `layout.py`、`registration.py`、`controller.py` 与 `registry_demo.py`，复用现有 `DEV`/`local`、单 etcd 与固定端口注册契约，不另建第二套回收协议。
 
-1. 在原主服务布局上可选扩展固定节点 `broadcaster-0`（独立 `boot` 与 `challenge` 租约，无 Janus `votes`）与 `notice-0`（同 `account` 两端点，无独立 `boot`）。启动写入前会执行预检：不支持的角色或拓扑、启用 `broadcaster-0` 却缺少合法的 `PANTHEON_BROADCAST_CALLERS` 直连来源名单，或启用 `notice-0` 却未满足公告数据库 schema/建表权限前提（`notice_schema_ready`，正式环境需预先完成 `notices` 建表或授予对应数据库账号 schema/CREATE 权限），都会在写入前拒绝。
+1. 在原主服务布局上可选扩展固定节点 `broadcaster-0`（独立 `boot` 与 `challenge` 租约，无 Janus `votes`）与 `notice-0`（同 `account` 两端点，无独立 `boot`）。启动写入前会执行预检：不支持的角色或拓扑、启用 `broadcaster-0` 却缺少合法的 `PANTHEON_BROADCAST_CALLERS` 直连来源名单，或启用 `notice-0` 却未满足公告表就绪前提（`notice_schema_ready`，正式环境须先由运维显式执行 `./roomdemo/lares-notice-schema init` 完成 `public.notices` 初始化，并为运行角色预置表读写权限与序列 `USAGE`，再由运行角色通过 `verify` 校验；运行期不再执行 DDL，不要求也不依赖授予运行角色 `CREATE` 权限），都会在写入前拒绝。
 2. 正式控制器（`controller.py`）与注册核验（`registration.py`）按顺序掌控启动与重启前置、按代排空、`released`、业务对账、持久意图与 `clear_pending`；外部进程启停/排空、持久介质、业务核账与 Kube/etcd 通过显式适配器注入。
 3. 演示覆盖 7 节点两代正常启停、按代回收与同名节点重启（两代进程身份完全隔离），以及写前预检拒绝、外来 `pending`/广播投票拒绝、错代排空回执拒绝、在途未排空拒绝、业务核账返回未知拒绝、清理提交丢回复后持久化意图生效（重建控制器仅允许只读 `status` 查询，阻断重发与重启）。成功时输出以 `REGISTRY_OK` 结尾且退出码为 0；传入多余参数返回退出码 2 且不输出 `REGISTRY_OK`。
 
@@ -529,7 +630,7 @@ python3 "$trial/roomdemo/run.py" --player
 在包含同版 Roma、Janus、Lares 源码、各自固定的三个 Fabrica 子模块及父目录 `deploy/`（含 `layout.py`、`registration.py`、`controller.py`、`registry_demo.py`）的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus`、`lares` 和 `deploy`（可通过 `--janus`、`--lares`、`--deploy` 指定），将 Roma 的 `gen/gamedata/json` 数据表复制到 `roomdemo/catalog/`，并将 `deploy/` 上述四个非 Git 文件按精确快照原样复制到 `roomdemo/registry/`。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r48-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r49-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

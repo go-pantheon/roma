@@ -168,12 +168,48 @@ def verify_admin_verbose_stderr(stderr):
         )
 
 
+def verify_notice_schema_cli(schema_bin, invoke):
+    if not schema_bin.is_file():
+        raise RuntimeError(f"missing packaged binary: {schema_bin.name}")
+    argv_marker = "synthetic-argv-dsn-marker"
+    for args in (
+        (),
+        ("--unexpected",),
+        ("init", "verify"),
+        ("init", "--unexpected"),
+        ("verify", "--unexpected"),
+        ("init", f"host=/nonexistent dbname=notice_demo user={argv_marker}"),
+    ):
+        res = invoke(schema_bin, *args, timeout=15)
+        if res.returncode == 0 or res.stdout or not res.stderr or "panic:" in res.stderr:
+            raise RuntimeError(f"invalid lares-notice-schema arguments accepted {args!r}: {res}")
+        if argv_marker in res.stderr or "/nonexistent" in res.stderr:
+            raise RuntimeError(f"lares-notice-schema echoed argv DSN marker for {args!r}")
+
+    for mode in ("init", "verify"):
+        for empty_input in ("", "   \n"):
+            res = invoke(schema_bin, mode, timeout=15, input_text=empty_input)
+            if res.returncode == 0 or res.stdout or not res.stderr or "panic:" in res.stderr:
+                raise RuntimeError(f"lares-notice-schema {mode} accepted empty stdin: {res}")
+
+    stdin_marker = "synthetic-stdin-dsn-marker"
+    for label, bad_stdin in (
+        ("multiline", f"host=/nonexistent dbname=notice_demo user={stdin_marker}\nextra\n"),
+        ("missing_dbname", f"host=/nonexistent user={stdin_marker}\n"),
+    ):
+        res = invoke(schema_bin, "verify", timeout=15, input_text=bad_stdin)
+        if res.returncode == 0 or res.stdout or not res.stderr or "panic:" in res.stderr:
+            raise RuntimeError(f"lares-notice-schema verify accepted {label} stdin: {res}")
+        if stdin_marker in res.stderr or "/nonexistent" in res.stderr:
+            raise RuntimeError(f"lares-notice-schema echoed stdin marker on {label}")
+
+
 def check(package):
     with tempfile.TemporaryDirectory() as empty:
-        def invoke(*args, timeout=120):
+        def invoke(*args, timeout=120, input_text=None):
+            kwargs = {"input": input_text} if input_text is not None else {"stdin": subprocess.DEVNULL}
             return subprocess.run(args, cwd=empty, env={"HOME": empty, "PATH": empty},
-                                  stdin=subprocess.DEVNULL, capture_output=True,
-                                  encoding="utf-8", timeout=timeout)
+                                  capture_output=True, encoding="utf-8", timeout=timeout, **kwargs)
 
         config = [package / "janus-registration", package / "gateway.example.json", "192.0.2.8", "42"]
         ep = "etcd-a:2379"
@@ -198,6 +234,9 @@ def check(package):
         if bad_notice.returncode == 0 or "NOTICE_OK" in bad_notice.stdout or not bad_notice.stderr:
             raise RuntimeError(f"unexpected notice demo arguments accepted: {bad_notice}")
         print("lares notice admission, log sanitization and drain OK")
+
+        verify_notice_schema_cli(package / "lares-notice-schema", invoke)
+        print("lares notice-schema CLI argument, empty stdin and redaction checks OK")
 
         registry_dir = package / "registry"
         for name in ("layout.py", "registration.py", "controller.py", "registry_demo.py"):
