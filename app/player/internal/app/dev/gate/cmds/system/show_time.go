@@ -31,7 +31,7 @@ func NewShowTimeCommander(uc *biz.DevUseCase) *ShowTimeCommander {
 func (c *ShowTimeCommander) Func(ctx core.Context, args map[string]string) (*climsg.SCDevExecute, error) {
 	sc := &climsg.SCDevExecute{}
 	sc.Code = climsg.SCDevExecute_Succeeded
-	sc.Message = xtime.Format(ctx.Now())
+	sc.Message = xtime.Format(ctx.User().Now())
 
 	return sc, nil
 }

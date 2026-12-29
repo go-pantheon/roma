@@ -1,12 +1,13 @@
 package user
 
 import (
+	"strconv"
+
 	"github.com/go-pantheon/roma/app/player/internal/app/dev/gate/biz"
 	"github.com/go-pantheon/roma/app/player/internal/app/dev/gate/cmds"
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
 	"github.com/go-pantheon/roma/pkg/universe/life"
-	"github.com/go-pantheon/roma/pkg/util/maths/i64"
 )
 
 const (
@@ -38,19 +39,15 @@ func NewSimulateRechargeCommander(uc *biz.DevUseCase) *SimulateRechargeCommander
 func (c *SimulateRechargeCommander) Func(ctx core.Context, args map[string]string) (*climsg.SCDevExecute, error) {
 	sc := &climsg.SCDevExecute{}
 
-	var (
-		user  = ctx.User()
-		cents int64
-	)
-
-	if cents, err := i64.ToI64(args[RechargeCentsArg]); err != nil {
+	cents, err := strconv.ParseUint(args[RechargeCentsArg], 10, 63)
+	if err != nil || cents == 0 {
 		sc.Code = climsg.SCDevExecute_ErrArgFormat
-		sc.Message = life.ErrorMessagef(err, "cents=%d", cents)
+		sc.Message = "Cents must be a positive decimal integer within the int64 range."
 
 		return sc, nil
 	}
 
-	if err := user.Recharge().AddRecharge(cents); err != nil {
+	if err := ctx.User().Recharge().AddRecharge(int64(cents)); err != nil {
 		sc.Code = climsg.SCDevExecute_ErrArgFormat
 		sc.Message = life.ErrorMessage(err)
 

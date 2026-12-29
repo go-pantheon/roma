@@ -45,7 +45,8 @@ def check(package):
             if result.returncode != 2 or result.stdout:
                 raise RuntimeError(f"conflicting inventory modes accepted: {result}")
         result = invoke(*launcher, "--inventory")
-        if (result.returncode or result.stdout.count("余额仍为 99999997") != 2 or
+        if (result.returncode or "单独清空后重载，库存为空" not in result.stdout or
+                "重载为 0.99" not in result.stdout or result.stdout.count("余额仍为 99999997") != 2 or
                 "请重新登录核对" not in result.stdout or "Add Pack 101 · 成功 · 道具 7，礼包 100" not in result.stdout or
                 "Sub Pack 1 · 拒绝 · 道具 7，礼包 0" not in result.stdout or
                 "道具 1 余额为 4，礼包 1 余额为 97" not in result.stdout or

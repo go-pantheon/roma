@@ -24,6 +24,9 @@ func runInventory(ctx context.Context, repo *memoryUserRepo, out io.Writer) erro
 			return err
 		}
 	}
+	if err := runDeveloper(ctx, out); err != nil {
+		return err
+	}
 	var prev repoSnapshot
 	var restored *msg.UserStorageProto
 	for range 2 {
