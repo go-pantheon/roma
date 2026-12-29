@@ -52,12 +52,15 @@ func validateResourceTables() error {
 	return nil
 }
 
+var errNoValidSingleDrawOutcome = errors.New("no valid single-draw outcome")
+
 func validateResourcePacks() error {
+	radioCache := make(map[int64]bool)
 	for _, pack := range resourcePackDatas.List {
 		if err := pack.validateDraw(); err != nil {
 			return fmt.Errorf("ResourcePack ID=%d: %w", pack.ID, err)
 		}
-		if err := validatePackStaticOutcome(pack); err != nil {
+		if err := validatePackStaticOutcome(pack, radioCache); err != nil {
 			return fmt.Errorf("ResourcePack ID=%d: %w", pack.ID, err)
 		}
 	}
@@ -65,8 +68,11 @@ func validateResourcePacks() error {
 }
 
 type staticBounds struct {
-	totals     map[int64]uint64
-	canProduce bool
+	totals       map[int64]uint64
+	canProduce   bool
+	hasFixedItem bool
+	radioDraws   uint64
+	singleRadio  *ResourceRadioData
 }
 
 func newStaticBounds() *staticBounds {
@@ -77,8 +83,11 @@ func newStaticBounds() *staticBounds {
 
 func (b *staticBounds) clone() *staticBounds {
 	return &staticBounds{
-		totals:     maps.Clone(b.totals),
-		canProduce: b.canProduce,
+		totals:       maps.Clone(b.totals),
+		canProduce:   b.canProduce,
+		hasFixedItem: b.hasFixedItem,
+		radioDraws:   b.radioDraws,
+		singleRadio:  b.singleRadio,
 	}
 }
 
@@ -116,6 +125,7 @@ func (b *staticBounds) addItems(prizes *ItemPrizes) error {
 			return err
 		}
 		b.canProduce = true
+		b.hasFixedItem = true
 	}
 	return nil
 }
@@ -137,6 +147,13 @@ func (b *staticBounds) addRadios(radios *RadioPrizes) error {
 		return cmp.Compare(a.Data().ID, c.Data().ID)
 	})
 	for _, r := range list {
+		if b.radioDraws == 0 && r.Amount() == 1 {
+			b.singleRadio = r.Data()
+		} else {
+			b.singleRadio = nil
+		}
+		b.radioDraws = u64.Add(b.radioDraws, r.Amount())
+
 		minPerItem, canProduce, err := radioGuaranteedBounds(r.Data())
 		if err != nil {
 			return err
@@ -151,6 +168,68 @@ func (b *staticBounds) addRadios(radios *RadioPrizes) error {
 		}
 	}
 	return nil
+}
+
+func (b *staticBounds) checkOutcome(radioCache map[int64]bool) error {
+	if !b.canProduce {
+		return zerrors.ErrEmptyPrize
+	}
+	if !b.hasFixedItem && b.radioDraws == 1 && b.singleRadio != nil {
+		valid, err := radioHasValidSingleDrawOutcome(b.singleRadio, radioCache)
+		if err != nil {
+			return err
+		}
+		if !valid {
+			return errNoValidSingleDrawOutcome
+		}
+	}
+	return nil
+}
+
+func radioHasValidSingleDrawOutcome(d *ResourceRadioData, cache map[int64]bool) (bool, error) {
+	if d == nil || d.ResourceRadioDataGen == nil || d.RadioDataBaseGen == nil {
+		return false, zerrors.ErrGameDataNotFound
+	}
+	if cache != nil {
+		if valid, ok := cache[d.ID]; ok {
+			return valid, nil
+		}
+	}
+	if len(d.GroupWeights) != len(d.GroupItemsItemPrizesList) {
+		return false, fmt.Errorf("radio %d group length does not match weights", d.ID)
+	}
+
+	var (
+		reachable bool
+		hasValid  bool
+	)
+	for i, items := range d.GroupItemsItemPrizesList {
+		if d.GroupWeights[i] == 0 {
+			continue
+		}
+		reachable = true
+		if items == nil {
+			return false, zerrors.ErrGameDataNotFound
+		}
+		totals := make(drawTotals)
+		if err := totals.add(items); err != nil {
+			if errors.Is(err, zerrors.ErrGameDataNotFound) || errors.Is(err, zerrors.ErrEmptyPrize) {
+				return false, err
+			}
+			continue
+		}
+		if len(totals) > 0 {
+			hasValid = true
+			break
+		}
+	}
+	if !reachable {
+		return false, fmt.Errorf("radio %d group weight sum must be positive", d.ID)
+	}
+	if cache != nil {
+		cache[d.ID] = hasValid
+	}
+	return hasValid, nil
 }
 
 func radioGuaranteedBounds(d *ResourceRadioData) (map[int64]uint64, bool, error) {
@@ -214,7 +293,7 @@ func sumItemPrizesSaturated(prizes *ItemPrizes) (map[int64]uint64, error) {
 	return totals, nil
 }
 
-func validatePackStaticOutcome(pack *ResourcePackData) error {
+func validatePackStaticOutcome(pack *ResourcePackData, radioCache map[int64]bool) error {
 	if pack == nil || pack.ResourcePackDataGen == nil || pack.PackDataBaseGen == nil {
 		return zerrors.ErrGameDataNotFound
 	}
@@ -229,18 +308,16 @@ func validatePackStaticOutcome(pack *ResourcePackData) error {
 
 	n := len(pack.GroupItemsItemPrizesList)
 	if n == 0 {
-		if !base.canProduce {
-			return zerrors.ErrEmptyPrize
-		}
-		return nil
+		return base.checkOutcome(radioCache)
 	}
 	if len(pack.GroupWeight) != n || len(pack.GroupRadiosRadioPrizesList) != n {
 		return errors.New("pack group lengths do not match weights")
 	}
 
 	var (
-		reachable bool
-		firstErr  error
+		reachable     bool
+		firstErr      error
+		singleDrawErr error
 	)
 	for i := range n {
 		if pack.GroupWeight[i] == 0 {
@@ -252,11 +329,14 @@ func validatePackStaticOutcome(pack *ResourcePackData) error {
 		if err == nil {
 			err = branch.addRadios(pack.GroupRadiosRadioPrizesList[i])
 		}
-		if err == nil && !branch.canProduce {
-			err = zerrors.ErrEmptyPrize
+		if err == nil {
+			err = branch.checkOutcome(radioCache)
 		}
 		if err == nil {
 			return nil
+		}
+		if errors.Is(err, errNoValidSingleDrawOutcome) && singleDrawErr == nil {
+			singleDrawErr = err
 		}
 		if firstErr == nil {
 			firstErr = err
@@ -264,6 +344,9 @@ func validatePackStaticOutcome(pack *ResourcePackData) error {
 	}
 	if !reachable {
 		return errors.New("group weight sum must be positive")
+	}
+	if singleDrawErr != nil {
+		return singleDrawErr
 	}
 	return firstErr
 }

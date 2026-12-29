@@ -109,7 +109,7 @@ func TestUsePackFailureLogRedactedAndPreservesReply(t *testing.T) {
 	require.Len(t, afterRecs, 1, "unexpected extra logs on neighbor paths:\n%s", afterRaw)
 }
 
-func TestUsePackR44SampleSubprocess(t *testing.T) {
+func TestUsePackTwoDrawSampleSubprocess(t *testing.T) {
 	t.Parallel()
 	dir := os.Getenv(usePackSubprocessDirEnv)
 	if dir == "" {
@@ -144,6 +144,7 @@ func TestUsePackR44SampleSubprocess(t *testing.T) {
 		"prize is empty",
 		"exceeds max",
 		"101",
+		"202",
 		"goroutine ",
 		"resource_pack.go",
 		`"uid"`,
@@ -152,7 +153,7 @@ func TestUsePackR44SampleSubprocess(t *testing.T) {
 	fmt.Printf("SUBPROCESS_USE_PACK_OK=%s\n", raw)
 }
 
-func TestUsePackR44SingleDrawSampleLog(t *testing.T) {
+func TestUsePackTwoDrawSampleLog(t *testing.T) {
 	t.Parallel()
 
 	srcDir := filepath.Join("..", "..", "..", "..", "..", "..", "..", "gen", "gamedata", "json")
@@ -174,9 +175,13 @@ func TestUsePackR44SingleDrawSampleLog(t *testing.T) {
 		require.NoError(t, root.WriteFile(file, encoded, 0o600))
 	}
 
+	// R46 rejects the single-draw all-invalid sample (Radios: {"1": 1}) at startup in gamedata.Load.
+	// Use count 2 with no fixed items and the same radio outcomes ({}, {"3": 101}) so startup load
+	// succeeds while every 2-draw runtime outcome deterministically fails with empty prize or max
+	// overflow (ErrUnspecified), keeping runtime redaction logging covered.
 	mutate("ResourcePack.json", func(rows []map[string]any) {
 		rows[0]["Items"] = map[string]any{}
-		rows[0]["Radios"] = map[string]any{"1": 1}
+		rows[0]["Radios"] = map[string]any{"1": 2}
 		rows[0]["GroupItems"] = []any{}
 		rows[0]["GroupRadios"] = []any{}
 		rows[0]["GroupWeight"] = []any{1}
@@ -186,7 +191,7 @@ func TestUsePackR44SingleDrawSampleLog(t *testing.T) {
 		rows[0]["GroupWeights"] = []any{1, 1}
 	})
 
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestUsePackR44SampleSubprocess$") //nolint:gosec // re-exec current test binary
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestUsePackTwoDrawSampleSubprocess$") //nolint:gosec // re-exec current test binary
 	cmd.Env = append(os.Environ(), usePackSubprocessDirEnv+"="+dstDir)
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))

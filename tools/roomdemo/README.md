@@ -1,4 +1,4 @@
-# Go Pantheon R45 · 本地演示与开发服务客户端
+# Go Pantheon R46 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -9,7 +9,7 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r45-darwin-arm64.tar.gz
+tar -xzf roomdemo-r46-darwin-arm64.tar.gz
 ./roomdemo/lares-notice
 ./roomdemo/roma-player --routes
 python3 -B roomdemo/registry/registry_demo.py
@@ -73,31 +73,31 @@ Roma 的请求日志（`msg="server request"`）与异常恢复日志（`msg="pa
 
 R45 在 Roma 内部收敛三条业务失败日志路径：Player gate 业务错误（含开包、英雄、成本等）、Player Worker 事件处理错误与失败退出，以及 Room tunnel 请求失败与同链路相邻失败日志。各路径直接在日志源头输出固定消息与模块/操作区分及有限错误类别（`kind`），不依赖事后过滤，不传入可能携带身份的日志上下文，不输出业务 ID（如 `uid`/`oid`）、请求载荷、原始错误原文或堆栈；继续保留原有日志级别、操作区分、客户端回复、错误链、SLI、脏标、保存与重连行为。本项仅限定业务失败路径，不变更 dev 显式协议调试日志与正常运行日志，也不新增产品模式或演示宿主过滤。
 
-可在空目录解包后，使用 Python 3 标准库在独立临时拷贝中仅修改礼包表（`ResourcePack.json`）与抽奖表（`ResourceRadio.json`）后直接运行 `--inventory` 复现开包失败摘要日志（只改临时拷贝，勿修改原解包目录）：
+可在空目录解包后，使用 Python 3 标准库在独立临时拷贝中仅修改礼包表（`ResourcePack.json` 设为无固定道具且 `Radios` 计数 2）与抽奖表（`ResourceRadio.json` 仅含空组与道具 3 超限 101）后直接运行临时拷贝中的 `roma-player --inventory` 复现运行期开包失败摘要日志（单抽样本已在 R46 启动阶段拦截；只改临时拷贝，勿修改原解包目录）：
 
 ```sh
 python3 - <<'PY'
-import json, pathlib, shutil, subprocess, sys, tempfile
+import json, pathlib, shutil, subprocess, tempfile
 
 with tempfile.TemporaryDirectory() as tmp:
     copy = pathlib.Path(tmp) / "roomdemo"
     shutil.copytree("roomdemo", copy)
     pack = copy / "catalog" / "ResourcePack.json"
     packs = json.loads(pack.read_text(encoding="utf-8"))
-    packs[0].update({"Items": {}, "Radios": {"1": 1}, "GroupItems": [], "GroupRadios": [], "GroupWeight": [1]})
+    packs[0].update({"Items": {}, "Radios": {"1": 2}, "GroupItems": [], "GroupRadios": [], "GroupWeight": [1]})
     pack.write_text(json.dumps(packs), encoding="utf-8")
     radio = copy / "catalog" / "ResourceRadio.json"
     radios = json.loads(radio.read_text(encoding="utf-8"))
     radios[0].update({"GroupItems": [{}, {"3": 101}], "GroupWeights": [1, 1]})
     radio.write_text(json.dumps(radios), encoding="utf-8")
-    subprocess.run([sys.executable, str(copy / "run.py"), "--inventory"], check=False)
+    subprocess.run([str(copy / "roma-player"), "--inventory"], check=False)
 PY
-python3 roomdemo/run.py --inventory
+./roomdemo/roma-player --inventory
 ```
 
-核对要点：临时拷贝触发开包配置异常时，客户端回复仍为 `ErrUnspecified`（直接执行临时拷贝中的 `roma-player --inventory` 现象一致）；stderr 出现安全错误摘要消息 `use pack failed`，可区分模块与有限类别 `kind`（不承诺 `kind` 的具体枚举值），且不包含 `uid`、底层原始错误文本或堆栈；随后运行未修改的原包 `python3 roomdemo/run.py --inventory` 应正常通过。
+核对要点：两抽样本下每次开包必为空奖或超限，客户端回复仍为 `ErrUnspecified`；stderr 出现安全错误摘要消息 `use pack failed`，可区分模块与有限类别 `kind`（不承诺 `kind` 的具体枚举值），且不包含 `uid`、底层原始错误文本或堆栈；随后直接运行未修改的原包 `./roomdemo/roma-player --inventory` 应正常通过。
 
-边界与回退说明：包内临时拷贝 `--inventory` 用于复现 Player 开包业务失败日志摘要，其余 Player gate（英雄、成本等）、Worker 事件错误与失败退出、Room tunnel 失败及白名单反例由 Roma 源仓 Go 测试覆盖。若需回退服务端该日志改动，须切换对应的 Roma 服务端版本（如 `0cb8683`）；仅在本地演示本身异常时，才另建空目录整体回退至 R44 独立包（`roomdemo-r44-darwin-arm64.tar.gz`），勿混用各版程序。
+边界与回退说明：包内临时拷贝 `--inventory` 用于复现 Player 开包业务失败日志摘要，其余 Player gate（英雄、成本等）、Worker 事件错误与失败退出、Room tunnel 失败及白名单反例由 Roma 源仓 Go 测试覆盖。若需回退服务端该日志改动，须切换对应的 Roma 服务端版本（如 `0cb8683`）；仅在本地演示本身异常时，另建空目录整体回退至 R45 独立包（`roomdemo-r45-darwin-arm64.tar.gz`），勿混用各版程序。
 
 ### Player HTTP 入口收敛与管理路由核对
 
@@ -187,7 +187,7 @@ python3 "$trial/roomdemo/run.py" --player
 
 ### 确定无效礼包配置启动校验
 
-在既有结构、引用与 100 次抽奖预算校验之后，配置加载阶段会对全体礼包执行确定性静态检查：无分组时按单一固定分支判断；固定 `Items` 超过单品 `Max` 直接拒绝；有分组时忽略零权重路径，逐个正权重包组独立累加同道具固定量、组固定量及各引用抽奖表所有正权重组共同保证的最小量（防溢出），区分必然空奖与随机可产奖，仅在全部可达包组都确定无效时才拒绝启动。存在合法分支（例如固定道具精确达到单品 `Max` 100，或部分分支合法随机）时仍允许启动。本项不进入运行期热路径、不穷举随机组合，复杂随机仍由 `Draw` 与背包运行期容量检查守卫，并保留 20 次独立抽取合并及升级无赠。
+在既有结构、引用、100 次抽奖预算及静态下界校验之后，配置加载阶段继续检查全体礼包：无分组时按单一固定分支判断；固定 `Items` 超过单品 `Max` 直接拒绝；有分组时忽略零权重路径，逐个正权重包组独立累加同道具固定量、组固定量及各引用抽奖表所有正权重组共同保证的最小量（防溢出），区分必然空奖与随机可产奖。R46 进一步对每条可达包分支（无组或基础加正权重包组合并）检查无固定道具且总抽数恰为 1 的单抽场景：对应抽奖表的正权重分组中至少须有一个非空且每项均不超过单品 `Max` 的合法结果，忽略零权重分组，不做组合穷举。仅在全部可达包组都确定无效时才拒绝启动；存在合法分支（例如固定道具或单抽正权重选项精确达到单品 `Max` 100）时仍允许启动。本项不进入运行期热路径、不调 RNG、不改 `Draw`，复杂随机仍由 `Draw` 与背包运行期容量检查守卫，并保留 20 次独立抽取合并及升级无赠。
 
 可在独立临时副本中按下方命令核对两例确定无效改表（必然空奖与道具 3 固定量 101 超 `Max` 100）在 `roma-player` 的 `--admin`、`--inventory`、`--journey` 及 `run.py --player` 四个入口就绪前拒启（stderr 分别定位 `ResourcePack ID=1` 与 `prize is empty` 或 `pack prize for item 3 exceeds max 100`，且不进入登录或输出业务成功），以及还原原表后的恢复，只改临时副本，勿修改原解包目录。
 
@@ -223,7 +223,48 @@ python3 "$trial/roomdemo/run.py" --inventory
 python3 "$trial/roomdemo/run.py" --player
 ```
 
-边界与回退说明：本项仅在配置加载阶段拦截确定无效礼包，不涵盖配置热更新。若服务端启动因已有配置被新校验拦截，应修正异常礼包配置或回退相应的 Roma 服务端版本（如 `da2d279`）；仅在本地演示本身异常时，才另建空目录整体回退至 R43 独立包（`roomdemo-r43-darwin-arm64.tar.gz`），勿混用各版程序。
+另可在独立临时副本中直接用 `roma-player` 核对 R46 单抽拒启、合法 `100` 对照、两抽运行期日志摘要及还原恢复（只改临时副本，勿修改原解包目录）：
+
+```sh
+trial=$(mktemp -d)
+cp -R roomdemo "$trial/"
+python3 - "$trial/roomdemo/catalog" <<'PY'
+import json, pathlib, sys
+c = pathlib.Path(sys.argv[1])
+packs = json.loads((c / "ResourcePack.json").read_text(encoding="utf-8"))
+packs[0].update({"Items": {}, "Radios": {"1": 1}, "GroupItems": [], "GroupRadios": [], "GroupWeight": [1]})
+(c / "ResourcePack.json").write_text(json.dumps(packs), encoding="utf-8")
+radios = json.loads((c / "ResourceRadio.json").read_text(encoding="utf-8"))
+radios[0].update({"GroupItems": [{}, {"3": 101}], "GroupWeights": [1, 1]})
+(c / "ResourceRadio.json").write_text(json.dumps(radios), encoding="utf-8")
+PY
+"$trial/roomdemo/roma-player" --admin
+python3 - "$trial/roomdemo/catalog/ResourceRadio.json" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+radios = json.loads(p.read_text(encoding="utf-8"))
+radios[0].update({"GroupItems": [{}, {"3": 100}], "GroupWeights": [1, 1]})
+p.write_text(json.dumps(radios), encoding="utf-8")
+PY
+"$trial/roomdemo/roma-player" --admin
+python3 - "$trial/roomdemo/catalog" <<'PY'
+import json, pathlib, sys
+c = pathlib.Path(sys.argv[1])
+packs = json.loads((c / "ResourcePack.json").read_text(encoding="utf-8"))
+packs[0]["Radios"] = {"1": 2}
+(c / "ResourcePack.json").write_text(json.dumps(packs), encoding="utf-8")
+radios = json.loads((c / "ResourceRadio.json").read_text(encoding="utf-8"))
+radios[0].update({"GroupItems": [{}, {"3": 101}], "GroupWeights": [1, 1]})
+(c / "ResourceRadio.json").write_text(json.dumps(radios), encoding="utf-8")
+PY
+"$trial/roomdemo/roma-player" --inventory
+cp roomdemo/catalog/ResourcePack.json roomdemo/catalog/ResourceRadio.json "$trial/roomdemo/catalog/"
+"$trial/roomdemo/roma-player" --inventory
+```
+
+核对要点：单抽全无效样本在 `--admin` 就绪前以非零状态退出且 stderr 输出包含 `ResourcePack ID=1` 的加载失败；改为合法 `100` 后 `--admin` 正常通过；改回 `101` 并将 `Radios` 设为 2 后 `--inventory` 复现 `use pack failed` 安全 `kind` 摘要（不含 `uid`、原错或堆栈）与 `ErrUnspecified`；还原两表后 `--inventory` 正常通过。
+
+边界与回退说明：本项仅在配置加载阶段拦截确定无效礼包与全无效单抽礼包，不涵盖配置热更新。若服务端启动因已有配置被新校验拦截，应修正异常礼包配置或回退相应的 Roma 服务端版本（R46 单抽校验回退至 `9097307`，R44 静态下界校验回退至 `da2d279`）；仅在本地演示本身异常时，另建空目录整体回退至 R45 独立包（`roomdemo-r45-darwin-arm64.tar.gz`），勿混用各版程序。
 
 ## 写入结果未确认时查原房
 
@@ -430,7 +471,7 @@ python3 "$trial/roomdemo/run.py" --player
 在包含同版 Roma、Janus、Lares 源码、各自固定的三个 Fabrica 子模块及父目录 `deploy/`（含 `layout.py`、`registration.py`、`controller.py`、`registry_demo.py`）的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus`、`lares` 和 `deploy`（可通过 `--janus`、`--lares`、`--deploy` 指定），将 Roma 的 `gen/gamedata/json` 数据表复制到 `roomdemo/catalog/`，并将 `deploy/` 上述四个非 Git 文件按精确快照原样复制到 `roomdemo/registry/`。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r45-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r46-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。
