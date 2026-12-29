@@ -209,6 +209,28 @@ def check(package):
             raise RuntimeError(f"inventory after resource catalog restore failed: {result}")
         print("duplicate ResourceItem/ResourcePack/ResourceRadio rejected before READY, control and restored catalog OK")
 
+        pack_diag = re.compile(r"ResourcePack ID=1(?!\d)")
+        for fname, field, bad_weights, reason in (
+            ("ResourcePack.json", "GroupWeight", [10, 10], "pack group lengths do not match weights"),
+            ("ResourceRadio.json", "GroupWeights", [50, 20], "radio 1 group length does not match weights"),
+        ):
+            target = trial / "catalog" / fname
+            rows = json.loads(target.read_text(encoding="utf-8"))
+            rows[0][field] = bad_weights
+            try:
+                target.write_text(json.dumps(rows), encoding="utf-8")
+                try:
+                    result = invoke(trial / "roma-player", "--journey", timeout=15)
+                except subprocess.TimeoutExpired as exc:
+                    raise RuntimeError(f"mismatched {fname} {field} hung on --journey: {exc}") from exc
+                if (result.returncode == 0 or result.stdout or "READY" in result.stderr or
+                        "panic:" in result.stderr or not pack_diag.search(result.stderr) or
+                        reason not in result.stderr):
+                    raise RuntimeError(f"mismatched {fname} {field} not rejected before READY: {result}")
+            finally:
+                shutil.copyfile(package / "catalog" / target.name, target)
+        print("mismatched ResourcePack/ResourceRadio weights rejected before READY, catalog restored")
+
         for flags in (("--idle",), ("--room", "72")):
             result = invoke(*launcher, "--player", *flags)
             if result.returncode != 2 or result.stdout:

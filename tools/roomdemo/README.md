@@ -1,4 +1,4 @@
-# Go Pantheon R37 · 本地演示与开发服务客户端
+# Go Pantheon R38 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -9,7 +9,7 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r37-darwin-arm64.tar.gz
+tar -xzf roomdemo-r38-darwin-arm64.tar.gz
 ./roomdemo/lares-notice
 python3 roomdemo/run.py --inventory
 python3 roomdemo/run.py --admin
@@ -90,6 +90,38 @@ python3 "$trial/roomdemo/run.py" --inventory
 ```
 
 边界说明：本项仅在配置加载阶段校验 `ResourceItem`、`ResourcePack` 与 `ResourceRadio` 三张资源表的重复 ID，不替代运行期检查，也不涵盖配置热更新。
+
+### 礼包与引用抽奖表启动校验
+
+加载配置完成表关联与重复 ID 校验后，服务会遍历全部礼包并复用抽取静态校验：核对礼包自身分组与权重数量、各引用抽奖表的组数与权重数量，以及基础抽奖加单组可选抽奖总次数不超过 100 次（互斥可选组之间不累加）。仅对礼包实际引用的抽奖表新增此项启动校验，未引用抽奖表不在本次加载阶段额外阻断；运行期抽取保护、固定包、组合奖励、20 次独立抽取后合并及升级不加赠均保持不变。
+
+当 `ResourcePack.json`（如三组仅配 `[10, 10]` 两项权重）或被其引用的 `ResourceRadio.json`（如三组仅配 `[50, 20]` 两项权重）错配时，直接运行 `roma-player --journey`（以及 `roma-player` 的 `--admin`、`--inventory` 和 `python3 roomdemo/run.py --player`）会在就绪前以非零状态退出且不输出 `READY`，stderr 诊断包含对应礼包标识（如 `ResourcePack ID=1`）及 `pack group` 或 `radio 1 group` 原因。可在独立临时副本按下方命令核对两例拒启及还原原表后的恢复，只改临时副本，勿修改原解包目录。
+
+```sh
+trial=$(mktemp -d)
+cp -R roomdemo "$trial/"
+python3 - "$trial/roomdemo/catalog/ResourcePack.json" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+rows = json.loads(p.read_text(encoding="utf-8"))
+rows[0]["GroupWeight"] = [10, 10]
+p.write_text(json.dumps(rows), encoding="utf-8")
+PY
+"$trial/roomdemo/roma-player" --journey
+cp roomdemo/catalog/ResourcePack.json "$trial/roomdemo/catalog/"
+python3 - "$trial/roomdemo/catalog/ResourceRadio.json" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+rows = json.loads(p.read_text(encoding="utf-8"))
+rows[0]["GroupWeights"] = [50, 20]
+p.write_text(json.dumps(rows), encoding="utf-8")
+PY
+"$trial/roomdemo/roma-player" --journey
+cp roomdemo/catalog/ResourceRadio.json "$trial/roomdemo/catalog/"
+python3 "$trial/roomdemo/run.py" --player
+```
+
+还原原表后，`python3 "$trial/roomdemo/run.py" --player` 应正常完成容量不足不扣包、开包、保存与重载核对。边界说明：本项仅在配置加载阶段校验礼包及其实际引用的抽奖表，不涵盖配置热更新。
 
 ## 写入结果未确认时查原房
 
@@ -283,7 +315,7 @@ python3 "$trial/roomdemo/run.py" --player
 在包含同版 Roma、Janus、Lares 源码和各自固定的三个 Fabrica 子模块的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus` 和 `lares`（可通过 `--janus`、`--lares` 指定），并将 Roma 的 `gen/gamedata/json` 数据表复制到发行包中。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r37-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r38-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。
