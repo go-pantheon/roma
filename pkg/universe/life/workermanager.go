@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"strconv"
 	"sync"
 	"time"
 
@@ -14,7 +13,6 @@ import (
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/universe/constants"
 	"github.com/go-pantheon/roma/pkg/universe/data"
-	"golang.org/x/sync/singleflight"
 )
 
 type Manager struct {
@@ -24,7 +22,8 @@ type Manager struct {
 	pusher       *data.PushRepo
 	newContext   newContextFunc
 	newPersister newPersisterFunc
-	group        singleflight.Group
+	flightMu     sync.Mutex
+	flights      map[int64]*workerFlight
 	workers      *WorkerMap
 	cold         chan struct{}
 	admission    sync.RWMutex
@@ -40,7 +39,7 @@ type newPersisterFunc func(context.Context, int64, bool) (Persistent, bool, erro
 
 func NewManager(logger *slog.Logger, node ownership.Node, pusher *data.PushRepo, newContext newContextFunc, newPersister newPersisterFunc) (*Manager, func() error) {
 	m := &Manager{BuiltinEventFuncs: newBuiltinEventFuncs(), log: logger, node: node, pusher: pusher, newContext: newContext, newPersister: newPersister,
-		workers: NewWorkerMap(), cold: make(chan struct{}, 64), closed: make(chan struct{}), done: make(chan struct{})}
+		flights: make(map[int64]*workerFlight), workers: NewWorkerMap(), cold: make(chan struct{}, 64), closed: make(chan struct{}), done: make(chan struct{})}
 	// Arm before the first cold load can block the initial idle tick.
 	ownership.Progress(node)
 	go m.watch()
@@ -115,11 +114,31 @@ func (m *Manager) worker(ctx context.Context, id int64, r Responsive, create boo
 	}
 }
 
-type canceledBeforeLoad struct{}
+type workerFlight struct {
+	done    chan struct{}
+	worker  *Worker
+	skipped bool // Only cancellation before load lets a follower compete again.
+	err     error
+}
+
+func (f *workerFlight) wait(ctx context.Context) (*Worker, bool, error) {
+	select {
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	case <-f.done:
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		return f.worker, f.skipped, f.err
+	}
+}
 
 // Release the read lock between attempts so Stop can take its snapshot.
 func (m *Manager) admitWorker(ctx context.Context, id int64, r Responsive, create bool) (*Worker, bool, error) {
-	m.admission.RLock()
+	// Only shutdown takes the write lock.
+	if !m.admission.TryRLock() {
+		return nil, false, xerrors.ErrLifeStopped
+	}
 	defer m.admission.RUnlock()
 	if !m.accepting() {
 		return nil, false, xerrors.ErrLifeStopped
@@ -127,50 +146,68 @@ func (m *Manager) admitWorker(ctx context.Context, id int64, r Responsive, creat
 	if !m.node.Valid() {
 		return nil, false, ownership.ErrFenced
 	}
-	leader := false
-	v, err, _ := m.group.Do(strconv.FormatInt(id, 10), func() (any, error) {
-		leader = true
-		if w := m.workers.Get(id); w != nil {
-			return w, nil
-		}
-		select {
-		case m.cold <- struct{}{}:
-			defer func() { <-m.cold }()
-		case <-m.closed:
-			return nil, xerrors.ErrLifeStopped
-		case <-ctx.Done():
-			return canceledBeforeLoad{}, ctx.Err()
-		}
-		if !m.accepting() {
-			return nil, xerrors.ErrLifeStopped
-		}
-		if !m.node.Valid() {
-			return nil, ownership.ErrFenced
-		}
-		activate, cancel := context.WithTimeout(ctx, constants.WorkerPersistTimeout)
-		defer cancel()
-		if err := ctx.Err(); err != nil {
-			return canceledBeforeLoad{}, err
-		}
-		w, err := m.load(activate, id, r, create)
-		if errors.Is(err, ownership.ErrUnknown) {
-			m.retire(err)
-		}
-		return w, err
-	})
-	if !leader {
-		if _, skipped := v.(canceledBeforeLoad); skipped {
-			return nil, true, nil
-		}
-		// The loader still owns cleanup of a successful offline activation.
-		if err == nil {
-			err = ctx.Err()
-		}
+
+	done := ctx.Done()
+	m.flightMu.Lock()
+	select {
+	case <-done:
+		m.flightMu.Unlock()
+		return nil, false, ctx.Err()
+	default:
 	}
-	if err != nil {
-		return nil, false, err
+	if f := m.flights[id]; f != nil {
+		m.flightMu.Unlock()
+		return f.wait(ctx)
 	}
-	return v.(*Worker), false, nil
+	f := &workerFlight{done: make(chan struct{})}
+	m.flights[id] = f
+	m.flightMu.Unlock()
+	defer func() {
+		m.flightMu.Lock()
+		if f.worker == nil && f.err == nil {
+			// A panic or Goexit aborted the leader before it returned a result.
+			f.err = errors.New("player load aborted")
+		}
+		if m.flights[id] == f {
+			delete(m.flights, id)
+		}
+		close(f.done)
+		m.flightMu.Unlock()
+	}()
+
+	// The leader still owns cleanup of a successful offline activation.
+	f.worker, f.skipped, f.err = m.findOrLoad(ctx, id, r, create)
+	return f.worker, false, f.err
+}
+
+func (m *Manager) findOrLoad(ctx context.Context, id int64, r Responsive, create bool) (*Worker, bool, error) {
+	if w := m.workers.Get(id); w != nil {
+		return w, false, nil
+	}
+	select {
+	case m.cold <- struct{}{}:
+		defer func() { <-m.cold }()
+	case <-m.closed:
+		return nil, false, xerrors.ErrLifeStopped
+	case <-ctx.Done():
+		return nil, true, ctx.Err()
+	}
+	if !m.accepting() {
+		return nil, false, xerrors.ErrLifeStopped
+	}
+	if !m.node.Valid() {
+		return nil, false, ownership.ErrFenced
+	}
+	activate, cancel := context.WithTimeout(ctx, constants.WorkerPersistTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, true, err
+	}
+	w, err := m.load(activate, id, r, create)
+	if errors.Is(err, ownership.ErrUnknown) {
+		m.retire(err)
+	}
+	return w, false, err
 }
 
 func (m *Manager) load(ctx context.Context, id int64, r Responsive, create bool) (*Worker, error) {

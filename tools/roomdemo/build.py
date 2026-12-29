@@ -16,10 +16,15 @@ def build(janus, output):
     with tempfile.TemporaryDirectory() as tmp:
         package = Path(tmp) / "roomdemo"
         package.mkdir()
-        for repo, app, name in [(ROMA, "room", "roma-room"), (janus, "gate", "janus-room")]:
+        for repo, app, demo, name in [
+            (ROMA, "room", "roomdemo", "roma-room"),
+            (janus, "gate", "roomdemo", "janus-room"),
+            (ROMA, "player", "playerdemo", "roma-player"),
+            (janus, "gate", "playerdemo", "janus-player"),
+        ]:
             subprocess.run(
                 ["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false",
-                 "-o", package / name, f"./app/{app}/cmd/roomdemo"],
+                 "-o", package / name, f"./app/{app}/cmd/{demo}"],
                 cwd=repo, env=env, check=True,
             )
         for name in ["run.py", "README.md"]:

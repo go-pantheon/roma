@@ -1,6 +1,7 @@
 """Black-box checks against an unpacked release. No server or client fixtures."""
 import argparse
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -15,6 +16,21 @@ def check(package):
                                   encoding="utf-8", timeout=120)
 
         launcher = [sys.executable, "-I", package / "run.py"]
+        for flags in (("--idle",), ("--room", "72")):
+            result = invoke(*launcher, "--player", *flags)
+            if result.returncode != 2 or result.stdout:
+                raise RuntimeError(f"conflicting modes accepted: {result}")
+        for _ in range(2):
+            result = invoke(*launcher, "--player")
+            if (result.returncode or result.stdout.count("完成 · 玩家") != 1 or
+                    not result.stdout.endswith("完成 · 玩家 17 · 第 1 代 · 已保存并释放\n")):
+                raise RuntimeError(f"player reconnect failed: {result}")
+        # A successful local activation without any remote bindings must fail.
+        result = invoke(package / "roma-player")
+        if result.returncode != 1 or "READY " not in result.stdout or "RELEASED" in result.stdout:
+            raise RuntimeError(f"missing player bindings were not rejected: {result}")
+        print("player reconnect, missing bindings and mode conflicts OK")
+
         for number in (72, 1, 2**63 - 1, 72):
             result = invoke(*launcher, "--room", str(number))
             trace = result.stdout
@@ -49,6 +65,9 @@ def check(package):
             _, found, output = output.partition(step)
             if idle.returncode or not found or idle.stdout.count(step) != 1:
                 raise RuntimeError(f"missing {step}\n{idle.stdout}\n{idle.stderr}")
+        versions = re.findall(r"快照版本 ([1-9][0-9]*)", idle.stdout)
+        if len(versions) != 2 or versions[0] != versions[1]:
+            raise RuntimeError(f"idle version mismatch: {idle.stdout}")
         if idle.stdout.count("创建房间") != 1 or idle.stdout.count("房主 17 批准用户") != 1:
             raise RuntimeError(f"unexpected business replay: {idle.stdout}")
         print("idle reactivation OK")
