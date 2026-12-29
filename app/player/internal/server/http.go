@@ -5,9 +5,7 @@ import (
 
 	"github.com/go-kratos/kratos/contrib/otel/v3/tracing"
 	"github.com/go-kratos/kratos/v3/middleware"
-	"github.com/go-kratos/kratos/v3/middleware/logging"
 	"github.com/go-kratos/kratos/v3/middleware/metadata"
-	"github.com/go-kratos/kratos/v3/middleware/recovery"
 	"github.com/go-kratos/kratos/v3/transport/http"
 	"github.com/go-pantheon/fabrica-kit/metrics"
 	"github.com/go-pantheon/fabrica-net/http/protohttp"
@@ -15,6 +13,7 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/intra/filter"
 	"github.com/go-pantheon/roma/app/player/internal/server/registry"
 	"github.com/go-pantheon/roma/pkg/admission"
+	"github.com/go-pantheon/roma/pkg/serverlog"
 	devmd "github.com/go-pantheon/roma/pkg/universe/middleware/dev"
 )
 
@@ -27,12 +26,12 @@ func NewHTTPServer(
 		http.Filter(gate.HTTP),
 		http.Middleware(
 			middleware.Chain(
-				recovery.Recovery(recovery.WithLogger(logger)),
+				serverlog.Recovery(logger, serverlog.ComponentHTTP, playerHTTPOperations),
 				metadata.Server(),
 				tracing.Server(),
 				metrics.Server(),
 				devmd.Server(),
-				logging.Server(logger),
+				serverlog.Request(logger, serverlog.ComponentHTTP, playerHTTPOperations),
 				filter.Server(),
 			)),
 	}

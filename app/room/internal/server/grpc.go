@@ -7,9 +7,7 @@ import (
 
 	"github.com/go-kratos/kratos/contrib/otel/v3/tracing"
 	"github.com/go-kratos/kratos/v3/middleware"
-	"github.com/go-kratos/kratos/v3/middleware/logging"
 	"github.com/go-kratos/kratos/v3/middleware/metadata"
-	"github.com/go-kratos/kratos/v3/middleware/recovery"
 	kgrpc "github.com/go-kratos/kratos/v3/transport/grpc"
 	"github.com/go-pantheon/fabrica-kit/metrics"
 	"github.com/go-pantheon/roma/app/room/internal/conf"
@@ -17,6 +15,7 @@ import (
 	"github.com/go-pantheon/roma/app/room/internal/server/registry"
 	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/serverlog"
 	"github.com/go-pantheon/roma/pkg/sli"
 	"google.golang.org/grpc"
 )
@@ -35,11 +34,11 @@ func NewGRPCServer(
 		kgrpc.Middleware(
 			gate.Unary,
 			middleware.Chain(
-				recovery.Recovery(recovery.WithLogger(logger)),
+				serverlog.Recovery(logger, serverlog.ComponentGRPC, roomOperations),
 				metadata.Server(),
 				tracing.Server(),
 				metrics.Server(),
-				logging.Server(logger),
+				serverlog.Request(logger, serverlog.ComponentGRPC, roomOperations),
 				filter.Server(),
 			),
 		),

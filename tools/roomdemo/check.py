@@ -1,6 +1,7 @@
 """Black-box checks against an unpacked release. No server or client fixtures."""
 import argparse
 import json
+import math
 from pathlib import Path
 import re
 import shutil
@@ -8,6 +9,93 @@ import socket
 import subprocess
 import sys
 import tempfile
+
+_ADMIN_LOG_REQUIRED_KEYS = frozenset({
+    "time", "level", "msg", "kind", "component", "operation", "code", "latency",
+})
+_ADMIN_LOG_EXPECTED_REQUESTS = (
+    ("INFO", "/player.admin.gamedata.v1.GamedataAdmin/GetItemList", "200"),
+    ("ERROR", "/player.admin.storage.v1.StorageAdmin/AddItem", "501"),
+)
+_ADMIN_LOG_FORBIDDEN_MARKERS = (
+    "id:17",
+    "items:",
+    "StorageAdmin.AddItem is not implemented",
+    "rpc error:",
+    "Unimplemented",
+    "panic:",
+    "goroutine ",
+)
+_SLOG_PAIR_RE = re.compile(
+    r'(?:(?P<qkey>"(?:\\.|[^"\\])*")|(?P<key>[^=\s"]+))'
+    r'='
+    r'(?:(?P<qval>"(?:\\.|[^"\\])*")|(?P<val>[^\s"]+))'
+    r'(?:[ ]+|$)'
+)
+_LATENCY_SECONDS_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$")
+_SLOG_ESCAPES = {"\\": "\\", '"': '"', "'": "'", "n": "\n", "r": "\r", "t": "\t"}
+
+
+def _unquote_slog(token):
+    return re.sub(r'\\([\\"\'nrt])', lambda m: _SLOG_ESCAPES[m.group(1)], token[1:-1])
+
+
+def _parse_slog_line(line):
+    pos = 0
+    fields = {}
+    duplicates = []
+    while pos < len(line):
+        match = _SLOG_PAIR_RE.match(line, pos)
+        if not match:
+            return None, []
+        key = _unquote_slog(match.group("qkey")) if match.group("qkey") is not None else match.group("key")
+        val = _unquote_slog(match.group("qval")) if match.group("qval") is not None else match.group("val")
+        if key in fields:
+            duplicates.append(key)
+        fields[key] = val
+        pos = match.end()
+    return (fields, duplicates) if fields else (None, [])
+
+
+def verify_admin_verbose_stderr(stderr):
+    if not stderr.strip():
+        raise RuntimeError("admin --verbose produced empty stderr")
+    for marker in _ADMIN_LOG_FORBIDDEN_MARKERS:
+        if marker in stderr:
+            raise RuntimeError("admin --verbose stderr leaked forbidden detail")
+    requests = []
+    for raw_line in stderr.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        fields, duplicates = _parse_slog_line(line)
+        if fields is None:
+            if "server request" in line or "panic recovered" in line:
+                raise RuntimeError("admin --verbose stderr contains unparseable server log line")
+            continue
+        msg = fields.get("msg")
+        if msg == "panic recovered":
+            raise RuntimeError("admin --verbose stderr contains unexpected panic recovery log")
+        if msg != "server request":
+            continue
+        if duplicates:
+            raise RuntimeError("admin --verbose server request log contains duplicate attributes")
+        keys = frozenset(fields.keys())
+        if keys != _ADMIN_LOG_REQUIRED_KEYS:
+            raise RuntimeError("admin --verbose server request log attributes mismatch")
+        if not fields["time"] or any(ch.isspace() for ch in fields["time"]):
+            raise RuntimeError("admin --verbose server request log has invalid time attribute")
+        if fields["kind"] != "server" or fields["component"] != "grpc":
+            raise RuntimeError("admin --verbose server request log has unexpected kind or component")
+        latency_raw = fields["latency"]
+        if not _LATENCY_SECONDS_RE.fullmatch(latency_raw):
+            raise RuntimeError("admin --verbose server request log has invalid latency format")
+        latency_val = float(latency_raw)
+        if not math.isfinite(latency_val) or latency_val < 0.0:
+            raise RuntimeError("admin --verbose server request log has invalid latency value")
+        requests.append((fields["level"], fields["operation"], fields["code"]))
+    if tuple(requests) != _ADMIN_LOG_EXPECTED_REQUESTS:
+        raise RuntimeError("admin --verbose server request summaries mismatch")
 
 
 def check(package):
@@ -123,7 +211,13 @@ def check(package):
                 "不支持发放" not in result.stdout or "余额仍为 1" not in result.stdout or
                 not result.stdout.endswith("完成 · 管理查询成功 · 未发放道具\n")):
             raise RuntimeError(f"admin check failed: {result}")
-        print("admin catalog, refused grant and unchanged balance OK")
+        verbose_admin = invoke(*launcher, "--admin", "--verbose")
+        if (verbose_admin.returncode or "配置中有" not in verbose_admin.stdout or
+                "不支持发放" not in verbose_admin.stdout or "余额仍为 1" not in verbose_admin.stdout or
+                not verbose_admin.stdout.endswith("完成 · 管理查询成功 · 未发放道具\n")):
+            raise RuntimeError(f"admin --verbose check failed: exit={verbose_admin.returncode}")
+        verify_admin_verbose_stderr(verbose_admin.stderr)
+        print("admin catalog, refused grant, unchanged balance and sanitized verbose logs OK")
         for _ in range(2):
             result = invoke(*launcher, "--broadcast")
             if (result.returncode or
