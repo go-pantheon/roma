@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/roma/pkg/ownership"
@@ -85,7 +86,7 @@ func parseBizJSONLogs(t *testing.T, raw string) []map[string]any {
 func assertBizFailureRecord(t *testing.T, rec map[string]any, wantMsg, wantKind string) {
 	t.Helper()
 	allowed := map[string]struct{}{
-		"time": {}, "level": {}, "msg": {}, "kind": {},
+		"level": {}, "msg": {}, "kind": {},
 	}
 	for k := range rec {
 		_, ok := allowed[k]
@@ -105,13 +106,15 @@ func (h *bizCtxInspectHandler) Enabled(ctx context.Context, level slog.Level) bo
 }
 
 func (h *bizCtxInspectHandler) Handle(ctx context.Context, r slog.Record) error {
+	clean := r.Clone()
+	clean.Time = time.Time{}
 	if uid := xcontext.UIDOrZero(ctx); uid != 0 {
-		r.AddAttrs(slog.Int64("leaked_uid", uid))
+		clean.AddAttrs(slog.Int64("leaked_uid", uid))
 	}
 	if oid := xcontext.OIDOrZero(ctx); oid != 0 {
-		r.AddAttrs(slog.Int64("leaked_oid", oid))
+		clean.AddAttrs(slog.Int64("leaked_oid", oid))
 	}
-	return h.next.Handle(ctx, r)
+	return h.next.Handle(ctx, clean)
 }
 
 func (h *bizCtxInspectHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
@@ -205,4 +208,43 @@ func TestRoomUseCaseActivationAndDrainLogsSanitized(t *testing.T) { //nolint:par
 			}
 		})
 	}
+}
+
+func TestBizCaptureOmitsRecordTimeButRejectsTimeBusinessAttr(t *testing.T) {
+	t.Parallel()
+
+	ts := time.Date(2026, 12, 30, 2, 17, 18, 991_122_000, time.UTC)
+
+	// Unmodified JSON handler serializes Record.Time containing 991122 (old false positive).
+	rawBuf := &bizSyncBuf{}
+	rawRec := slog.NewRecord(ts, slog.LevelError, "room drain incomplete", 0)
+	rawRec.AddAttrs(slog.String("kind", sli.ErrorTimeout))
+	require.NoError(t, slog.NewJSONHandler(rawBuf, nil).Handle(t.Context(), rawRec))
+	require.Contains(t, rawBuf.String(), "991122")
+
+	// Cloned-and-zeroed handler omits automatic Record.Time and passes allowlist.
+	cleanBuf := &bizSyncBuf{}
+	h := &bizCtxInspectHandler{next: slog.NewJSONHandler(cleanBuf, nil)}
+	cleanRec := slog.NewRecord(ts, slog.LevelError, "room drain incomplete", 0)
+	cleanRec.AddAttrs(slog.String("kind", sli.ErrorTimeout))
+	require.NoError(t, h.Handle(t.Context(), cleanRec))
+	require.NotContains(t, cleanBuf.String(), "991122")
+	require.NotContains(t, cleanBuf.String(), `"time"`)
+	recs := parseBizJSONLogs(t, cleanBuf.String())
+	require.Len(t, recs, 1)
+	assertBizFailureRecord(t, recs[0], "room drain incomplete", sli.ErrorTimeout)
+
+	// Explicit business attribute time=991122 remains visible and is not in allowlist.
+	leakBuf := &bizSyncBuf{}
+	leakH := &bizCtxInspectHandler{next: slog.NewJSONHandler(leakBuf, nil)}
+	leakRec := slog.NewRecord(ts, slog.LevelError, "room drain incomplete", 0)
+	leakRec.AddAttrs(slog.String("kind", sli.ErrorTimeout), slog.String("time", "991122"))
+	require.NoError(t, leakH.Handle(t.Context(), leakRec))
+	require.Contains(t, leakBuf.String(), `"time":"991122"`)
+	leakRecs := parseBizJSONLogs(t, leakBuf.String())
+	require.Len(t, leakRecs, 1)
+	require.Equal(t, "991122", leakRecs[0]["time"])
+	allowed := map[string]struct{}{"level": {}, "msg": {}, "kind": {}}
+	_, ok := allowed["time"]
+	require.False(t, ok)
 }

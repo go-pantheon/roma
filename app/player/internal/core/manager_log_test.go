@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
@@ -38,10 +39,12 @@ func newManagerLogCapture() (*slog.Logger, *managerLogCapture) {
 func (c *managerLogCapture) Handle(ctx context.Context, r slog.Record) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	clean := r.Clone()
+	clean.Time = time.Time{}
 	if ctx != nil && (xcontext.UIDOrZero(ctx) != 0 || xcontext.OIDOrZero(ctx) != 0 || xcontext.GateReferer(ctx) != "") {
 		c.sawRequestIdent = true
 	}
-	return c.Handler.Handle(ctx, r)
+	return c.Handler.Handle(ctx, clean)
 }
 
 func (c *managerLogCapture) WithAttrs(attrs []slog.Attr) slog.Handler {
@@ -156,7 +159,7 @@ func TestStopManagerFailedLogRedaction(t *testing.T) {
 				recs := capLog.records(t)
 				require.Len(t, recs, 2)
 
-				allowed := map[string]struct{}{"time": {}, "level": {}, "msg": {}, "kind": {}}
+				allowed := map[string]struct{}{"level": {}, "msg": {}, "kind": {}}
 				for _, rec := range recs {
 					for k := range rec {
 						_, ok := allowed[k]
@@ -197,4 +200,47 @@ func TestStopManagerFailedLogRedaction(t *testing.T) {
 			require.Empty(t, capLog.records(t))
 		})
 	})
+}
+
+func TestManagerCaptureOmitsRecordTimeButRejectsTimeBusinessAttr(t *testing.T) {
+	t.Parallel()
+
+	ts := time.Date(2026, 12, 30, 2, 17, 18, 991_122_000, time.UTC)
+
+	// Unmodified JSON handler serializes Record.Time containing 991122 (old false positive).
+	var rawBuf bytes.Buffer
+	rawRec := slog.NewRecord(ts, slog.LevelError, "stop manager failed", 0)
+	rawRec.AddAttrs(slog.String("kind", sli.ErrorTimeout))
+	require.NoError(t, slog.NewJSONHandler(&rawBuf, nil).Handle(t.Context(), rawRec))
+	require.Contains(t, rawBuf.String(), "991122")
+
+	// Cloned-and-zeroed handler omits automatic Record.Time and passes allowlist.
+	logger, capLog := newManagerLogCapture()
+	cleanRec := slog.NewRecord(ts, slog.LevelError, "stop manager failed", 0)
+	cleanRec.AddAttrs(slog.String("kind", sli.ErrorTimeout))
+	require.NoError(t, logger.Handler().Handle(t.Context(), cleanRec))
+	require.NotContains(t, capLog.raw(), "991122")
+	require.NotContains(t, capLog.raw(), `"time"`)
+	recs := capLog.records(t)
+	require.Len(t, recs, 1)
+	allowed := map[string]struct{}{"level": {}, "msg": {}, "kind": {}}
+	for k := range recs[0] {
+		_, ok := allowed[k]
+		require.True(t, ok, "unexpected log attribute %q", k)
+	}
+	require.Equal(t, "ERROR", recs[0]["level"])
+	require.Equal(t, "stop manager failed", recs[0]["msg"])
+	require.Equal(t, sli.ErrorTimeout, recs[0]["kind"])
+
+	// Explicit business attribute time=991122 remains visible and is rejected by allowlist.
+	leakLogger, leakCap := newManagerLogCapture()
+	leakRec := slog.NewRecord(ts, slog.LevelError, "stop manager failed", 0)
+	leakRec.AddAttrs(slog.String("kind", sli.ErrorTimeout), slog.String("time", "991122"))
+	require.NoError(t, leakLogger.Handler().Handle(t.Context(), leakRec))
+	require.Contains(t, leakCap.raw(), `"time":"991122"`)
+	leakRecs := leakCap.records(t)
+	require.Len(t, leakRecs, 1)
+	require.Equal(t, "991122", leakRecs[0]["time"])
+	_, ok := allowed["time"]
+	require.False(t, ok)
 }

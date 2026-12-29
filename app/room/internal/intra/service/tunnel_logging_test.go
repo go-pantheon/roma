@@ -41,16 +41,18 @@ func (h *ctxInspectHandler) Enabled(ctx context.Context, level slog.Level) bool 
 }
 
 func (h *ctxInspectHandler) Handle(ctx context.Context, r slog.Record) error {
+	clean := r.Clone()
+	clean.Time = time.Time{}
 	if v, ok := ctx.Value(tunnelLogCtxKey{}).(string); ok && v != "" {
-		r.AddAttrs(slog.String("leaked_ctx", v))
+		clean.AddAttrs(slog.String("leaked_ctx", v))
 	}
 	if uid := xcontext.UIDOrZero(ctx); uid != 0 {
-		r.AddAttrs(slog.Int64("leaked_uid", uid))
+		clean.AddAttrs(slog.Int64("leaked_uid", uid))
 	}
 	if oid := xcontext.OIDOrZero(ctx); oid != 0 {
-		r.AddAttrs(slog.Int64("leaked_oid", oid))
+		clean.AddAttrs(slog.Int64("leaked_oid", oid))
 	}
-	return h.next.Handle(ctx, r)
+	return h.next.Handle(ctx, clean)
 }
 
 func (h *ctxInspectHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
@@ -120,7 +122,7 @@ func assertRoomTunnelFailSummary(t *testing.T, raw string, wantOp, wantKind stri
 	rec := recs[0]
 
 	allowed := map[string]struct{}{
-		"time": {}, "level": {}, "msg": {}, "module": {}, "operation": {}, "kind": {},
+		"level": {}, "msg": {}, "module": {}, "operation": {}, "kind": {},
 	}
 	for k := range rec {
 		_, ok := allowed[k]
@@ -392,4 +394,52 @@ func TestRoomTunnelFailureLogsSanitized(t *testing.T) {
 		require.Equal(t, in.Mod, unexpected.Mod)
 		require.Equal(t, in.Seq, unexpected.Seq)
 	})
+}
+
+func TestTunnelCaptureOmitsRecordTimeButRejectsTimeBusinessAttr(t *testing.T) {
+	t.Parallel()
+
+	ts := time.Date(2026, 12, 30, 2, 17, 18, 991_122_000, time.UTC)
+
+	// Unmodified JSON handler serializes Record.Time containing 991122 (old false positive).
+	rawBuf := &tunnelSyncBuf{}
+	rawRec := slog.NewRecord(ts, slog.LevelError, "room request failed", 0)
+	rawRec.AddAttrs(
+		slog.String("module", "room/intra/tunnel"),
+		slog.String("operation", "room_detail"),
+		slog.String("kind", sli.ErrorOther),
+	)
+	require.NoError(t, slog.NewJSONHandler(rawBuf, nil).Handle(t.Context(), rawRec))
+	require.Contains(t, rawBuf.String(), "991122")
+
+	// Cloned-and-zeroed handler omits automatic Record.Time and passes allowlist.
+	cleanBuf := &tunnelSyncBuf{}
+	h := &ctxInspectHandler{next: slog.NewJSONHandler(cleanBuf, nil)}
+	cleanRec := slog.NewRecord(ts, slog.LevelError, "room request failed", 0)
+	cleanRec.AddAttrs(
+		slog.String("module", "room/intra/tunnel"),
+		slog.String("operation", "room_detail"),
+		slog.String("kind", sli.ErrorOther),
+	)
+	require.NoError(t, h.Handle(t.Context(), cleanRec))
+	assertRoomTunnelFailSummary(t, cleanBuf.String(), "room_detail", sli.ErrorOther, []string{"991122", `"time"`})
+
+	// Explicit business attribute time=991122 remains visible and is rejected by allowlist.
+	leakBuf := &tunnelSyncBuf{}
+	leakH := &ctxInspectHandler{next: slog.NewJSONHandler(leakBuf, nil)}
+	leakRec := slog.NewRecord(ts, slog.LevelError, "room request failed", 0)
+	leakRec.AddAttrs(
+		slog.String("module", "room/intra/tunnel"),
+		slog.String("operation", "room_detail"),
+		slog.String("kind", sli.ErrorOther),
+		slog.String("time", "991122"),
+	)
+	require.NoError(t, leakH.Handle(t.Context(), leakRec))
+	require.Contains(t, leakBuf.String(), `"time":"991122"`)
+	leakRecs := parseTunnelJSONLogs(t, leakBuf.String())
+	require.Len(t, leakRecs, 1)
+	require.Equal(t, "991122", leakRecs[0]["time"])
+	allowed := map[string]struct{}{"level": {}, "msg": {}, "module": {}, "operation": {}, "kind": {}}
+	_, ok := allowed["time"]
+	require.False(t, ok)
 }

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/roma/pkg/ownership"
@@ -37,10 +38,12 @@ func newLogCapture() (*slog.Logger, *logCaptureHandler) {
 func (c *logCaptureHandler) Handle(ctx context.Context, r slog.Record) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	clean := r.Clone()
+	clean.Time = time.Time{}
 	if ctx != nil && (xcontext.UIDOrZero(ctx) != 0 || xcontext.OIDOrZero(ctx) != 0 || xcontext.GateReferer(ctx) != "") {
 		c.sawRequestIdent = true
 	}
-	return c.Handler.Handle(ctx, r)
+	return c.Handler.Handle(ctx, clean)
 }
 
 func (c *logCaptureHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
@@ -76,7 +79,7 @@ func (c *logCaptureHandler) records(t *testing.T) []map[string]any {
 func assertSanitizedLogRecord(t *testing.T, rec map[string]any, wantLevel, wantMsg, wantKind string) {
 	t.Helper()
 	allowed := map[string]struct{}{
-		"time": {}, "level": {}, "msg": {}, "kind": {},
+		"level": {}, "msg": {}, "kind": {},
 	}
 	for k := range rec {
 		_, ok := allowed[k]
@@ -292,4 +295,41 @@ func TestWorkerStoppedLogRedactionAndErrorChainPreservation(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestWorkerCaptureOmitsRecordTimeButRejectsTimeBusinessAttr(t *testing.T) {
+	t.Parallel()
+
+	ts := time.Date(2026, 12, 30, 2, 17, 18, 991_122_000, time.UTC)
+
+	// Unmodified JSON handler serializes Record.Time containing 991122 (old false positive).
+	var rawBuf bytes.Buffer
+	rawRec := slog.NewRecord(ts, slog.LevelWarn, "player stopped", 0)
+	rawRec.AddAttrs(slog.String("kind", sli.ErrorOther))
+	require.NoError(t, slog.NewJSONHandler(&rawBuf, nil).Handle(t.Context(), rawRec))
+	require.Contains(t, rawBuf.String(), "991122")
+
+	// Cloned-and-zeroed handler omits automatic Record.Time and passes allowlist.
+	logger, capLog := newLogCapture()
+	cleanRec := slog.NewRecord(ts, slog.LevelWarn, "player stopped", 0)
+	cleanRec.AddAttrs(slog.String("kind", sli.ErrorOther))
+	require.NoError(t, logger.Handler().Handle(t.Context(), cleanRec))
+	require.NotContains(t, capLog.raw(), "991122")
+	require.NotContains(t, capLog.raw(), `"time"`)
+	recs := capLog.records(t)
+	require.Len(t, recs, 1)
+	assertSanitizedLogRecord(t, recs[0], "WARN", "player stopped", sli.ErrorOther)
+
+	// Explicit business attribute time=991122 remains visible and is rejected by allowlist.
+	leakLogger, leakCap := newLogCapture()
+	leakRec := slog.NewRecord(ts, slog.LevelWarn, "player stopped", 0)
+	leakRec.AddAttrs(slog.String("kind", sli.ErrorOther), slog.String("time", "991122"))
+	require.NoError(t, leakLogger.Handler().Handle(t.Context(), leakRec))
+	require.Contains(t, leakCap.raw(), `"time":"991122"`)
+	leakRecs := leakCap.records(t)
+	require.Len(t, leakRecs, 1)
+	require.Equal(t, "991122", leakRecs[0]["time"])
+	allowed := map[string]struct{}{"level": {}, "msg": {}, "kind": {}}
+	_, ok := allowed["time"]
+	require.False(t, ok)
 }

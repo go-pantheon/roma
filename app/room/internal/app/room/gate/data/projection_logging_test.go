@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/roma/pkg/ownership"
@@ -33,16 +34,18 @@ func (h *projectionCtxInspectHandler) Enabled(ctx context.Context, level slog.Le
 }
 
 func (h *projectionCtxInspectHandler) Handle(ctx context.Context, r slog.Record) error {
+	clean := r.Clone()
+	clean.Time = time.Time{}
 	if v, ok := ctx.Value(projectionCtxKey{}).(string); ok && v != "" {
-		r.AddAttrs(slog.String("leaked_ctx", v))
+		clean.AddAttrs(slog.String("leaked_ctx", v))
 	}
 	if uid := xcontext.UIDOrZero(ctx); uid != 0 {
-		r.AddAttrs(slog.Int64("leaked_uid", uid))
+		clean.AddAttrs(slog.Int64("leaked_uid", uid))
 	}
 	if oid := xcontext.OIDOrZero(ctx); oid != 0 {
-		r.AddAttrs(slog.Int64("leaked_oid", oid))
+		clean.AddAttrs(slog.Int64("leaked_oid", oid))
 	}
-	return h.next.Handle(ctx, r)
+	return h.next.Handle(ctx, clean)
 }
 
 func (h *projectionCtxInspectHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
@@ -186,7 +189,7 @@ func TestRoomProjectionFailureLogsSanitized(t *testing.T) { //nolint:paralleltes
 			require.Len(t, recs, 1, "expected 1 projection pending log record, got: %s", raw)
 			rec := recs[0]
 			allowed := map[string]struct{}{
-				"time": {}, "level": {}, "msg": {}, "kind": {},
+				"level": {}, "msg": {}, "kind": {},
 			}
 			for k := range rec {
 				_, ok := allowed[k]
@@ -217,4 +220,49 @@ func TestRoomProjectionFailureLogsSanitized(t *testing.T) { //nolint:paralleltes
 		repo.Project(makeCtx(t), ownership.Token{BootID: "any"}, space.State{ID: oidNum, Version: 0})
 		require.Empty(t, strings.TrimSpace(buf.String()))
 	})
+}
+
+func TestProjectionCaptureOmitsRecordTimeButRejectsTimeBusinessAttr(t *testing.T) {
+	t.Parallel()
+
+	ts := time.Date(2026, 12, 30, 2, 17, 18, 991_122_000, time.UTC)
+
+	// Unmodified JSON handler serializes Record.Time containing 991122 (old false positive).
+	rawBuf := &projectionSyncBuf{}
+	rawRec := slog.NewRecord(ts, slog.LevelError, "room projection pending", 0)
+	rawRec.AddAttrs(slog.String("kind", sli.ErrorTimeout))
+	require.NoError(t, slog.NewJSONHandler(rawBuf, nil).Handle(t.Context(), rawRec))
+	require.Contains(t, rawBuf.String(), "991122")
+
+	// Cloned-and-zeroed handler omits automatic Record.Time and passes allowlist.
+	cleanBuf := &projectionSyncBuf{}
+	h := &projectionCtxInspectHandler{next: slog.NewJSONHandler(cleanBuf, nil)}
+	cleanRec := slog.NewRecord(ts, slog.LevelError, "room projection pending", 0)
+	cleanRec.AddAttrs(slog.String("kind", sli.ErrorTimeout))
+	require.NoError(t, h.Handle(t.Context(), cleanRec))
+	require.NotContains(t, cleanBuf.String(), "991122")
+	require.NotContains(t, cleanBuf.String(), `"time"`)
+	recs := parseProjectionJSONLogs(t, cleanBuf.String())
+	require.Len(t, recs, 1)
+	allowed := map[string]struct{}{"level": {}, "msg": {}, "kind": {}}
+	for k := range recs[0] {
+		_, ok := allowed[k]
+		require.True(t, ok, "unexpected attribute %q", k)
+	}
+	require.Equal(t, "ERROR", recs[0]["level"])
+	require.Equal(t, "room projection pending", recs[0]["msg"])
+	require.Equal(t, sli.ErrorTimeout, recs[0]["kind"])
+
+	// Explicit business attribute time=991122 remains visible and is rejected by allowlist.
+	leakBuf := &projectionSyncBuf{}
+	leakH := &projectionCtxInspectHandler{next: slog.NewJSONHandler(leakBuf, nil)}
+	leakRec := slog.NewRecord(ts, slog.LevelError, "room projection pending", 0)
+	leakRec.AddAttrs(slog.String("kind", sli.ErrorTimeout), slog.String("time", "991122"))
+	require.NoError(t, leakH.Handle(t.Context(), leakRec))
+	require.Contains(t, leakBuf.String(), `"time":"991122"`)
+	leakRecs := parseProjectionJSONLogs(t, leakBuf.String())
+	require.Len(t, leakRecs, 1)
+	require.Equal(t, "991122", leakRecs[0]["time"])
+	_, ok := allowed["time"]
+	require.False(t, ok)
 }
