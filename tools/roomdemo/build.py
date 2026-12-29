@@ -1,4 +1,4 @@
-"""Build a native, relocatable demo archive from sibling Janus and Roma sources."""
+"""Build a native, relocatable demo archive from sibling Janus, Lares and Roma sources."""
 import argparse
 import os
 from pathlib import Path
@@ -11,7 +11,7 @@ HERE = Path(__file__).resolve().parent
 ROMA = HERE.parents[1]
 
 
-def build(janus, output):
+def build(janus, lares, output):
     env = dict(os.environ, GOWORK="off", GOTOOLCHAIN="local", CGO_ENABLED="0")
     with tempfile.TemporaryDirectory() as tmp:
         package = Path(tmp) / "roomdemo"
@@ -24,6 +24,7 @@ def build(janus, output):
             (janus, "./app/gate/cmd/playerdemo", "janus-player"),
             (ROMA, "./app/broadcaster/cmd/broadcastdemo", "roma-broadcast"),
             (ROMA, "./tools/roomdemo/service", "roma-service"),
+            (lares, "./app/notice/cmd/noticedemo", "lares-notice"),
         ]:
             subprocess.run(
                 ["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false",
@@ -44,6 +45,7 @@ def build(janus, output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--janus", type=Path, default=ROMA.parent / "janus")
+    parser.add_argument("--lares", type=Path, default=ROMA.parent / "lares")
     parser.add_argument("output", type=Path, help="new .tar.gz file")
     args = parser.parse_args()
-    build(args.janus, args.output)
+    build(args.janus, args.lares, args.output)

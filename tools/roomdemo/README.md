@@ -1,4 +1,4 @@
-# Go Pantheon R35 · 本地演示与开发服务客户端
+# Go Pantheon R36 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -9,7 +9,8 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r35-darwin-arm64.tar.gz
+tar -xzf roomdemo-r36-darwin-arm64.tar.gz
+./roomdemo/lares-notice
 python3 roomdemo/run.py --inventory
 python3 roomdemo/run.py --admin
 python3 roomdemo/run.py --broadcast
@@ -90,6 +91,19 @@ PY
 完成时双方均已从服务重读同一房间，成员 2 人，待审 0 人。成功只说明本次请求与视图符合预期。登录和网络交换各有 1 秒期限，整个网络流程上限 20 秒。连接中断、超时或未获确认时程序以非零状态退出，不自动重发。请先运行 `--inspect` 核对原房间，不要直接重跑。退回上一版仅影响本地程序，不会撤销服务写入。
 
 ## 本地模式详解
+
+### 公告服务准入、日志脱敏与排空
+
+在空目录直接运行 `./roomdemo/lares-notice`（不带参数）。程序在本机临时回环端口启动正式的 Lares Notice HTTP 和 gRPC 服务、业务层与准入门禁，仅注入临时内存仓和模拟健康探测信号，无需 PostgreSQL、Redis 或 etcd。
+
+1. 初始未就绪状态下，`/readyz` 返回 503，HTTP 公告查询（`GET /notices/v1/list`）返回 503，gRPC 管理读（`NoticeAdmin`）返回 `Unavailable`，请求不会穿透到内存仓。
+2. 写入健康探测后双入口恢复正常读取；再次模拟探测失败会拒绝两端请求，恢复探测后重新可用。
+3. 模拟业务载荷、请求参数及存储层原始错误后，核对服务端捕获日志非空且不包含任何模拟敏感内容或原始错误文本。
+4. 在 HTTP 与 gRPC 请求均处于在途状态时按本代 ID 触发排空：排空期间 `/readyz` 与两端新请求全部拒绝，延迟或后续健康刷新不能将状态恢复为就绪；放行在途请求并关闭客户端连接后，确认终态为 `drained`。看到 `NOTICE_OK` 且退出码为 0 表示全部核对通过；传入多余参数或任一步骤失败均以非零状态退出。
+
+边界说明：`lares-notice` 仅在单进程内用内存仓和模拟探测复现正式双入口的准入、脱敏与排空行为，不连接真实数据库、Redis 或 etcd，也不覆盖实机多节点租约竞争、跨进程控制套接字切换或生产网络隔离。
+
+正式部署 Notice 服务时需同步迁移配置模板：服务名固定为 `lares.notice.interface`（不可与账号服务互替），使用独立健康端口 `/readyz` 并为进程准备独占控制目录 `/run/pantheon/control`（排空等待上限 30 秒），公开 HTTP 仅暴露公告查询、管理 HTTP 仅在 `dev` 环境启用，管理 gRPC 需部署在受信集群网络内。
 
 ### 公开消息
 
@@ -230,10 +244,10 @@ python3 "$trial/roomdemo/run.py" --player
 
 ## 从源码构建
 
-在包含同版 Roma、Janus 源码和各自固定的三个 Fabrica 子模块的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器会将 Roma 的 `gen/gamedata/json` 数据表复制到发行包中。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
+在包含同版 Roma、Janus、Lares 源码和各自固定的三个 Fabrica 子模块的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus` 和 `lares`（可通过 `--janus`、`--lares` 指定），并将 Roma 的 `gen/gamedata/json` 数据表复制到发行包中。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r35-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r36-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

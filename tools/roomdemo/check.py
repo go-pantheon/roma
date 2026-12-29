@@ -26,6 +26,19 @@ def check(package):
         if bad.returncode != 1 or bad.stdout or not bad.stderr:
             raise RuntimeError(f"duplicate registry accepted: {bad}")
         print("custom gateway config OK, duplicate registry rejected")
+
+        notice = invoke(package / "lares-notice")
+        if (notice.returncode or
+                "未就绪时 HTTP 公告查询与 gRPC 管理读均被拒绝" not in notice.stdout or
+                "健康探测恢复后 HTTP 公告查询与 gRPC 管理读均成功" not in notice.stdout or
+                "日志脱敏核对通过" not in notice.stdout or
+                "关闭连接后状态为 drained" not in notice.stdout or
+                not notice.stdout.endswith("NOTICE_OK\n")):
+            raise RuntimeError(f"lares notice demo failed: {notice}")
+        bad_notice = invoke(package / "lares-notice", "--unexpected")
+        if bad_notice.returncode == 0 or "NOTICE_OK" in bad_notice.stdout or not bad_notice.stderr:
+            raise RuntimeError(f"unexpected notice demo arguments accepted: {bad_notice}")
+        print("lares notice admission, log sanitization and drain OK")
         launcher = [sys.executable, "-I", package / "run.py"]
         example = package / "service.example.json"
         for mode in ("--service", "--inspect"):
