@@ -33,6 +33,8 @@ func inventoryDemo(ctx context.Context, out io.Writer, mode string) error {
 		return err
 	}
 	switch mode {
+	case "--inventory":
+		return runInventory(ctx, newMemoryUserRepo(newLocalNode(rand.Text()), false), out)
 	case "--admin":
 		return runAdmin(ctx, out)
 	case "--player-idle":
@@ -90,9 +92,7 @@ func unlockGeneration(ctx context.Context, repo *memoryUserRepo, previous repoSn
 			return checkUpgraded(u)
 		})
 	}
-	stopCtx, cancel := context.WithTimeout(context.Background(), managerStopBudget)
-	defer cancel()
-	if err := errors.Join(err, mgr.Stop(stopCtx), ctx.Err()); err != nil {
+	if err := finishPlayer(ctx, mgr, err); err != nil {
 		return repoSnapshot{}, err
 	}
 	snap := repo.Snapshot()

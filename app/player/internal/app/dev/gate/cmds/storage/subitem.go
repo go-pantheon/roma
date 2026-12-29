@@ -8,8 +8,6 @@ import (
 	"github.com/go-pantheon/roma/gamedata"
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
 	"github.com/go-pantheon/roma/pkg/universe/life"
-	"github.com/go-pantheon/roma/pkg/util/maths/i64"
-	"github.com/go-pantheon/roma/pkg/util/maths/u64"
 )
 
 const (
@@ -48,26 +46,12 @@ func NewSubItemCommander(uc *biz.DevUseCase, storageDo *domain.StorageDomain) *S
 }
 
 func (c *SubItemCommander) Func(ctx core.Context, args map[string]string) (*climsg.SCDevExecute, error) {
+	itemId, count, errSC := parsePositiveIDAmount(args[SubItemArgItemId], args[SubItemArgAmount], "itemId")
+	if errSC != nil {
+		return errSC, nil
+	}
+
 	sc := &climsg.SCDevExecute{}
-
-	var (
-		itemId int64
-		count  uint64
-	)
-
-	if itemId, err := i64.ToI64(args[SubItemArgItemId]); err != nil {
-		sc.Code = climsg.SCDevExecute_ErrArgFormat
-		sc.Message = life.ErrorMessagef(err, "itemId=%d", itemId)
-
-		return sc, nil
-	}
-
-	if count, err := u64.ToU64(args[SubItemArgAmount]); err != nil {
-		sc.Code = climsg.SCDevExecute_ErrArgFormat
-		sc.Message = life.ErrorMessagef(err, "count=%d", count)
-
-		return sc, nil
-	}
 
 	costs, err := gamedata.TryNewCosts(map[int64]uint64{itemId: count})
 	if err != nil {

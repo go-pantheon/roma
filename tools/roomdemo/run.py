@@ -115,6 +115,7 @@ if __name__ == "__main__":
     mode.add_argument("--service", metavar="FILE", action="append", help="使用指定配置登录两个已有账号并操作开发服务")
     mode.add_argument("--player-idle", action="store_true", help="等待玩家空闲退场，在释放期间重连")
     mode.add_argument("--player", action="store_true", help="运行玩家断开与服务重连流程")
+    mode.add_argument("--inventory", action="store_true", help="按开发命令增减同号道具和礼包并重载玩家")
     mode.add_argument("--admin", action="store_true", help="查询物品配置并核对未开放的库存写入")
     mode.add_argument("--unlock", action="store_true", help="解锁和升级角色，重载玩家核对结果")
     mode.add_argument("--broadcast", action="store_true", help="观察单推换址、多播部分失败和全服广播丢回复")
@@ -126,13 +127,16 @@ if __name__ == "__main__":
             os.execv(HERE / "roma-service", ["roma-service", args.service[0]])
         except OSError:
             sys.exit("无法启动服务客户端，请检查 roma-service 是否存在且可执行")
-    if (args.player or args.player_idle or args.unlock or args.admin or args.broadcast) and (args.room is not None or args.idle):
+    if (args.player or args.player_idle or args.unlock or args.admin or args.inventory or args.broadcast) and (args.room is not None or args.idle):
         parser.error("--room 和 --idle 仅限房间模式")
     signal.signal(signal.SIGTERM, interrupt)
     try:
         if args.broadcast:
             run_client([HERE / "roma-broadcast"], "BROADCAST OK", args.verbose, 30)
             print("完成 · 公开多播 · 部分失败未重发")
+        elif args.inventory:
+            run_client([HERE / "roma-player", "--inventory"], "INVENTORY OK", args.verbose, 15)
+            print("完成 · 道具与礼包独立计数 · 重载余额一致")
         elif args.admin:
             run_client([HERE / "roma-player", "--admin"], "ADMIN OK", args.verbose, 15)
             print("完成 · 管理查询成功 · 未发放道具")

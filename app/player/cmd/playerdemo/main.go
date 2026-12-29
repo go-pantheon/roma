@@ -67,15 +67,24 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
-	if len(args) == 1 && (args[0] == "--admin" || args[0] == "--unlock" || args[0] == "--player-idle") {
-		return inventoryDemo(ctx, stdout, args[0])
+	if len(args) == 1 {
+		switch args[0] {
+		case "--admin", "--inventory", "--unlock", "--player-idle":
+			return inventoryDemo(ctx, stdout, args[0])
+		}
 	}
 	if len(args) != 0 {
-		return errors.New("用法: roma-player [--admin | --unlock | --player-idle]")
+		return errors.New("用法: roma-player [--admin | --inventory | --unlock | --player-idle]")
 	}
 	node := newLocalNode(rand.Text())
 	repo := newMemoryUserRepo(node, true)
 	return serve(ctx, node, repo, stdin, stdout, stderr)
+}
+
+func finishPlayer(ctx context.Context, mgr *core.Manager, runErr error) error {
+	stopCtx, cancel := context.WithTimeout(context.Background(), managerStopBudget)
+	defer cancel()
+	return errors.Join(runErr, mgr.Stop(stopCtx), ctx.Err())
 }
 
 func serve(ctx context.Context, node *localNode, repo *memoryUserRepo, stdin io.Reader, stdout, stderr io.Writer) error {

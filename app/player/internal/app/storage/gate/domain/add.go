@@ -111,7 +111,6 @@ func (do *StorageDomain) Add(ctx core.Context, opts ...WithAddArg) error {
 		}
 	}
 
-	ctx.Changed(object.ModuleKey)
 	do.AfterUpdate(ctx, updateInfo, arg.itemSource, arg.silent)
 
 	return nil
@@ -122,19 +121,22 @@ func (do *StorageDomain) addItems(ctx core.Context, prizes ...*gamedata.ItemPriz
 		return nil, err
 	}
 
-	storage := ctx.User().Storage
+	storage := ctx.User().Storage()
 	updateInfo = object.NewUpdateInfo(ctx.Now(), object.UpdateTypeAdd)
 
 	for _, prize := range prizes {
 		data := prize.Data()
-		if err := storage().AddItem(data, prize.Amount()); err != nil {
+		var before uint64
+		if item := storage.Items[data.Id()]; item != nil {
+			before = item.Amount()
+		}
+		if err := storage.AddItem(data, prize.Amount()); err != nil {
 			return nil, err
 		}
-
-		updateInfo.AddItem(data, prize.Amount())
+		if after := storage.Items[data.Id()].Amount(); after > before {
+			updateInfo.AddItem(data, after-before)
+		}
 	}
-
-	ctx.Changed(object.ModuleKey)
 
 	return updateInfo, nil
 }
@@ -162,18 +164,22 @@ func (do *StorageDomain) addPacks(ctx core.Context, packs ...*gamedata.PackPrize
 		return nil, err
 	}
 
-	storage := ctx.User().Storage
+	storage := ctx.User().Storage()
 	updateInfo = object.NewUpdateInfo(ctx.Now(), object.UpdateTypeAdd)
 
-	for _, item := range packs {
-		if err := storage().AddPack(item.Data(), item.Amount()); err != nil {
+	for _, prize := range packs {
+		data := prize.Data()
+		var before uint64
+		if pack := storage.Packs[data.Id()]; pack != nil {
+			before = pack.Amount()
+		}
+		if err := storage.AddPack(data, prize.Amount()); err != nil {
 			return nil, err
 		}
-
-		updateInfo.AddPack(item.Data(), item.Amount())
+		if after := storage.Packs[data.Id()].Amount(); after > before {
+			updateInfo.AddPack(data, after-before)
+		}
 	}
-
-	ctx.Changed(object.ModuleKey)
 
 	return updateInfo, nil
 }
@@ -216,8 +222,6 @@ func (do *StorageDomain) addPrizes(ctx core.Context, prizes ...*gamedata.Prizes)
 			_ = updateInfo.Merge(up)
 		}
 	}
-
-	ctx.Changed(object.ModuleKey)
 
 	return updateInfo, nil
 }

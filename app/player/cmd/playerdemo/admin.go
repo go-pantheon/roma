@@ -42,9 +42,7 @@ func runAdmin(ctx context.Context, out io.Writer) error {
 	repo := newMemoryUserRepo(node, false)
 	mgr, _ := core.NewManager(slog.Default(), node, domain.NewUserDomain(repo), nil)
 	err := adminSession(ctx, mgr, node, out)
-	stopCtx, stop := context.WithTimeout(context.Background(), managerStopBudget)
-	defer stop()
-	if err = errors.Join(err, mgr.Stop(stopCtx), ctx.Err()); err != nil {
+	if err = finishPlayer(ctx, mgr, err); err != nil {
 		return err
 	}
 	if err = checkRelease(node, repoSnapshot{}, repo.Snapshot()); err != nil {

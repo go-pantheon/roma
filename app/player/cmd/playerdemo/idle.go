@@ -44,9 +44,7 @@ func runIdleReconnect(ctx context.Context, out io.Writer) error {
 	repo := &slowReleaseRepo{newMemoryUserRepo(node, false), make(chan struct{})}
 	mgr, _ := core.NewManager(slog.Default(), node, domain.NewUserDomain(repo), nil)
 	err := reconnectSessions(ctx, mgr, repo, out)
-	stopCtx, stopCancel := context.WithTimeout(context.Background(), managerStopBudget)
-	defer stopCancel()
-	if err = errors.Join(err, mgr.Stop(stopCtx), ctx.Err()); err != nil {
+	if err = finishPlayer(ctx, mgr, err); err != nil {
 		return err
 	}
 	snap := repo.Snapshot()

@@ -8,8 +8,6 @@ import (
 	"github.com/go-pantheon/roma/gamedata"
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
 	"github.com/go-pantheon/roma/pkg/universe/life"
-	"github.com/go-pantheon/roma/pkg/util/maths/i64"
-	"github.com/go-pantheon/roma/pkg/util/maths/u64"
 )
 
 var _ cmds.Commandable = (*AddPackCommander)(nil)
@@ -48,26 +46,12 @@ func NewAddPackCommander(uc *biz.DevUseCase, storageDo *domain.StorageDomain) *A
 }
 
 func (c *AddPackCommander) Func(ctx core.Context, args map[string]string) (*climsg.SCDevExecute, error) {
+	packId, count, errSC := parsePositiveIDAmount(args[AddPackArgItemId], args[AddPackArgAmount], "packId")
+	if errSC != nil {
+		return errSC, nil
+	}
+
 	sc := &climsg.SCDevExecute{}
-
-	var (
-		packId int64
-		count  uint64
-	)
-
-	if packId, err := i64.ToI64(args[AddPackArgItemId]); err != nil {
-		sc.Code = climsg.SCDevExecute_ErrArgFormat
-		sc.Message = life.ErrorMessagef(err, "packId=%d", packId)
-
-		return sc, nil
-	}
-
-	if count, err := u64.ToU64(args[AddPackArgAmount]); err != nil {
-		sc.Code = climsg.SCDevExecute_ErrArgFormat
-		sc.Message = life.ErrorMessagef(err, "count=%d", count)
-
-		return sc, nil
-	}
 
 	prizes, err := gamedata.TryNewPackPrize(packId, count)
 	if err != nil {

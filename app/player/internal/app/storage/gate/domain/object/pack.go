@@ -26,7 +26,7 @@ func (o *PackInfo) Amount() uint64 {
 }
 
 func (o *PackInfo) Add(toAdd uint64) {
-	o.amount = u64.Min(u64.Add(o.amount, toAdd), o.data.Max())
+	o.amount += min(toAdd, u64.Sub(o.data.Max(), o.amount))
 }
 
 func (o *PackInfo) Sub(toSub uint64) {

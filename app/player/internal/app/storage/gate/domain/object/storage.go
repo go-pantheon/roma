@@ -168,14 +168,15 @@ func (o *Storage) AddItem(d *gamedata.ResourceItemData, amount uint64) (err erro
 		return
 	}
 
-	if item := o.Items[d.Id()]; item != nil {
-		item.Add(amount)
-	} else {
-		o.Items[d.Id()] = NewItemInfo(d, amount)
+	item := o.Items[d.Id()]
+	if item == nil {
+		item = NewItemInfo(d, 0)
+		o.Items[d.Id()] = item
 		if d.Type == gamedata.ItemTypeRecovery {
 			o.RecoveryInfos[d.Id()] = newRecoveryInfo(d, time.Now())
 		}
 	}
+	item.Add(amount)
 
 	return nil
 }
@@ -222,11 +223,12 @@ func (o *Storage) AddPack(d *gamedata.ResourcePackData, amount uint64) (err erro
 		return
 	}
 
-	if pack := o.Packs[d.Id()]; pack != nil {
-		pack.Add(amount)
-	} else {
-		o.Packs[d.Id()] = NewPackInfo(d, amount)
+	pack := o.Packs[d.Id()]
+	if pack == nil {
+		pack = NewPackInfo(d, 0)
+		o.Packs[d.Id()] = pack
 	}
+	pack.Add(amount)
 
 	return
 }

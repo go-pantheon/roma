@@ -19,7 +19,7 @@ def check(package):
         launcher = [sys.executable, "-I", package / "run.py"]
         example = package / "service.example.json"
         for flags in (("--idle",), ("--player",), ("--player-idle",), ("--room", "72"),
-                      ("--unlock",), ("--broadcast",), ("--verbose",), ("--admin",), ("--service", example)):
+                      ("--unlock",), ("--broadcast",), ("--verbose",), ("--admin",), ("--inventory",), ("--service", example)):
             result = invoke(*launcher, "--service", example, *flags)
             if result.returncode != 2 or result.stdout:
                 raise RuntimeError(f"conflicting service modes accepted: {result}")
@@ -32,6 +32,18 @@ def check(package):
             result = invoke(*launcher, "--broadcast", *flags)
             if result.returncode != 2 or result.stdout:
                 raise RuntimeError(f"conflicting broadcast modes accepted: {result}")
+        for flags in (("--room", "72"), ("--idle",), ("--admin",), ("--unlock",)):
+            result = invoke(*launcher, "--inventory", *flags)
+            if result.returncode != 2 or result.stdout:
+                raise RuntimeError(f"conflicting inventory modes accepted: {result}")
+        result = invoke(*launcher, "--inventory")
+        if (result.returncode or "Add Pack 101 · 成功 · 道具 7，礼包 100" not in result.stdout or
+                "Sub Pack 1 · 拒绝 · 道具 7，礼包 0" not in result.stdout or
+                "道具 1 余额为 4，礼包 1 余额为 97" not in result.stdout or
+                not result.stdout.endswith("完成 · 道具与礼包独立计数 · 重载余额一致\n")):
+            raise RuntimeError(f"inventory check failed: {result}")
+        print("inventory limits, separate balances and reload OK")
+
         result = invoke(*launcher, "--admin")
         if (result.returncode or "配置中有" not in result.stdout or
                 "不支持发放" not in result.stdout or "余额仍为 1" not in result.stdout or
