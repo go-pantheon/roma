@@ -7,9 +7,15 @@ func Load(dir string) {
 			heroConstantData = nil
 			heroBaseDatas = &HeroBaseDatas{}
 			heroLevelDatas = &HeroLevelDatas{}
+			resourceItemDatas = &ResourceItemDatas{}
+			resourcePackDatas = &ResourcePackDatas{}
+			resourceRadioDatas = &ResourceRadioDatas{}
 		}
 	}()
 	loadGen(dir)
+	if err := validateResourceTables(); err != nil {
+		panic(err)
+	}
 	if err := heroConstantData.validate(); err != nil {
 		panic(err)
 	}
