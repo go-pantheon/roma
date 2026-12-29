@@ -13,6 +13,7 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
+	"github.com/go-pantheon/roma/pkg/universe/life"
 )
 
 const (
@@ -37,7 +38,7 @@ func NewUserUseCase(mgr *core.Manager, do *domain.UserDomain, storageDo *storage
 	}
 
 	mgr.RegisterOnCreatedEvent(uc.onCreated)
-	mgr.RegisterSecondTick(uc.secondTick)
+	mgr.RegisterSecondTick(uc.SecondTick)
 
 	return uc
 }
@@ -59,40 +60,58 @@ func (uc *UserUseCase) onCreated(ctx core.Context) error {
 	return nil
 }
 
-func (uc *UserUseCase) dailyReset(ctx core.Context) (changed bool) {
-	var (
-		user  = ctx.User()
-		ctime = ctx.Now()
-	)
-
-	if ctime.Before(user.Status().NextDailyResetAt) {
-		return
+func advanceOnline(ctx core.Context, login bool) bool {
+	s := ctx.User().Status()
+	// Match the whole seconds stored in the player snapshot.
+	now := ctx.Now().Truncate(time.Second)
+	latest := s.LatestOnlineAt.Truncate(time.Second)
+	if now.Before(latest) {
+		return false
 	}
 
-	user.Status().DailyOnlineDuration = 0
-	user.Status().NextDailyResetAt = xtime.NextDailyTime(ctime, 0)
-	changed = true
+	midnight := xtime.StartOfDay(now)
+	missingReset := s.NextDailyResetAt.IsZero() || s.NextDailyResetAt.Unix() == 0
+	reset := !now.Before(s.NextDailyResetAt)
+	if missingReset {
+		reset = !latest.IsZero() && latest.Before(midnight)
+	}
+	if reset {
+		s.DailyOnlineDuration = 0
+		s.NextDailyResetAt = xtime.NextDailyTime(now, 0)
+	}
 
-	return
+	start := latest
+	if since := life.OnlineSince(ctx).Truncate(time.Second); since.After(start) {
+		start = since
+	}
+	reconnected := !latest.IsZero() && !start.After(now) && start.Sub(latest) >= minOfflineDuration
+	if reconnected {
+		s.LoginAt, s.LogoutAt, s.LatestOnlineAt = start, latest, start
+	}
+	if !now.After(start) || (login && start.IsZero()) {
+		return reset || reconnected
+	}
+	if missingReset && !reset {
+		s.NextDailyResetAt = xtime.NextDailyTime(now, 0)
+	}
+	if elapsed := now.Sub(start); elapsed >= minOfflineDuration {
+		s.LoginAt = now
+		s.LogoutAt = latest
+	} else {
+		s.TotalOnlineDuration += elapsed
+		if start.Before(midnight) {
+			start = midnight
+		}
+		s.DailyOnlineDuration += now.Sub(start)
+	}
+	s.LatestOnlineAt = now
+	return true
 }
 
-func (uc *UserUseCase) secondTick(ctx core.Context) error {
-	user := ctx.User()
-	ctime := ctx.Now()
-
-	if dur := ctime.Sub(user.Status().LatestOnlineAt); dur > 0 && dur < minOfflineDuration {
-		user.Status().DailyOnlineDuration += dur
-		user.Status().TotalOnlineDuration += dur
-		user.Status().LatestOnlineAt = ctime
-	} else {
-		// set re-login if offline for a long time
-		user.Status().LoginAt = ctime
-		user.Status().LogoutAt = user.Status().LatestOnlineAt
-		user.Status().LatestOnlineAt = ctime
+func (uc *UserUseCase) SecondTick(ctx core.Context) error {
+	if advanceOnline(ctx, false) {
+		ctx.Changed(statusobj.ModuleKey)
 	}
-
-	ctx.Changed(statusobj.ModuleKey)
-
 	return nil
 }
 
@@ -100,8 +119,9 @@ func (uc *UserUseCase) Login(ctx core.Context, cs *climsg.CSLogin) (*climsg.SCLo
 	sc := &climsg.SCLogin{}
 	user := ctx.User()
 
-	if uc.dailyReset(ctx) || user.Status().ClientIP != ctx.ClientIP() {
-		user.Status().ClientIP = ctx.ClientIP()
+	ip := ctx.ClientIP()
+	if advanceOnline(ctx, true) || user.Status().ClientIP != ip {
+		user.Status().ClientIP = ip
 		ctx.Changed(statusobj.ModuleKey)
 	}
 

@@ -74,6 +74,14 @@ func (s *Session) Valid() bool {
 	}
 }
 
+type onlineSinceKey struct{}
+
+// OnlineSince reports the start of the current uninterrupted binding, or zero outside a session.
+func OnlineSince(ctx context.Context) time.Time {
+	since, _ := ctx.Value(onlineSinceKey{}).(time.Time)
+	return since
+}
+
 func (w *Worker) attach(ctx context.Context, r Responsive) (*Session, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -95,10 +103,13 @@ func (w *Worker) attach(ctx context.Context, r Responsive) (*Session, error) {
 	if !w.p.Valid() {
 		return nil, ownership.ErrFenced
 	}
+	since := time.Now()
 	if w.session != nil {
+		since = OnlineSince(w.session.ctx)
 		close(w.session.closed)
 	}
-	s := &Session{w: w, ctx: context.WithoutCancel(ctx), reply: r, referer: xcontext.GateReferer(ctx), closed: make(chan struct{})}
+	bound := context.WithValue(context.WithoutCancel(ctx), onlineSinceKey{}, since)
+	s := &Session{w: w, ctx: bound, reply: r, referer: xcontext.GateReferer(ctx), closed: make(chan struct{})}
 	w.session = s
 	w.idleUntil = time.Time{}
 	return s, nil

@@ -114,6 +114,8 @@ def check(package):
             if result.returncode != 2 or result.stdout:
                 raise RuntimeError(f"conflicting player idle modes accepted: {result}")
         result = invoke(*launcher, "--player-idle")
+        if "当天 3 秒，累计 204 秒" not in result.stdout:
+            raise RuntimeError(f"wrong online time after reload: {result}")
         if "超时仍有 1 人未退出" not in result.stdout or "排空完成，未决 1 人" not in result.stdout:
             raise RuntimeError(f"missing player drain report: {result}")
         if (result.returncode or "奖励仅入账一次" not in result.stdout or "短期限连接已超时退出" not in result.stdout or

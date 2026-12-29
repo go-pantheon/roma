@@ -42,6 +42,9 @@ func (r *slowReleaseRepo) Release(ctx context.Context, id int64, t ownership.Tok
 func runIdleReconnect(ctx context.Context, out io.Writer) error {
 	ctx, cancel := context.WithTimeout(ctx, reconnectWindow+10*time.Second)
 	defer cancel()
+	if err := runOnlineDemo(ctx, out); err != nil {
+		return err
+	}
 	if err := runDrainDemo(ctx, out); err != nil {
 		return err
 	}
@@ -75,10 +78,14 @@ func runHandoff(ctx context.Context, run handoff, out io.Writer) error {
 	return nil
 }
 
-func offlineSession(ctx context.Context, mgr *core.Manager, repo *slowReleaseRepo, out io.Writer) error {
+func developerContext(ctx context.Context) context.Context {
 	uid := strconv.FormatInt(demoUID, 10)
-	dev := xcontext.AppendToServerContext(ctx, xcontext.CtxStatus, "2",
+	return xcontext.AppendToServerContext(ctx, xcontext.CtxStatus, "2",
 		xcontext.CtxUID, uid, xcontext.CtxOID, uid, xcontext.CtxSID, "1", xcontext.CtxColor, demoColor)
+}
+
+func offlineSession(ctx context.Context, mgr *core.Manager, repo *slowReleaseRepo, out io.Writer) error {
+	dev := developerContext(ctx)
 	done := make(chan error, 1)
 	go func() { done <- mgr.ExecuteEvent(dev, demoUID, grantItem) }()
 	select {
