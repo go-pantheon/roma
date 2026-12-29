@@ -14,11 +14,11 @@ import (
 type WithAddArg func(o *addArg)
 
 type addArg struct {
-	items      []*gamedata.ItemPrize
-	packs      []*gamedata.PackPrize
-	prizes     []*gamedata.Prizes
-	itemSource adv1.ItemSource
-	silent     bool
+	items        []*gamedata.ItemPrize
+	packs        []*gamedata.PackPrize
+	prizeBatches [][]*gamedata.Prizes
+	itemSource   adv1.ItemSource
+	silent       bool
 }
 
 func WithItems(items ...*gamedata.ItemPrize) WithAddArg {
@@ -35,7 +35,7 @@ func WithPacks(packs ...*gamedata.PackPrize) WithAddArg {
 
 func WithPrizes(prizes ...*gamedata.Prizes) WithAddArg {
 	return func(o *addArg) {
-		o.prizes = slices.Clone(prizes)
+		o.prizeBatches = append(o.prizeBatches, slices.Clone(prizes))
 	}
 }
 
@@ -51,20 +51,9 @@ func WithSilent(silent bool) WithAddArg {
 	}
 }
 
-func (do *StorageDomain) Add(ctx core.Context, opts ...WithAddArg) error {
-	if err := do.Recover(ctx); err != nil {
-		do.log.ErrorContext(ctx, "recover failed before add", "uid", ctx.UID(), "error", err)
-		return err
-	}
-
-	arg := &addArg{}
-	for _, opt := range opts {
-		opt(arg)
-	}
-
-	// check first
-	if len(arg.prizes) > 0 {
-		if err := do.CanAddPrizes(arg.prizes...); err != nil {
+func (do *StorageDomain) validateAdd(arg *addArg) error {
+	for _, batch := range arg.prizeBatches {
+		if err := do.CanAddPrizes(batch...); err != nil {
 			return err
 		}
 	}
@@ -76,19 +65,38 @@ func (do *StorageDomain) Add(ctx core.Context, opts ...WithAddArg) error {
 	}
 
 	if len(arg.packs) > 0 {
-		if err := do.CanAddPackPrizes(arg.packs...); err != nil {
-			return err
-		}
+		return do.CanAddPackPrizes(arg.packs...)
+	}
+	return nil
+}
+
+func (do *StorageDomain) Add(ctx core.Context, opts ...WithAddArg) error {
+	arg := &addArg{}
+	for _, opt := range opts {
+		opt(arg)
 	}
 
-	if len(arg.prizes) == 0 && len(arg.items) == 0 && len(arg.packs) == 0 {
+	// Only WithPrizes makes the entire request conditional on validation before recovery.
+	validationErr := do.validateAdd(arg)
+	if validationErr != nil && len(arg.prizeBatches) > 0 {
+		return validationErr
+	}
+	if err := do.Recover(ctx); err != nil {
+		do.log.ErrorContext(ctx, "recover failed before add", "uid", ctx.UID(), "error", err)
+		return err
+	}
+	if validationErr != nil {
+		return validationErr
+	}
+
+	if len(arg.prizeBatches) == 0 && len(arg.items) == 0 && len(arg.packs) == 0 {
 		return nil
 	}
 
 	updateInfo := object.NewUpdateInfo(ctx.Now(), object.UpdateTypeAdd)
 
-	if len(arg.prizes) > 0 {
-		if up, err := do.addPrizes(ctx, arg.prizes...); err != nil {
+	for _, batch := range arg.prizeBatches {
+		if up, err := do.addPrizes(ctx, batch...); err != nil {
 			return err
 		} else {
 			_ = updateInfo.Merge(up)
@@ -210,15 +218,19 @@ func (do *StorageDomain) addPrizes(ctx core.Context, prizes ...*gamedata.Prizes)
 	updateInfo = object.NewUpdateInfo(ctx.Now(), object.UpdateTypeAdd)
 
 	for _, prize := range prizes {
-		if up, err := do.addItems(ctx, prize.ItemPrizes()...); err != nil {
-			return nil, err
-		} else {
+		if items := prize.ItemPrizes(); len(items) > 0 {
+			up, err := do.addItems(ctx, items...)
+			if err != nil {
+				return nil, err
+			}
 			_ = updateInfo.Merge(up)
 		}
 
-		if up, err := do.addPacks(ctx, prize.PackPrizes()...); err != nil {
-			return nil, err
-		} else {
+		if packs := prize.PackPrizes(); len(packs) > 0 {
+			up, err := do.addPacks(ctx, packs...)
+			if err != nil {
+				return nil, err
+			}
 			_ = updateInfo.Merge(up)
 		}
 	}
@@ -227,16 +239,11 @@ func (do *StorageDomain) addPrizes(ctx core.Context, prizes ...*gamedata.Prizes)
 }
 
 func (do *StorageDomain) CanAddPrizes(prizesList ...*gamedata.Prizes) error {
+	if len(prizesList) == 0 {
+		return errors.Wrapf(zerrors.ErrEmptyPrize, "Data=Prizes")
+	}
 	for _, prizes := range prizesList {
-		if prizes == nil {
-			return errors.Wrapf(zerrors.ErrEmptyPrize, "Data=Prizes")
-		}
-
-		if err := do.CanAddItemPrizes(prizes.ItemPrizes()...); err != nil {
-			return err
-		}
-
-		if err := do.CanAddPackPrizes(prizes.PackPrizes()...); err != nil {
+		if err := prizes.Validate(); err != nil {
 			return err
 		}
 	}

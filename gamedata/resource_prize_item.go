@@ -1,9 +1,8 @@
 package gamedata
 
 import (
-	"slices"
-
 	"github.com/go-pantheon/fabrica-util/errors"
+	"github.com/go-pantheon/roma/pkg/util/maths/u64"
 	"github.com/go-pantheon/roma/pkg/zerrors"
 )
 
@@ -70,48 +69,58 @@ func NewItemPrizes(items ...*ItemPrize) *ItemPrizes {
 	}
 }
 
+func (p *ItemPrizes) validate() error {
+	if p == nil {
+		return nil
+	}
+	for _, item := range p.items {
+		if item == nil || item.itemData == nil {
+			return zerrors.ErrGameDataNotFound
+		}
+		data := item.itemData
+		if data.ResourceItemDataGen == nil || data.ItemDataBaseGen == nil ||
+			resourceItemDatas == nil || GetResourceItemData(data.ID) != data {
+			return zerrors.ErrGameDataNotFound
+		}
+		if item.amount == 0 {
+			return zerrors.ErrEmptyPrize
+		}
+	}
+	return nil
+}
+
 func (p *ItemPrizes) CloneWith(others ...*ItemPrizes) *ItemPrizes {
-	if len(others) == 0 {
-		return p
+	groups := append([]*ItemPrizes{p}, others...)
+	for _, group := range groups {
+		if group.validate() != nil {
+			return nil
+		}
 	}
+	return mergeItems(groups)
+}
 
-	items := make(map[int64]*ItemPrize, len(p.items)*len(others))
-
-	for _, itemPrize := range p.items {
-		if itemPrize == nil || itemPrize.itemData == nil || itemPrize.amount == 0 {
+func mergeItems(groups []*ItemPrizes) *ItemPrizes {
+	if len(groups) == 0 {
+		return nil
+	}
+	byID := make(map[int64]*ItemPrize)
+	result := NewEmptyItemPrizes()
+	for _, group := range groups {
+		if group == nil {
 			continue
 		}
-
-		items[itemPrize.itemData.ID] = NewItemPrize(itemPrize.itemData, itemPrize.amount)
-	}
-
-	for _, other := range others {
-		if other == nil {
-			continue
-		}
-
-		for _, itemPrize := range other.items {
-			if itemPrize == nil || itemPrize.itemData == nil || itemPrize.amount == 0 {
+		for _, item := range group.items {
+			id := item.itemData.ID
+			if existing := byID[id]; existing != nil {
+				existing.amount = u64.Add(existing.amount, item.amount)
 				continue
 			}
-
-			if _, ok := items[itemPrize.itemData.ID]; ok {
-				items[itemPrize.itemData.ID].amount += itemPrize.amount
-			} else {
-				items[itemPrize.itemData.ID] = NewItemPrize(itemPrize.itemData, itemPrize.amount)
-			}
+			prize := NewItemPrize(item.itemData, item.amount)
+			byID[id] = prize
+			result.items = append(result.items, prize)
 		}
 	}
-
-	ret := &ItemPrizes{
-		items: make([]*ItemPrize, 0, len(items)),
-	}
-
-	for _, itemPrize := range items {
-		ret.items = append(ret.items, itemPrize)
-	}
-
-	return ret
+	return result
 }
 
 func IsItemPrizesValid(p *ItemPrizes) bool {
@@ -119,11 +128,14 @@ func IsItemPrizesValid(p *ItemPrizes) bool {
 }
 
 func (p *ItemPrizes) Items() []*ItemPrize {
-	return slices.Clone(p.items)
+	if p == nil {
+		return nil
+	}
+	return clonePrizes(p.items)
 }
 
 func (p *ItemPrizes) IsEmpty() bool {
-	return len(p.items) == 0
+	return p == nil || len(p.items) == 0
 }
 
 type ItemPrize struct {
@@ -136,6 +148,9 @@ func TryNewItemPrize(itemId int64, amount uint64) (*ItemPrize, error) {
 		return nil, errors.Wrapf(zerrors.ErrEmptyPrize, "itemID=%d, amount=%d", itemId, amount)
 	}
 
+	if resourceItemDatas == nil {
+		return nil, zerrors.ErrGameDataNotFound
+	}
 	itemData := GetResourceItemData(itemId)
 	if itemData == nil {
 		return nil, errors.Wrapf(zerrors.ErrGameDataNotFound, "itemID=%d", itemId)

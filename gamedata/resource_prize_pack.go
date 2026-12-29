@@ -1,9 +1,8 @@
 package gamedata
 
 import (
-	"slices"
-
 	"github.com/go-pantheon/fabrica-util/errors"
+	"github.com/go-pantheon/roma/pkg/util/maths/u64"
 	"github.com/go-pantheon/roma/pkg/zerrors"
 )
 
@@ -40,43 +39,65 @@ func TryNewPackPrizes(packs map[int64]uint64) (*PackPrizes, error) {
 	}, nil
 }
 
+func (p *PackPrizes) validate() error {
+	if p == nil {
+		return nil
+	}
+	if len(p.packList) != len(p.packs) {
+		return zerrors.ErrGameDataNotFound
+	}
+	seen := make(map[int64]bool, len(p.packList))
+	for _, pack := range p.packList {
+		if pack == nil || pack.packData == nil {
+			return zerrors.ErrGameDataNotFound
+		}
+		data := pack.packData
+		if data.ResourcePackDataGen == nil || data.PackDataBaseGen == nil ||
+			resourcePackDatas == nil || GetResourcePackData(data.ID) != data {
+			return zerrors.ErrGameDataNotFound
+		}
+		if seen[data.ID] || p.packs[data.ID] != pack {
+			return zerrors.ErrGameDataNotFound
+		}
+		seen[data.ID] = true
+		if pack.amount == 0 {
+			return zerrors.ErrEmptyPrize
+		}
+	}
+	return nil
+}
+
 func (p *PackPrizes) CloneWith(others ...*PackPrizes) *PackPrizes {
-	if len(others) == 0 {
-		return p
+	groups := append([]*PackPrizes{p}, others...)
+	for _, group := range groups {
+		if group.validate() != nil {
+			return nil
+		}
 	}
+	return mergePacks(groups)
+}
 
-	ret := &PackPrizes{
-		packs: make(map[int64]*PackPrize),
+func mergePacks(groups []*PackPrizes) *PackPrizes {
+	if len(groups) == 0 {
+		return nil
 	}
-
-	// clone current packs
-	for packId, packPrize := range p.packs {
-		if packPrize == nil || packPrize.packData == nil || packPrize.amount == 0 {
+	result := &PackPrizes{packs: make(map[int64]*PackPrize)}
+	for _, group := range groups {
+		if group == nil {
 			continue
 		}
-
-		ret.packs[packId] = NewPackPrize(packPrize.packData, packPrize.amount)
-	}
-
-	for _, other := range others {
-		if other == nil {
-			continue
-		}
-
-		for packId, packPrize := range other.packs {
-			if packPrize == nil || packPrize.packData == nil || packPrize.amount == 0 {
+		for _, pack := range group.packList {
+			id := pack.packData.ID
+			if existing := result.packs[id]; existing != nil {
+				existing.amount = u64.Add(existing.amount, pack.amount)
 				continue
 			}
-
-			if _, ok := ret.packs[packId]; ok {
-				ret.packs[packId].amount += packPrize.amount
-			} else {
-				ret.packs[packId] = NewPackPrize(packPrize.packData, packPrize.amount)
-			}
+			prize := NewPackPrize(pack.packData, pack.amount)
+			result.packs[id] = prize
+			result.packList = append(result.packList, prize)
 		}
 	}
-
-	return ret
+	return result
 }
 
 func IsPackPrizesValid(p *PackPrizes) bool {
@@ -84,11 +105,14 @@ func IsPackPrizesValid(p *PackPrizes) bool {
 }
 
 func (p *PackPrizes) Packs() []*PackPrize {
-	return slices.Clone(p.packList)
+	if p == nil {
+		return nil
+	}
+	return clonePrizes(p.packList)
 }
 
 func (p *PackPrizes) IsEmpty() bool {
-	return len(p.packs) == 0
+	return p == nil || len(p.packs) == 0
 }
 
 type PackPrize struct {
@@ -101,6 +125,9 @@ func TryNewPackPrize(packId int64, amount uint64) (*PackPrize, error) {
 		return nil, errors.Wrapf(zerrors.ErrEmptyPrize, "packID=%d, amount=%d", packId, amount)
 	}
 
+	if resourcePackDatas == nil {
+		return nil, zerrors.ErrGameDataNotFound
+	}
 	packData := GetResourcePackData(packId)
 	if packData == nil {
 		return nil, errors.Wrapf(zerrors.ErrGameDataNotFound, "packID=%d", packId)
