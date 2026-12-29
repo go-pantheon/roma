@@ -2,6 +2,7 @@ package admission
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -63,6 +64,24 @@ func TestCollectionIdentity(t *testing.T) {
 	require.ErrorIs(t, err, errCollectionChanged)
 }
 
+func serviceInstance(role, id string) *registry.ServiceInstance {
+	name := "roma." + role + ".service"
+	slot := role
+	if role == "broadcaster" {
+		slot = "broadcaster-0"
+	}
+	s := &registry.ServiceInstance{
+		ID: id, Name: name, Version: "v0.0.1",
+		Metadata: map[string]string{"svc": name, "ver": "v0.0.1", "profile": "DEV", "color": "local",
+			"node": slot, "pantheon.boot": id},
+		Endpoints: []string{"http://10.42.0.2:8000", "http://10.42.0.2:8100", "grpc://10.42.0.2:9100"},
+	}
+	if role == "room" {
+		s.Metadata["pantheon.shard"], s.Metadata["pantheon.shards"] = "0", "1"
+	}
+	return s
+}
+
 func (store *registryStore) start(t *testing.T, role string) (*registrar, *registry.ServiceInstance) {
 	t.Helper()
 	name := "roma." + role + ".service"
@@ -83,16 +102,7 @@ func (store *registryStore) start(t *testing.T, role string) (*registrar, *regis
 			require.ErrorIs(t, prior, err)
 		}
 	})
-	s := &registry.ServiceInstance{
-		ID: node.BootID(), Name: name, Version: "v0.0.1",
-		Metadata: map[string]string{"svc": name, "ver": "v0.0.1", "profile": "DEV", "color": "local",
-			"node": slot, "pantheon.boot": node.BootID()},
-		Endpoints: []string{"http://10.42.0.2:8000", "http://10.42.0.2:8100", "grpc://10.42.0.2:9100"},
-	}
-	if role == "room" {
-		s.Metadata["pantheon.shard"], s.Metadata["pantheon.shards"] = "0", "1"
-	}
-	return r, s
+	return r, serviceInstance(role, node.BootID())
 }
 
 func TestSlotPreflight(t *testing.T) {
@@ -424,20 +434,17 @@ func TestRegistrationCloseWithoutDeregister(t *testing.T) {
 
 func TestBroadcasterInstance(t *testing.T) {
 	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		store := newRegistryStore(t)
-		_, s := store.start(t, "broadcaster")
-		require.True(t, validInstance(s, s.ID))
-		s.Name, s.Metadata["svc"] = "roma.broadcaster.service.extra", "roma.broadcaster.service.extra"
+	s := serviceInstance("broadcaster", rand.Text())
+	require.True(t, validInstance(s, s.ID))
+	s.Name, s.Metadata["svc"] = "roma.broadcaster.service.extra", "roma.broadcaster.service.extra"
+	require.False(t, validInstance(s, s.ID))
+	s.Name, s.Metadata["svc"] = "roma.broadcaster.service", "roma.broadcaster.service"
+	s.Metadata["pantheon.shard"] = "0"
+	require.False(t, validInstance(s, s.ID))
+	for _, key := range []string{"profile", "color", "node"} {
+		value := s.Metadata[key]
+		delete(s.Metadata, key)
 		require.False(t, validInstance(s, s.ID))
-		s.Name, s.Metadata["svc"] = "roma.broadcaster.service", "roma.broadcaster.service"
-		s.Metadata["pantheon.shard"] = "0"
-		require.False(t, validInstance(s, s.ID))
-		for _, key := range []string{"profile", "color", "node"} {
-			value := s.Metadata[key]
-			delete(s.Metadata, key)
-			require.False(t, validInstance(s, s.ID))
-			s.Metadata[key] = value
-		}
-	})
+		s.Metadata[key] = value
+	}
 }
