@@ -24,6 +24,7 @@ def check(package):
                 f"用户 82（访客视图）房间 {number}，房主 17，可见成员 []，可见待审 []",
                 "ErrUnauthorized",
                 f"用户 17（房主查看申请）房间 {number}，房主 17，可见成员 [17]，可见待审 [82]",
+                f"用户 17（换连后核对申请）房间 {number}，房主 17，可见成员 [17]，可见待审 [82]",
                 "房主 17 批准用户 82",
                 f"用户 17（批准后查看）房间 {number}，房主 17，可见成员 [17 82]，可见待审 []",
                 f"用户 82（批准后查看）房间 {number}，房主 17，可见成员 [17 82]，可见待审 []",
@@ -31,7 +32,7 @@ def check(package):
             ]
             for item in expected:
                 _, found, trace = trace.partition(item)
-                if result.returncode or not found:
+                if result.returncode or not found or result.stdout.count(item) != 1:
                     raise RuntimeError(f"missing {item}\n{result.stdout}\n{result.stderr}")
             print("room", number, "OK")
 
