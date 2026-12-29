@@ -400,6 +400,90 @@ def check(package):
                 shutil.copyfile(package / "catalog" / target.name, target)
         print("mismatched ResourcePack/ResourceRadio weights rejected before READY, catalog restored")
 
+        pack_path = trial / "catalog" / "ResourcePack.json"
+        original_packs = json.loads(pack_path.read_text(encoding="utf-8"))
+        invalid_pack_cases = (
+            (
+                "empty prize",
+                {
+                    "Items": {},
+                    "Radios": {},
+                    "GroupItems": [],
+                    "GroupRadios": [],
+                    "GroupWeight": [1],
+                },
+                "prize is empty",
+            ),
+            (
+                "item 3 exceeds max",
+                {"Items": {"3": 101}},
+                "pack prize for item 3 exceeds max 100",
+            ),
+        )
+        player_banner = "本地玩家 17 · TCP 登录、通信校时与存档重载\n"
+        try:
+            for label, patch, reason in invalid_pack_cases:
+                rows = json.loads(json.dumps(original_packs))
+                rows[0].update(patch)
+                pack_path.write_text(json.dumps(rows), encoding="utf-8")
+                for mode in ("--admin", "--inventory", "--journey"):
+                    try:
+                        result = invoke(trial / "roma-player", mode, timeout=15)
+                    except subprocess.TimeoutExpired as exc:
+                        raise RuntimeError(f"invalid ResourcePack ({label}) hung on {mode}: {exc}") from exc
+                    if (result.returncode == 0 or result.stdout or "READY" in result.stderr or
+                            "panic:" in result.stderr or not pack_diag.search(result.stderr) or
+                            reason not in result.stderr):
+                        raise RuntimeError(
+                            f"invalid ResourcePack ({label}) not rejected before READY on {mode}: {result}"
+                        )
+                try:
+                    result = invoke(sys.executable, "-I", trial / "run.py", "--player", timeout=20)
+                except subprocess.TimeoutExpired as exc:
+                    raise RuntimeError(f"invalid ResourcePack ({label}) hung on run.py --player: {exc}") from exc
+                if (result.returncode == 0 or result.stdout != player_banner or
+                        "演示失败" not in result.stderr or "READY" in result.stderr or
+                        "panic:" in result.stderr or not pack_diag.search(result.stderr) or
+                        reason not in result.stderr):
+                    raise RuntimeError(
+                        f"invalid ResourcePack ({label}) not rejected before READY on run.py --player: {result}"
+                    )
+
+            for label, patch in (
+                ("exact max item 3", {"Items": {"3": 100}}),
+                (
+                    "valid random branch",
+                    {
+                        "Items": {},
+                        "Radios": {},
+                        "GroupItems": [{"3": 101}, {}],
+                        "GroupRadios": [{}, {"1": 1}],
+                        "GroupWeight": [1, 1],
+                    },
+                ),
+            ):
+                rows = json.loads(json.dumps(original_packs))
+                rows[0].update(patch)
+                pack_path.write_text(json.dumps(rows), encoding="utf-8")
+                result = invoke(trial / "roma-player", "--admin", timeout=15)
+                if (result.returncode or "配置中有 5 种道具、1 种礼包" not in result.stdout or
+                        "panic:" in result.stderr or not result.stdout.endswith("ADMIN OK\n")):
+                    raise RuntimeError(f"valid ResourcePack control ({label}) rejected: {result}")
+        finally:
+            shutil.copyfile(package / "catalog" / pack_path.name, pack_path)
+
+        result = invoke(sys.executable, "-I", trial / "run.py", "--admin")
+        if (result.returncode or "配置中有 5 种道具、1 种礼包" not in result.stdout or
+                not result.stdout.endswith("完成 · 管理查询成功 · 未发放道具\n")):
+            raise RuntimeError(f"admin after pack catalog restore failed: {result}")
+        result = invoke(sys.executable, "-I", trial / "run.py", "--inventory")
+        if (result.returncode or "容量不足未扣包" not in result.stdout or
+                not re.search(r"开包命中第[ ]?[123][ ]?组", result.stdout) or
+                "开包重载一致" not in result.stdout or
+                not result.stdout.endswith("完成 · 道具与礼包独立计数 · 重载余额一致\n")):
+            raise RuntimeError(f"inventory after pack catalog restore failed: {result}")
+        print("invalid empty/over-max ResourcePack rejected before READY, controls and restored catalog OK")
+
         for flags in (("--idle",), ("--room", "72")):
             result = invoke(*launcher, "--player", *flags)
             if result.returncode != 2 or result.stdout:

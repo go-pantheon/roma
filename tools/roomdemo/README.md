@@ -1,4 +1,4 @@
-# Go Pantheon R43 · 本地演示与开发服务客户端
+# Go Pantheon R44 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -9,7 +9,7 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r43-darwin-arm64.tar.gz
+tar -xzf roomdemo-r44-darwin-arm64.tar.gz
 ./roomdemo/lares-notice
 ./roomdemo/roma-player --routes
 python3 -B roomdemo/registry/registry_demo.py
@@ -85,7 +85,7 @@ POST /admin/storage/items/add
 
 行为变化与保留范围：R43 移除原挂载在 Player HTTP 上的 5 组共 8 条普通玩家开发动作路由（`POST /user/login`、`POST /user/name/update`、`POST /user/gender/set`、`POST /dev/list`、`POST /dev/execute`、`POST /system/heartbeat`、`POST /storage/use/pack`、`POST /hero/level/upgrade`）。准入就绪后访问这些旧 HTTP 路径会返回 404，未知请求不再触发玩家加载或进入 `ExecuteEvent`。保留上述 7 条管理 HTTP 路由、开发环境限制、内部身份校验以及全部原有 gRPC 写权、Player 隧道、R42 日志摘要与准入排空行为；管理发放 `AddItem` 仍返回 `Unimplemented`（501）。
 
-旧工具影响与回退说明：直接调用上述 8 条 Player dev HTTP 路径的旧脚本或调试工具将不再可用，请改走 Janus 网关与原 Player 隧道（包内 `python3 roomdemo/run.py --player` 可验证经 Janus 的登录、开包与重连，`--admin` / `--admin --verbose` 继续验证管理查表、拒发与日志摘要）。`--routes` 仅离线核对已注册路由集合，不替代源仓对 404、权限与环境约束的测试。如确实需要恢复这些旧路由，须回退相应的 Roma 服务端版本（如 `af156af`），而非演示包——R42 独立包不监听这些旧 Player dev HTTP 路径。仅在本地演示本身异常时，才另建空目录整体回退至 R42 独立包（`roomdemo-r42-darwin-arm64.tar.gz`），勿混用各版程序。
+旧工具影响与边界说明：直接调用上述 8 条 Player dev HTTP 路径的旧脚本或调试工具将不再可用，请改走 Janus 网关与原 Player 隧道（包内 `python3 roomdemo/run.py --player` 可验证经 Janus 的登录、开包与重连，`--admin` / `--admin --verbose` 继续验证管理查表、拒发与日志摘要）。`--routes` 仅离线核对已注册路由集合，不替代源仓对 404、权限与环境约束的测试。如确实需要恢复这些旧路由，须回退相应的 Roma 服务端版本（如 `af156af`），而非演示包——独立演示包不监听这些旧 Player dev HTTP 路径。
 
 ### 资源表重复 ID 启动校验
 
@@ -154,6 +154,46 @@ python3 "$trial/roomdemo/run.py" --player
 ```
 
 还原原表后，`python3 "$trial/roomdemo/run.py" --player` 应正常完成容量不足不扣包、开包、保存与重载核对。边界说明：本项仅在配置加载阶段校验礼包及其实际引用的抽奖表，不涵盖配置热更新。
+
+### 确定无效礼包配置启动校验
+
+在既有结构、引用与 100 次抽奖预算校验之后，配置加载阶段会对全体礼包执行确定性静态检查：无分组时按单一固定分支判断；固定 `Items` 超过单品 `Max` 直接拒绝；有分组时忽略零权重路径，逐个正权重包组独立累加同道具固定量、组固定量及各引用抽奖表所有正权重组共同保证的最小量（防溢出），区分必然空奖与随机可产奖，仅在全部可达包组都确定无效时才拒绝启动。存在合法分支（例如固定道具精确达到单品 `Max` 100，或部分分支合法随机）时仍允许启动。本项不进入运行期热路径、不穷举随机组合，复杂随机仍由 `Draw` 与背包运行期容量检查守卫，并保留 20 次独立抽取合并及升级无赠。
+
+可在独立临时副本中按下方命令核对两例确定无效改表（必然空奖与道具 3 固定量 101 超 `Max` 100）在 `roma-player` 的 `--admin`、`--inventory`、`--journey` 及 `run.py --player` 四个入口就绪前拒启（stderr 分别定位 `ResourcePack ID=1` 与 `prize is empty` 或 `pack prize for item 3 exceeds max 100`，且不进入登录或输出业务成功），以及还原原表后的恢复，只改临时副本，勿修改原解包目录。
+
+```sh
+trial=$(mktemp -d)
+cp -R roomdemo "$trial/"
+python3 - "$trial/roomdemo/catalog/ResourcePack.json" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+rows = json.loads(p.read_text(encoding="utf-8"))
+rows[0].update({"Items": {}, "Radios": {}, "GroupItems": [], "GroupRadios": [], "GroupWeight": [1]})
+p.write_text(json.dumps(rows), encoding="utf-8")
+PY
+"$trial/roomdemo/roma-player" --admin
+"$trial/roomdemo/roma-player" --inventory
+"$trial/roomdemo/roma-player" --journey
+python3 "$trial/roomdemo/run.py" --player
+cp roomdemo/catalog/ResourcePack.json "$trial/roomdemo/catalog/"
+python3 - "$trial/roomdemo/catalog/ResourcePack.json" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+rows = json.loads(p.read_text(encoding="utf-8"))
+rows[0]["Items"] = {"3": 101}
+p.write_text(json.dumps(rows), encoding="utf-8")
+PY
+"$trial/roomdemo/roma-player" --admin
+"$trial/roomdemo/roma-player" --inventory
+"$trial/roomdemo/roma-player" --journey
+python3 "$trial/roomdemo/run.py" --player
+cp roomdemo/catalog/ResourcePack.json "$trial/roomdemo/catalog/"
+python3 "$trial/roomdemo/run.py" --admin
+python3 "$trial/roomdemo/run.py" --inventory
+python3 "$trial/roomdemo/run.py" --player
+```
+
+边界与回退说明：本项仅在配置加载阶段拦截确定无效礼包，不涵盖配置热更新。若服务端启动因已有配置被新校验拦截，应修正异常礼包配置或回退相应的 Roma 服务端版本（如 `da2d279`）；仅在本地演示本身异常时，才另建空目录整体回退至 R43 独立包（`roomdemo-r43-darwin-arm64.tar.gz`），勿混用各版程序。
 
 ## 写入结果未确认时查原房
 
@@ -360,7 +400,7 @@ python3 "$trial/roomdemo/run.py" --player
 在包含同版 Roma、Janus、Lares 源码、各自固定的三个 Fabrica 子模块及父目录 `deploy/`（含 `layout.py`、`registration.py`、`controller.py`、`registry_demo.py`）的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus`、`lares` 和 `deploy`（可通过 `--janus`、`--lares`、`--deploy` 指定），将 Roma 的 `gen/gamedata/json` 数据表复制到 `roomdemo/catalog/`，并将 `deploy/` 上述四个非 Git 文件按精确快照原样复制到 `roomdemo/registry/`。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r43-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r44-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。
