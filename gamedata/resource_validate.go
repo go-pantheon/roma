@@ -43,6 +43,15 @@ func validateResourceTables() error {
 	return nil
 }
 
+func validateResourcePacks() error {
+	for _, pack := range resourcePackDatas.List {
+		if err := pack.validateDraw(); err != nil {
+			return fmt.Errorf("ResourcePack ID=%d: %w", pack.ID, err)
+		}
+	}
+	return nil
+}
+
 func validateResourceTable[T comparable](table string, list []T, index map[int64]T, idOf func(T) (int64, bool)) error {
 	seen := make(map[int64]struct{}, len(list))
 	for _, row := range list {

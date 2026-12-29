@@ -16,6 +16,9 @@ func Load(dir string) {
 	if err := validateResourceTables(); err != nil {
 		panic(err)
 	}
+	if err := validateResourcePacks(); err != nil {
+		panic(err)
+	}
 	if err := heroConstantData.validate(); err != nil {
 		panic(err)
 	}
