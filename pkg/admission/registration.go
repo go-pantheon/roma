@@ -220,15 +220,21 @@ func (r *registrar) publish(ctx context.Context, s *registry.ServiceInstance) (u
 	proof := unchanged(boot.Key, s.ID, boot.Lease, boot.Revision)
 	free := append(slices.Clone(proof), clientv3.Compare(clientv3.Version(key), "=", 0),
 		clientv3.Compare(clientv3.Version(boot.SlotKey), "=", 0), clientv3.Compare(clientv3.Version(boot.PendingKey), "=", 0))
+	if !boot.BoundTo(r.client) || !r.gate.node.Valid() {
+		return false, ownership.ErrFenced
+	}
 	tx, err := r.client.Txn(ctx).If(free...).Then(
 		clientv3.OpPut(key, r.value, clientv3.WithLease(r.lease)),
 		clientv3.OpPut(boot.SlotKey, s.ID, clientv3.WithLease(r.lease)),
 		clientv3.OpPut(boot.PendingKey, s.ID),
 	).Commit()
+	if !boot.BoundTo(r.client) {
+		return false, ownership.ErrFenced
+	}
 	if err != nil {
 		return false, err
 	}
-	if tx == nil || !boot.BoundTo(r.client) || tx.Header.GetClusterId() != boot.Cluster || tx.Header.GetRevision() < boot.Revision {
+	if tx == nil || tx.Header.GetClusterId() != boot.Cluster || tx.Header.GetRevision() < boot.Revision {
 		return false, ownership.ErrFenced
 	}
 	if !tx.Succeeded {
@@ -296,10 +302,13 @@ func (r *registrar) checkLease(ctx context.Context, lease clientv3.LeaseID) erro
 		return ownership.ErrFenced
 	}
 	ttl, err := r.client.TimeToLive(ctx, lease)
+	if !r.boot.BoundTo(r.client) {
+		return ownership.ErrFenced
+	}
 	if err != nil {
 		return err
 	}
-	if ttl == nil || ttl.ID != lease || ttl.GetClusterId() != r.boot.Cluster || ttl.TTL < 0 || !r.boot.BoundTo(r.client) {
+	if ttl == nil || ttl.ID != lease || ttl.GetClusterId() != r.boot.Cluster || ttl.TTL < 0 {
 		return ownership.ErrFenced
 	}
 	if ttl.TTL <= int64(freshness/time.Second) {
@@ -314,23 +323,32 @@ func (r *registrar) verify(ctx context.Context) error {
 	}
 	sent := time.Now()
 	renewed, err := r.client.KeepAliveOnce(ctx, r.lease)
+	if !r.boot.BoundTo(r.client) {
+		return ownership.ErrFenced
+	}
 	if err != nil {
 		return err
 	}
 	if renewed == nil || renewed.ID != r.lease || renewed.GetClusterId() != r.boot.Cluster ||
-		renewed.TTL <= 0 || !r.boot.BoundTo(r.client) || !time.Now().Before(r.deadline) {
+		renewed.TTL <= 0 || !time.Now().Before(r.deadline) {
 		return ownership.ErrFenced
 	}
 	r.deadline = sent.Add(time.Duration(min(renewed.TTL, registrationTTL)) * time.Second)
 	if err := r.checkLease(ctx, r.boot.Lease); err != nil {
 		return err
 	}
+	if !r.boot.BoundTo(r.client) {
+		return ownership.ErrFenced
+	}
 	tx, err := r.client.Txn(ctx).If(r.proof...).Commit()
+	if !r.boot.BoundTo(r.client) {
+		return ownership.ErrFenced
+	}
 	if err != nil {
 		return err
 	}
 	if tx == nil || !tx.Succeeded || len(tx.Responses) != 0 || tx.Header.GetClusterId() != r.boot.Cluster ||
-		tx.Header.GetRevision() < r.revision || !r.boot.BoundTo(r.client) {
+		tx.Header.GetRevision() < r.revision {
 		return ownership.ErrFenced
 	}
 	if renewed.TTL <= int64(freshness/time.Second) {

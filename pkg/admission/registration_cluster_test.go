@@ -32,14 +32,16 @@ type clusterBackend struct {
 	writes           int
 	publishTxns      int
 	losePublishReply bool
+	writesByMember   map[string]int
 	renewByMember    map[string]map[int64]int
 }
 
 func newClusterBackend() *clusterBackend {
 	return &clusterBackend{
-		rows:          make(map[string]*mvccpb.KeyValue),
-		leases:        make(map[int64]bool),
-		renewByMember: make(map[string]map[int64]int),
+		rows:           make(map[string]*mvccpb.KeyValue),
+		leases:         make(map[int64]bool),
+		writesByMember: make(map[string]int),
+		renewByMember:  make(map[string]map[int64]int),
 	}
 }
 
@@ -186,6 +188,7 @@ func (m *clusterMember) Txn(_ context.Context, req *pb.TxnRequest) (*pb.TxnRespo
 	}
 	if len(req.Success) > 0 && req.Success[0].GetRequestDeleteRange() != nil {
 		m.backend.writes++
+		m.backend.writesByMember[m.name]++
 		m.backend.revision++
 		h := m.headerLocked()
 		resp := &pb.TxnResponse{Header: h, Succeeded: true}
@@ -212,6 +215,7 @@ func (m *clusterMember) Txn(_ context.Context, req *pb.TxnRequest) (*pb.TxnRespo
 	}
 	if len(puts) > 0 {
 		m.backend.writes++
+		m.backend.writesByMember[m.name]++
 		m.backend.revision++
 	}
 	for _, p := range puts {
@@ -263,21 +267,30 @@ func shortTempDir(t *testing.T) string {
 	return filepath.Join(parent, "c")
 }
 
-func playerServiceInstance(id string) *registry.ServiceInstance {
+func serviceInstanceFor(service, slot, id string) *registry.ServiceInstance {
+	md := map[string]string{
+		"profile":       "prod",
+		"color":         "blue",
+		"node":          slot,
+		"svc":           service,
+		"ver":           "v1",
+		"pantheon.boot": id,
+	}
+	if service == "roma.room.service" {
+		md["pantheon.shard"] = "0"
+		md["pantheon.shards"] = "1"
+	}
 	return &registry.ServiceInstance{
 		ID:        id,
-		Name:      "roma.player.service",
+		Name:      service,
 		Version:   "v1",
 		Endpoints: []string{"http://127.0.0.1:8000", "http://127.0.0.1:8100", "grpc://127.0.0.1:9100"},
-		Metadata: map[string]string{
-			"profile":       "prod",
-			"color":         "blue",
-			"node":          "player-0",
-			"svc":           "roma.player.service",
-			"ver":           "v1",
-			"pantheon.boot": id,
-		},
+		Metadata:  md,
 	}
+}
+
+func playerServiceInstance(id string) *registry.ServiceInstance {
+	return serviceInstanceFor("roma.player.service", "player-0", id)
 }
 
 func TestMultiEndpointRegistrationLifecycle(t *testing.T) {
@@ -398,37 +411,61 @@ func TestMultiEndpointRegistrationLifecycle(t *testing.T) {
 		b.mu.Unlock()
 	})
 
-	t.Run("endpoint drift fences registration", func(t *testing.T) {
+	t.Run("endpoint drift to unplanned same cluster fences admission with zero writes", func(t *testing.T) {
 		t.Parallel()
-		b := newClusterBackend()
-		m1 := newClusterMember(t, "a", 77, b)
-		m2 := newClusterMember(t, "b", 77, b)
-		cfg := ownership.RegistryConfig{Endpoints: []string{"10.0.0.1:2379", "10.0.0.2:2379"}, ClusterID: 77, HasClusterID: true}
-		client, cleanup, err := ownership.NewRegistryClientWithConfig(cfg, "", "", dialClusterMembers(map[string]*clusterMember{
-			"10.0.0.1:2379": m1,
-			"10.0.0.2:2379": m2,
-		}))
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, cleanup()) })
+		for _, tc := range []struct {
+			service string
+			slot    string
+		}{
+			{service: "roma.player.service", slot: "player-0"},
+			{service: "roma.room.service", slot: "room-0"},
+			{service: "roma.broadcaster.service", slot: "broadcaster-0"},
+		} {
+			t.Run(tc.service, func(t *testing.T) {
+				t.Parallel()
+				b := newClusterBackend()
+				m1 := newClusterMember(t, "a", 77, b)
+				m2 := newClusterMember(t, "b", 77, b)
+				m3 := newClusterMember(t, "unplanned", 77, b)
+				cfg := ownership.RegistryConfig{Endpoints: []string{"10.0.0.1:2379", "10.0.0.2:2379"}, ClusterID: 77, HasClusterID: true}
+				client, cleanup, err := ownership.NewRegistryClientWithConfig(cfg, "", "", dialClusterMembers(map[string]*clusterMember{
+					"10.0.0.1:2379": m1,
+					"10.0.0.2:2379": m2,
+					"10.0.0.3:2379": m3,
+				}))
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, cleanup()) })
 
-		node, stopNode, err := ownership.StartForSlot(client, "prod", "roma.player.service", "blue", "player-0")
-		require.NoError(t, err)
-		defer stopNode()
+				node, stopNode, err := ownership.StartForSlot(client, "prod", tc.service, "blue", tc.slot)
+				require.NoError(t, err)
+				defer stopNode()
 
-		gate := New(node)
-		reg, stopReg, err := NewRegistrarInDir(client, gate, func(context.Context) error { return nil }, shortTempDir(t))
-		require.NoError(t, err)
-		defer stopReg()
+				gate := New(node)
+				reg, stopReg, err := NewRegistrarInDir(client, gate, func(context.Context) error { return nil }, shortTempDir(t))
+				require.NoError(t, err)
+				defer stopReg()
 
-		inst := playerServiceInstance(node.BootID())
-		require.NoError(t, reg.Register(t.Context(), inst))
-		require.Eventually(t, gate.Ready, 3*time.Second, 20*time.Millisecond)
+				inst := serviceInstanceFor(tc.service, tc.slot, node.BootID())
+				require.NoError(t, reg.Register(t.Context(), inst))
+				require.Eventually(t, gate.Ready, 3*time.Second, 20*time.Millisecond)
 
-		client.SetEndpoints("10.0.0.2:2379")
-		require.Eventually(t, func() bool {
-			return !node.Valid() && !gate.Ready()
-		}, 4*time.Second, 50*time.Millisecond)
-		require.ErrorIs(t, reg.Deregister(t.Context(), inst), ownership.ErrFenced)
+				client.SetEndpoints("10.0.0.3:2379")
+
+				// Drift must immediately revoke admission and node validity before any background tick writes.
+				require.False(t, gate.Ready())
+				require.False(t, gate.enter())
+				require.ErrorIs(t, gate.Err(), ownership.ErrFenced)
+				require.False(t, node.Valid())
+
+				time.Sleep(2300 * time.Millisecond)
+				require.ErrorIs(t, reg.Deregister(t.Context(), inst), ownership.ErrFenced)
+
+				b.mu.Lock()
+				require.Zero(t, b.writesByMember["unplanned"])
+				require.Empty(t, b.renewByMember["unplanned"])
+				b.mu.Unlock()
+			})
+		}
 	})
 
 	t.Run("lost lease fences gate", func(t *testing.T) {

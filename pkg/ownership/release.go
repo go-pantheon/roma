@@ -74,15 +74,24 @@ func (b BootRecord) RevokeRegistration(id clientv3.LeaseID) error {
 func (n *boot) revokeLease(id clientv3.LeaseID) error {
 	c, cluster := n.client, n.cluster
 	if cluster == 0 || id == 0 || !n.sameTarget(c) {
+		if n.slot != "" && !n.sameTarget(c) {
+			n.lose()
+		}
 		return ErrFenced
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), rpcLimit)
 	defer cancel()
 	ttl, err := c.TimeToLive(ctx, id, clientv3.WithAttachedKeys())
+	if !n.sameTarget(c) {
+		if n.slot != "" {
+			n.lose()
+		}
+		return ErrFenced
+	}
 	if err != nil {
 		return err
 	}
-	if !n.sameTarget(c) || ttl == nil || ttl.ID != id || ttl.GetClusterId() != cluster || ttl.TTL <= 0 {
+	if ttl == nil || ttl.ID != id || ttl.GetClusterId() != cluster || ttl.TTL <= 0 {
 		return ErrFenced
 	}
 	// This check and revoke are separate RPCs. The lease must remain private.
@@ -102,6 +111,12 @@ func (n *boot) revokeLease(id clientv3.LeaseID) error {
 			cancel()
 		}
 	}))
+	if !n.sameTarget(c) {
+		if n.slot != "" {
+			n.lose()
+		}
+		return ErrFenced
+	}
 	err = rpctypes.Error(err)
 	if errors.Is(err, rpctypes.ErrLeaseNotFound) {
 		return errors.Join(ErrFenced, err)
@@ -112,7 +127,7 @@ func (n *boot) revokeLease(id clientv3.LeaseID) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if resp == nil || resp.Header.GetClusterId() != cluster || !n.sameTarget(c) {
+	if resp == nil || resp.Header.GetClusterId() != cluster {
 		return ErrFenced
 	}
 	return nil

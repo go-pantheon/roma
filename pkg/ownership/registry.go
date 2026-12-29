@@ -22,7 +22,10 @@ import (
 // shared across Roma services. Required for multi-endpoint registries.
 const EtcdClusterIDEnv = "PANTHEON_ETCD_CLUSTER_ID"
 
-const maxRegistryEndpoints = 16
+const (
+	maxRegistryEndpoints = 16
+	registryDialTimeout  = 3 * time.Second
+)
 
 var etcdDNSLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
@@ -184,6 +187,7 @@ func NewRegistryClientWithConfig(cfg RegistryConfig, username, password string, 
 	opts = append(opts, grpc.WithDisableRetry())
 	opts = append(opts, dialOpts...)
 	client, err := clientv3.New(clientv3.Config{
+		DialTimeout:     registryDialTimeout,
 		MaxUnaryRetries: 1,
 		DialOptions:     opts,
 		Endpoints:       validated.Endpoints,

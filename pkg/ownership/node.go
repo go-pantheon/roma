@@ -262,6 +262,11 @@ func (n *boot) Valid() bool {
 }
 
 func (n *boot) valid(now time.Time) bool {
+	if n.conn != nil && n.slot != "" && !n.sameTarget(n.client) {
+		n.lost = true
+		n.retire()
+		return false
+	}
 	if !now.Before(n.deadline) || (!now.Before(n.shutdownUntil) && !n.progress.IsZero() && now.Sub(n.progress) >= stallLimit) {
 		n.retire()
 	}
@@ -289,6 +294,14 @@ func (n *boot) revoke() {
 	}
 }
 
+func (n *boot) selfDrifted(c *clientv3.Client, id string) bool {
+	if n.slot != "" && id == n.id && !n.sameTarget(c) {
+		n.lose()
+		return true
+	}
+	return false
+}
+
 func (n *boot) Alive(ctx context.Context, id string) (bool, error) {
 	if !segment(id) || !n.Valid() {
 		return false, ErrFenced
@@ -297,7 +310,13 @@ func (n *boot) Alive(ctx context.Context, id string) (bool, error) {
 	defer cancel()
 	// Default Get is linearizable. Never use a watch cache to declare absence.
 	c := n.client
+	if n.selfDrifted(c, id) {
+		return false, ErrFenced
+	}
 	r, err := c.Get(ctx, n.prefix+id)
+	if n.selfDrifted(c, id) {
+		return false, ErrFenced
+	}
 	if err != nil {
 		return false, err
 	}
@@ -306,9 +325,6 @@ func (n *boot) Alive(ctx context.Context, id string) (bool, error) {
 		return false, ErrFenced
 	}
 	if n.slot != "" && !n.sameTarget(c) {
-		if id == n.id {
-			n.Retire()
-		}
 		return false, ErrFenced
 	}
 	if n.slot != "" && id != n.id && len(r.Kvs) == 0 {
@@ -339,10 +355,18 @@ func (n *boot) renew(ctx context.Context) {
 			if !n.eligible() {
 				return
 			}
+			if n.slot != "" && !n.sameTarget(n.client) {
+				n.lose()
+				return
+			}
 			rpc, cancel := context.WithTimeout(ctx, rpcLimit)
 			sent := time.Now()
 			r, err := n.client.KeepAliveOnce(rpc, n.lease)
 			cancel()
+			if n.slot != "" && !n.sameTarget(n.client) {
+				n.lose()
+				return
+			}
 			if errors.Is(err, rpctypes.ErrLeaseNotFound) {
 				n.lose()
 				return

@@ -55,6 +55,9 @@ func (r *registrar) remove() error {
 			cancel()
 		}
 	}))
+	if !r.boot.BoundTo(r.client) {
+		return ownership.ErrFenced
+	}
 	if err != nil {
 		return rpctypes.Error(err)
 	}
@@ -62,7 +65,7 @@ func (r *registrar) remove() error {
 		return ctx.Err()
 	}
 	if res == nil || !res.Succeeded || res.Header.GetClusterId() != r.boot.Cluster ||
-		res.Header.GetRevision() <= r.revision || len(res.Responses) != 2 || !r.boot.BoundTo(r.client) {
+		res.Header.GetRevision() <= r.revision || len(res.Responses) != 2 {
 		return ownership.ErrFenced
 	}
 	for _, op := range res.Responses {

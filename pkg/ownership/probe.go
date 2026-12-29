@@ -52,6 +52,15 @@ type probeRound struct {
 // Rotate and collect in a single etcd transaction. A lost response discards
 // that round. Only a new challenge can establish a new local time bound.
 func (r *probeRound) rotate(parent context.Context, n *boot) bool {
+	if !n.Valid() {
+		*r = probeRound{}
+		return false
+	}
+	if n.slot != "" && !n.sameTarget(n.client) {
+		n.lose()
+		*r = probeRound{}
+		return false
+	}
 	ctx, cancel := context.WithTimeout(parent, rpcLimit)
 	defer cancel()
 	scope := strings.TrimPrefix(n.prefix, "/pantheon/boots/")
@@ -66,8 +75,17 @@ func (r *probeRound) rotate(parent context.Context, n *boot) bool {
 	}
 	tx, err := n.client.Txn(ctx).If(clientv3.Compare(clientv3.LeaseValue(n.prefix+n.id), "=", n.lease)).
 		Then(ops...).Commit()
-	if err != nil || tx == nil || !tx.Succeeded || tx.Header.GetClusterId() != n.cluster ||
-		(n.slot != "" && !n.sameTarget(n.client)) || ctx.Err() != nil {
+	if n.slot != "" && !n.sameTarget(n.client) {
+		n.lose()
+		*r = probeRound{}
+		return false
+	}
+	if err != nil || tx == nil || !tx.Succeeded || ctx.Err() != nil {
+		*r = probeRound{}
+		return false
+	}
+	if tx.Header.GetClusterId() != n.cluster {
+		n.lose()
 		*r = probeRound{}
 		return false
 	}

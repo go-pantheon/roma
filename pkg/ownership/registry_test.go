@@ -6,6 +6,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -139,22 +140,24 @@ func TestParseRegistryEnv(t *testing.T) {
 }
 
 type mockEtcdState struct {
-	mu            sync.Mutex
-	rows          map[string]*mvccpb.KeyValue
-	leases        map[int64]bool
-	nextLease     int64
-	revision      int64
-	grants        int
-	writes        int
-	grantCluster  uint64
-	renewByMember map[string]map[int64]int
+	mu             sync.Mutex
+	rows           map[string]*mvccpb.KeyValue
+	leases         map[int64]bool
+	nextLease      int64
+	revision       int64
+	grants         int
+	writes         int
+	grantCluster   uint64
+	writesByMember map[string]int
+	renewByMember  map[string]map[int64]int
 }
 
 func newMockEtcdState() *mockEtcdState {
 	return &mockEtcdState{
-		rows:          make(map[string]*mvccpb.KeyValue),
-		leases:        make(map[int64]bool),
-		renewByMember: make(map[string]map[int64]int),
+		rows:           make(map[string]*mvccpb.KeyValue),
+		leases:         make(map[int64]bool),
+		writesByMember: make(map[string]int),
+		renewByMember:  make(map[string]map[int64]int),
 	}
 }
 
@@ -162,14 +165,17 @@ type mockEtcdMember struct {
 	pb.UnimplementedKVServer
 	pb.UnimplementedLeaseServer
 	pb.UnimplementedMaintenanceServer
+	pb.UnimplementedAuthServer
 
-	name       string
-	clusterID  uint64
-	hangStatus bool
-	state      *mockEtcdState
-	listener   *bufconn.Listener
-	server     *grpc.Server
-	stopOnce   sync.Once
+	name            string
+	clusterID       uint64
+	hangStatus      bool
+	hangAuth        bool
+	authHadDeadline atomic.Bool
+	state           *mockEtcdState
+	listener        *bufconn.Listener
+	server          *grpc.Server
+	stopOnce        sync.Once
 }
 
 func newMockEtcdMember(t *testing.T, name string, clusterID uint64, state *mockEtcdState) *mockEtcdMember {
@@ -184,9 +190,23 @@ func newMockEtcdMember(t *testing.T, name string, clusterID uint64, state *mockE
 	pb.RegisterKVServer(m.server, m)
 	pb.RegisterLeaseServer(m.server, m)
 	pb.RegisterMaintenanceServer(m.server, m)
+	pb.RegisterAuthServer(m.server, m)
 	go func() { _ = m.server.Serve(m.listener) }()
 	t.Cleanup(m.stop)
 	return m
+}
+
+func (m *mockEtcdMember) Authenticate(ctx context.Context, _ *pb.AuthenticateRequest) (*pb.AuthenticateResponse, error) {
+	if _, ok := ctx.Deadline(); ok {
+		m.authHadDeadline.Store(true)
+	}
+	if m.hangAuth {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	m.state.mu.Lock()
+	defer m.state.mu.Unlock()
+	return &pb.AuthenticateResponse{Header: m.headerLocked(), Token: "tok"}, nil
 }
 
 func (m *mockEtcdMember) stop() {
@@ -333,6 +353,7 @@ func (m *mockEtcdMember) Txn(_ context.Context, req *pb.TxnRequest) (*pb.TxnResp
 	}
 	if len(puts) > 0 {
 		m.state.writes++
+		m.state.writesByMember[m.name]++
 		m.state.revision++
 	}
 	for _, p := range puts {
@@ -507,15 +528,17 @@ func TestMultiEndpointPreflightAndFailover(t *testing.T) {
 		s.mu.Unlock()
 	})
 
-	t.Run("endpoint drift fences live boot", func(t *testing.T) {
+	t.Run("endpoint drift to unplanned same cluster zero writes and immediate fence", func(t *testing.T) {
 		t.Parallel()
 		s := newMockEtcdState()
 		m1 := newMockEtcdMember(t, "a", 42, s)
 		m2 := newMockEtcdMember(t, "b", 42, s)
+		m3 := newMockEtcdMember(t, "unplanned", 42, s)
 		cfg := RegistryConfig{Endpoints: []string{"10.0.0.1:2379", "10.0.0.2:2379"}, ClusterID: 42, HasClusterID: true}
 		client, cleanup, err := NewRegistryClientWithConfig(cfg, "", "", dialMembers(map[string]*mockEtcdMember{
 			"10.0.0.1:2379": m1,
 			"10.0.0.2:2379": m2,
+			"10.0.0.3:2379": m3,
 		}))
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, cleanup()) })
@@ -524,9 +547,44 @@ func TestMultiEndpointPreflightAndFailover(t *testing.T) {
 		require.NoError(t, err)
 		defer stop()
 
-		client.SetEndpoints("10.0.0.2:2379")
+		require.Eventually(t, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.writes >= 2
+		}, 2*time.Second, 20*time.Millisecond)
+
+		client.SetEndpoints("10.0.0.3:2379")
+		require.False(t, node.Valid())
+
+		time.Sleep(2300 * time.Millisecond)
+
 		_, err = node.Alive(t.Context(), node.BootID())
 		require.ErrorIs(t, err, ErrFenced)
 		require.ErrorIs(t, ReleaseBoot(node), ErrFenced)
+
+		s.mu.Lock()
+		require.Zero(t, s.writesByMember["unplanned"])
+		require.Empty(t, s.renewByMember["unplanned"])
+		s.mu.Unlock()
+	})
+
+	t.Run("auth hang bounded by dial timeout", func(t *testing.T) {
+		t.Parallel()
+		s := newMockEtcdState()
+		m1 := newMockEtcdMember(t, "a", 42, s)
+		m1.hangAuth = true
+		cfg := RegistryConfig{Endpoints: []string{"10.0.0.1:2379"}, ClusterID: 42, HasClusterID: true}
+
+		started := time.Now()
+		client, cleanup, err := NewRegistryClientWithConfig(cfg, "user", "pass", dialMembers(map[string]*mockEtcdMember{
+			"10.0.0.1:2379": m1,
+		}))
+		elapsed := time.Since(started)
+
+		require.Error(t, err)
+		require.Nil(t, client)
+		require.Nil(t, cleanup)
+		require.True(t, m1.authHadDeadline.Load())
+		require.Less(t, elapsed, 4500*time.Millisecond)
 	})
 }
