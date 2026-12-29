@@ -23,7 +23,7 @@ func TestDrainUnknownWithOwnershipLoss(t *testing.T) {
 			node := new(retirementNode)
 			failure := errors.Join(loss, fmt.Errorf("release: %w", ownership.ErrUnknown))
 			p := &retirementPlayer{id: 17, releaseErr: failure}
-			m, stop := NewManager(slog.Default(), node, nil, NewContext,
+			m, stop := NewManager(slog.Default(), node, NewContext,
 				func(context.Context, int64, bool) (Persistent, bool, error) { return p, false, nil })
 			_, err := m.worker(t.Context(), 17, nil, false)
 			require.NoError(t, err)
@@ -41,7 +41,7 @@ func TestDrainReportAcrossStopTimeout(t *testing.T) {
 		first := errors.New("release failed")
 		one, resumeOne := newIdlePlayer(t, retirementPlayer{id: 1, releaseErr: first})
 		two, resumeTwo := newIdlePlayer(t, retirementPlayer{id: 2, releaseErr: fmt.Errorf("release: %w", ownership.ErrUnknown)})
-		m, stop := NewManager(slog.Default(), new(retirementNode), nil, NewContext,
+		m, stop := NewManager(slog.Default(), new(retirementNode), NewContext,
 			func(_ context.Context, id int64, _ bool) (Persistent, bool, error) {
 				if id == 1 {
 					return one, false, nil
@@ -112,7 +112,7 @@ func TestDrainReportAbortedLoad(t *testing.T) {
 	for _, mode := range []string{"panic", "goexit", "ordinary"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
-			m, stop := NewManager(slog.Default(), new(retirementNode), nil, NewContext,
+			m, stop := NewManager(slog.Default(), new(retirementNode), NewContext,
 				func(context.Context, int64, bool) (Persistent, bool, error) {
 					switch mode {
 					case "panic":
@@ -144,7 +144,7 @@ func TestDrainReportAbortedLoad(t *testing.T) {
 
 func TestDrainReportWaitsForAdmissionSnapshot(t *testing.T) {
 	t.Parallel()
-	m, stop := NewManager(slog.Default(), new(retirementNode), nil, NewContext, nil)
+	m, stop := NewManager(slog.Default(), new(retirementNode), NewContext, nil)
 	m.admission.RLock()
 	m.shutdown()
 	report := m.DrainReport()
@@ -174,7 +174,7 @@ func TestDrainReportDuringErrorMatching(t *testing.T) {
 	t.Parallel()
 	failure := &blockingMatchError{entered: make(chan struct{}), resume: make(chan struct{})}
 	p := &retirementPlayer{id: 17, releaseErr: failure}
-	m, stop := NewManager(slog.Default(), new(retirementNode), nil, NewContext,
+	m, stop := NewManager(slog.Default(), new(retirementNode), NewContext,
 		func(context.Context, int64, bool) (Persistent, bool, error) { return p, false, nil })
 	resume := sync.OnceFunc(func() { close(failure.resume) })
 	defer resume()

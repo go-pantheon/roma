@@ -127,7 +127,7 @@ func newCmdHarness(t *testing.T, storage bson.M) (*core.Manager, *cmdPlayerRow, 
 
 	row := &cmdPlayerRow{raw: raw}
 	logger := slogDiscard()
-	mgr, stop := core.NewManager(logger, &cmdTestNode{}, userdomain.NewUserDomain(row), nil)
+	mgr, stop := core.NewManager(logger, &cmdTestNode{}, userdomain.NewUserDomain(row))
 	t.Cleanup(stop)
 
 	uc := biz.NewDevUseCase(mgr, logger)

@@ -209,7 +209,7 @@ func newHeroUpgradeEnv(t *testing.T, steakQty, pieceQty uint64) (*core.Manager, 
 		uid:  testHeroUID,
 		raw:  buildStoredHeroSnapshot(t, steakQty, pieceQty),
 	}
-	m, stop := core.NewManager(log, node, userdomain.NewUserDomain(store), nil)
+	m, stop := core.NewManager(log, node, userdomain.NewUserDomain(store))
 	t.Cleanup(stop)
 	uc := NewHeroUseCase(m, log, domain.NewHeroDomain(log), storagedo.NewStorageDomain(log))
 	return m, uc, store

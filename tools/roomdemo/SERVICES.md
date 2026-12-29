@@ -108,7 +108,7 @@ python3 roomdemo/run.py --service /path/to/service.json
 ./roomdemo/janus-registration roomdemo/gateway.example.json 192.0.2.8 42 etcd-a:2379 etcd-a:2379
 ```
 
-检查器使用与服务相同的配置校验逻辑。参数依次为只含 label、server 的 Bootstrap JSON、Pod IP、预期集群 ID 和 1–16 个互不重复的 etcd 地址（小写 DNS 名或单播 IP 加端口）。只检查注册配置格式和一致性，不读取凭证、不连接网络。示例地址和 42 仅供演示。
+检查器使用与服务相同的配置校验逻辑。解析器识别完整 Bootstrap 字段，请只传不含凭证的 label 和 server 节选，不要传完整配置。参数依次为只含 label、server 的 Bootstrap JSON、Pod IP、预期集群 ID 和 1–16 个互不重复的 etcd 地址（小写 DNS 名或单播 IP 加端口）。只检查注册配置格式和一致性，不会调用凭证服务或连接网络。示例地址和 42 仅供演示。
 
 部署时在现有 Janus 配置中设置 label、server 和 `etcd.endpoints`，设置 `PANTHEON_POD_IP` 和 `PANTHEON_GATE_CLUSTER_ID`（可信运维记录的十进制正整数）。六端口必须各不相同，WS 路径为 /ws。只有 IPv4 Pod 的健康监听可绑定 0.0.0.0，实际发布 Pod IP。节点名在整个集群中唯一，原槽和待清理记录继续生效。正常退出后仍由控制器处理待清理记录，请先确认控制器支持目标节点。
 

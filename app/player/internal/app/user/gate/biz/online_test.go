@@ -169,7 +169,7 @@ func TestOnlineReconnectOnlyCountsBoundSeconds(t *testing.T) {
 		node := new(loginNode)
 		row := &loginRow{version: 7, token: ownership.Token{Epoch: 1, BootID: node.BootID(), ActivationID: "online"}}
 		users := domain.NewUserDomain(row)
-		mgr, stop := core.NewManager(slog.Default(), node, users, nil)
+		mgr, stop := core.NewManager(slog.Default(), node, users)
 		defer stop()
 		uc := NewUserUseCase(mgr, users, storagedo.NewStorageDomain(slog.Default()), slog.Default())
 		ctx := xcontext.AppendToServerContext(t.Context(), xcontext.CtxStatus, "1", xcontext.CtxUID, "17", xcontext.CtxOID, "17", xcontext.CtxSID, "5")

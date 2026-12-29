@@ -73,7 +73,7 @@ func runUnlock(ctx context.Context, repo *memoryUserRepo, out io.Writer) error {
 
 func unlockGeneration(ctx context.Context, repo *memoryUserRepo, previous repoSnapshot, out io.Writer) (repoSnapshot, error) {
 	log := slog.Default()
-	mgr, _ := core.NewManager(log, repo.node, domain.NewUserDomain(repo), nil)
+	mgr, _ := core.NewManager(log, repo.node, domain.NewUserDomain(repo))
 	items := storage.NewStorageDomain(log)
 	var trace unlockTrace
 	mgr.RegisterEvent(core.EventStorageItemUpdated, trace.onItems)

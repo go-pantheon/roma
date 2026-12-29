@@ -66,7 +66,7 @@ type handoff func(context.Context, *core.Manager, *slowReleaseRepo, io.Writer) e
 func runHandoff(ctx context.Context, run handoff, out io.Writer) error {
 	node := newLocalNode(rand.Text())
 	repo := &slowReleaseRepo{newMemoryUserRepo(node, false), make(chan struct{})}
-	mgr, _ := core.NewManager(slog.Default(), node, domain.NewUserDomain(repo), nil)
+	mgr, _ := core.NewManager(slog.Default(), node, domain.NewUserDomain(repo))
 	err := run(ctx, mgr, repo, out)
 	if err = finishPlayer(ctx, mgr, err); err != nil {
 		return err

@@ -78,7 +78,7 @@ func TestUserAdminRouting(t *testing.T) {
 	defer profile.Init(profile.ServiceName(), profile.Profile(), profile.Color(), profile.Zone(), profile.Version(), profile.NodeName())
 	profile.Init("player", "dev", "blue", 0, "", "")
 	var loads atomic.Int32
-	m, stop := life.NewManager(slog.Default(), localNode{}, nil, life.NewContext, func(context.Context, int64, bool) (life.Persistent, bool, error) {
+	m, stop := life.NewManager(slog.Default(), localNode{}, life.NewContext, func(context.Context, int64, bool) (life.Persistent, bool, error) {
 		loads.Add(1)
 		return nil, false, &ownership.OwnedError{BootID: "remote"}
 	})

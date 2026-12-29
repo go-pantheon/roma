@@ -95,7 +95,7 @@ func TestWorkerStopDuringAcquire(t *testing.T) {
 	ctx := t.Context()
 	entered, gate := make(chan struct{}), make(chan struct{})
 	player := &retirementPlayer{id: 17}
-	m, cleanup := NewManager(slog.Default(), new(retirementNode), nil, NewContext,
+	m, cleanup := NewManager(slog.Default(), new(retirementNode), NewContext,
 		func(context.Context, int64, bool) (Persistent, bool, error) {
 			close(entered)
 			<-gate

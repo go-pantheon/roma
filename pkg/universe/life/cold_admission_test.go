@@ -34,7 +34,7 @@ type coldAdmission struct {
 func newColdAdmission(t *testing.T, loadFailure error) *coldAdmission {
 	t.Helper()
 	f := &coldAdmission{player: retirementPlayer{id: 17}}
-	m, stop := NewManager(slog.Default(), &f.node, nil, NewContext, func(ctx context.Context, id int64, create bool) (Persistent, bool, error) {
+	m, stop := NewManager(slog.Default(), &f.node, NewContext, func(ctx context.Context, id int64, create bool) (Persistent, bool, error) {
 		f.loads = append(f.loads, coldLoad{id, create, xcontext.GateReferer(ctx)})
 		if loadFailure != nil {
 			<-ctx.Done()

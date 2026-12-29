@@ -29,7 +29,7 @@ import (
 )
 
 func visitPlayer(ctx context.Context, repo *memoryUserRepo, send life.SendFunc, run func(*core.Manager, *life.Session) error) error {
-	mgr, _ := core.NewManager(slog.Default(), repo.node, domain.NewUserDomain(repo), nil)
+	mgr, _ := core.NewManager(slog.Default(), repo.node, domain.NewUserDomain(repo))
 	s, err := mgr.Connect(demoGateContext(ctx, "developer"), demoUID, core.NewResponser(send))
 	if err == nil {
 		err = run(mgr, s)

@@ -15,7 +15,7 @@ import (
 func TestOnlineSinceTracksContinuousBinding(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		m, stop := NewManager(slog.Default(), new(retirementNode), nil, NewContext, func(context.Context, int64, bool) (Persistent, bool, error) {
+		m, stop := NewManager(slog.Default(), new(retirementNode), NewContext, func(context.Context, int64, bool) (Persistent, bool, error) {
 			return &retirementPlayer{id: 17}, false, nil
 		})
 		defer func() { require.NoError(t, stop()) }()

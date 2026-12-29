@@ -78,7 +78,7 @@ func storageManager(t *testing.T, storage bson.M) (*core.Manager, *playerRow) {
 	raw, err := bson.Marshal(doc)
 	require.NoError(t, err)
 	row := &playerRow{raw: raw}
-	m, stop := core.NewManager(slog.Default(), &storageNode{}, userdomain.NewUserDomain(row), nil)
+	m, stop := core.NewManager(slog.Default(), &storageNode{}, userdomain.NewUserDomain(row))
 	t.Cleanup(stop)
 	return m, row
 }

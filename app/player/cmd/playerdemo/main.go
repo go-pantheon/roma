@@ -104,7 +104,7 @@ func serve(ctx context.Context, node *localNode, repo *memoryUserRepo, stdin io.
 		return fmt.Errorf("invalid listen address %q", addr)
 	}
 
-	mgr, _ := core.NewManager(logger, node, domain.NewUserDomain(repo), nil)
+	mgr, _ := core.NewManager(logger, node, domain.NewUserDomain(repo))
 	var stopOnce sync.Once
 	var stopErr error
 	stopManager := func() error {

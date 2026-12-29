@@ -14,7 +14,7 @@ func TestExecuteCancellationAtAdmission(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		p := &mixedColdPlayer{retirementPlayer: retirementPlayer{id: 17}}
-		m, cleanup := NewManager(slog.Default(), new(retirementNode), nil, NewContext,
+		m, cleanup := NewManager(slog.Default(), new(retirementNode), NewContext,
 			func(context.Context, int64, bool) (Persistent, bool, error) {
 				return p, false, nil
 			})

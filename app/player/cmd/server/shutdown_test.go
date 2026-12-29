@@ -76,7 +76,7 @@ func checkShutdown(t *testing.T, want error, retire bool) {
 	t.Helper()
 	node := new(shutdownNode)
 	store := &shutdownPlayer{failure: want}
-	manager, cleanup := life.NewManager(slog.Default(), node, nil, life.NewContext, func(context.Context, int64, bool) (life.Persistent, bool, error) { return store, false, nil })
+	manager, cleanup := life.NewManager(slog.Default(), node, life.NewContext, func(context.Context, int64, bool) (life.Persistent, bool, error) { return store, false, nil })
 	defer func() { require.ErrorIs(t, cleanup(), want) }()
 	ctx := xcontext.AppendToServerContext(t.Context(), xcontext.CtxStatus, "1", xcontext.CtxUID, "17", xcontext.CtxOID, "17", xcontext.CtxSID, "5")
 	session, err := manager.Connect(ctx, 17, nil)

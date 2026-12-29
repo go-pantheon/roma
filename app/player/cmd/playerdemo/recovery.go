@@ -30,7 +30,7 @@ func recoveryTimeline(ctx context.Context, split int) error {
 	var start time.Time
 	for visit := range 3 {
 		log := slog.Default()
-		mgr, _ := core.NewManager(log, repo.node, domain.NewUserDomain(repo), nil)
+		mgr, _ := core.NewManager(log, repo.node, domain.NewUserDomain(repo))
 		items := storage.NewStorageDomain(log)
 		before := repo.Snapshot()
 		eventCtx := ctx

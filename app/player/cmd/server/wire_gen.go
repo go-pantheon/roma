@@ -25,7 +25,7 @@ import (
 	service2 "github.com/go-pantheon/roma/app/player/internal/app/hero/gate/service"
 	domain4 "github.com/go-pantheon/roma/app/player/internal/app/plunder/gate/domain"
 	biz8 "github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/biz"
-	data5 "github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/data"
+	data4 "github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/data"
 	domain6 "github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/domain"
 	registry11 "github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/registry"
 	service11 "github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/service"
@@ -39,7 +39,7 @@ import (
 	registry5 "github.com/go-pantheon/roma/app/player/internal/app/system/gate/registry"
 	service4 "github.com/go-pantheon/roma/app/player/internal/app/system/gate/service"
 	biz6 "github.com/go-pantheon/roma/app/player/internal/app/user/admin/biz"
-	data4 "github.com/go-pantheon/roma/app/player/internal/app/user/admin/data"
+	data3 "github.com/go-pantheon/roma/app/player/internal/app/user/admin/data"
 	domain5 "github.com/go-pantheon/roma/app/player/internal/app/user/admin/domain"
 	registry8 "github.com/go-pantheon/roma/app/player/internal/app/user/admin/registry"
 	service8 "github.com/go-pantheon/roma/app/player/internal/app/user/admin/service"
@@ -48,7 +48,6 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
 	registry3 "github.com/go-pantheon/roma/app/player/internal/app/user/gate/registry"
 	service5 "github.com/go-pantheon/roma/app/player/internal/app/user/gate/service"
-	"github.com/go-pantheon/roma/app/player/internal/client"
 	"github.com/go-pantheon/roma/app/player/internal/conf"
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	"github.com/go-pantheon/roma/app/player/internal/data"
@@ -59,8 +58,6 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/server/registry"
 	service6 "github.com/go-pantheon/roma/gen/app/player/service"
 	"github.com/go-pantheon/roma/pkg/admission"
-	"github.com/go-pantheon/roma/pkg/client/broadcaster"
-	data3 "github.com/go-pantheon/roma/pkg/universe/data"
 	"log/slog"
 )
 
@@ -68,7 +65,7 @@ import (
 
 // initApp init kratos application.
 func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge, confRegistry *conf.Registry, confData *conf.Data, logger *slog.Logger, healthServer *health.Server) (*kratos.App, func(), error) {
-	clientv3Client, cleanup, err := server.NewEtcdClient(confRegistry)
+	client, cleanup, err := server.NewEtcdClient(confRegistry)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -98,7 +95,7 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 		cleanup()
 		return nil, nil, err
 	}
-	node, cleanup5, err := server.NewNode(clientv3Client, label, probe)
+	node, cleanup5, err := server.NewNode(client, label, probe)
 	if err != nil {
 		cleanup4()
 		cleanup3()
@@ -116,20 +113,7 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 		return nil, nil, err
 	}
 	userDomain := domain.NewUserDomain(userRepo)
-	gateRouteTable := broadcaster.NewGateRouteTable(universalClient)
-	discovery := client.NewDiscovery(clientv3Client)
-	conn, err := broadcaster.NewConn(logger, gateRouteTable, discovery)
-	if err != nil {
-		cleanup5()
-		cleanup4()
-		cleanup3()
-		cleanup2()
-		cleanup()
-		return nil, nil, err
-	}
-	publisher := broadcaster.NewPublisher(conn)
-	pushRepo := data3.NewPushRepo(publisher, logger)
-	manager, cleanup6 := core.NewManager(logger, node, userDomain, pushRepo)
+	manager, cleanup6 := core.NewManager(logger, node, userDomain)
 	httpFilter := filter.NewHttpFilter(manager)
 	servicelessUseCase := registry.NewServicelessUseCase()
 	devUseCase := biz.NewDevUseCase(manager, logger)
@@ -165,7 +149,7 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 	storageRegistrar := registry6.NewStorageRegistrar(storageServiceServer)
 	heroRegistrar := registry7.NewHeroRegistrar(heroServiceServer)
 	gateRegistrars := registry.NewGateRegistrars(userRegistrar, devRegistrar, systemRegistrar, storageRegistrar, heroRegistrar)
-	domainUserRepo := data4.NewUserMongoRepo(database, logger, db)
+	domainUserRepo := data3.NewUserMongoRepo(database, logger, db)
 	domainUserDomain := domain5.NewUserDomain(domainUserRepo, logger)
 	bizUserUseCase := biz6.NewUserUseCase(manager, domainUserDomain, logger)
 	userAdminServer := service8.NewUserAdmin(logger, bizUserUseCase)
@@ -175,7 +159,7 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 	gamedataRegistrar := registry9.NewGamedataRegistrar(gamedataAdmin)
 	storageAdminServer := service10.NewStorageAdmin()
 	registryStorageRegistrar := registry10.NewStorageRegistrar(storageAdminServer)
-	orderRepo, err := data5.NewOrderPgRepo(db, logger)
+	orderRepo, err := data4.NewOrderPgRepo(db, logger)
 	if err != nil {
 		cleanup6()
 		cleanup5()
@@ -194,7 +178,7 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 	httpServer := server.NewHTTPServer(confServer, logger, httpFilter, serviceRegistrars, gateRegistrars, adminRegistrars, gate)
 	grpcFilter := filter.NewGrpcFilter(manager)
 	grpcServer := server.NewGRPCServer(confServer, logger, grpcFilter, serviceRegistrars, adminRegistrars, node, gate)
-	registryRegistrar, cleanup7, err := admission.NewRegistrar(clientv3Client, gate, probe)
+	registryRegistrar, cleanup7, err := admission.NewRegistrar(client, gate, probe)
 	if err != nil {
 		cleanup6()
 		cleanup5()

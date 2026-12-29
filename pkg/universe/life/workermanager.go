@@ -12,14 +12,12 @@ import (
 	"github.com/go-pantheon/fabrica-util/xsync"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/universe/constants"
-	"github.com/go-pantheon/roma/pkg/universe/data"
 )
 
 type Manager struct {
 	*BuiltinEventFuncs
 	log          *slog.Logger
 	node         ownership.Node
-	pusher       *data.PushRepo
 	newContext   newContextFunc
 	newPersister newPersisterFunc
 	flightMu     sync.Mutex
@@ -45,8 +43,8 @@ type DrainReport struct {
 type newContextFunc func(context.Context, *Worker, Responsive) Context
 type newPersisterFunc func(context.Context, int64, bool) (Persistent, bool, error)
 
-func NewManager(logger *slog.Logger, node ownership.Node, pusher *data.PushRepo, newContext newContextFunc, newPersister newPersisterFunc) (*Manager, func() error) {
-	m := &Manager{BuiltinEventFuncs: newBuiltinEventFuncs(), log: logger, node: node, pusher: pusher, newContext: newContext, newPersister: newPersister,
+func NewManager(logger *slog.Logger, node ownership.Node, newContext newContextFunc, newPersister newPersisterFunc) (*Manager, func() error) {
+	m := &Manager{BuiltinEventFuncs: newBuiltinEventFuncs(), log: logger, node: node, newContext: newContext, newPersister: newPersister,
 		flights: make(map[int64]*workerFlight), workers: NewWorkerMap(), cold: make(chan struct{}, 64), closed: make(chan struct{}), done: make(chan struct{})}
 	// Arm before the first cold load can block the initial idle tick.
 	ownership.Progress(node)
@@ -429,5 +427,3 @@ func (m *Manager) Stop(ctx context.Context) error {
 		return ctx.Err()
 	}
 }
-
-func (m *Manager) Pusher() *data.PushRepo { return m.pusher }

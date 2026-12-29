@@ -37,7 +37,7 @@ func runOnlineDemo(ctx context.Context, out io.Writer) error {
 	midnight := time.Date(2026, 12, 29, 0, 0, 0, 0, time.Local)
 
 	users := domain.NewUserDomain(repo)
-	mgr, _ := core.NewManager(slog.Default(), repo.node, users, nil)
+	mgr, _ := core.NewManager(slog.Default(), repo.node, users)
 	uc := biz.NewUserUseCase(mgr, users, storage.NewStorageDomain(slog.Default()), slog.Default())
 	err := mgr.ExecuteEvent(developerContext(ctx), demoUID, func(c life.Context) error {
 		clock := timedEvent{c.(core.Context), midnight.Add(3 * time.Second)}
@@ -69,7 +69,7 @@ func runOnlineDemo(ctx context.Context, out io.Writer) error {
 	if err := checkRelease(repo.node, repoSnapshot{}, first); err != nil {
 		return err
 	}
-	reload, _ := core.NewManager(slog.Default(), repo.node, domain.NewUserDomain(repo), nil)
+	reload, _ := core.NewManager(slog.Default(), repo.node, domain.NewUserDomain(repo))
 	err = reload.ExecuteEvent(ctx, demoUID, func(c life.Context) error {
 		player := c.(core.Context)
 		if err := checkOnline(player); err != nil {

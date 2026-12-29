@@ -35,7 +35,7 @@ func loginRecovery(ctx context.Context, out io.Writer) error {
 	} {
 		log := slog.Default()
 		userDo := users.NewUserDomain(repo)
-		mgr, _ := core.NewManager(log, repo.node, userDo, nil)
+		mgr, _ := core.NewManager(log, repo.node, userDo)
 		inventory := items.NewStorageDomain(log)
 		storage.NewStorageUseCase(mgr, log, inventory, plunder.NewPlunderDomain(log))
 		login := biz.NewUserUseCase(mgr, userDo, inventory, log)

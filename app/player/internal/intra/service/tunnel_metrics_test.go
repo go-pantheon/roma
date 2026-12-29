@@ -82,7 +82,7 @@ func servePlayerSLI(t *testing.T, g *gateStore, rec *sli.Recorder, user msg.User
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	do := domain.NewUserDomain(userStore{g})
-	m, stop := core.NewManager(log, g, do, nil)
+	m, stop := core.NewManager(log, g, do)
 	t.Cleanup(stop)
 	if user == nil {
 		user = &loginServer{UserServiceServer: usersvc.NewUserService(log, biz.NewUserUseCase(m, do, storage.NewStorageDomain(log), log))}

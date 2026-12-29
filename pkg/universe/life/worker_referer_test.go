@@ -57,7 +57,7 @@ func sessionCtx(t *testing.T, status intrav1.OnlineStatus, uid int64, referer st
 func newRefererTestManager(t *testing.T) (*Manager, func()) {
 	t.Helper()
 	node := new(retirementNode)
-	m, cleanup := NewManager(slog.Default(), node, nil, NewContext, func(_ context.Context, id int64, _ bool) (Persistent, bool, error) {
+	m, cleanup := NewManager(slog.Default(), node, NewContext, func(_ context.Context, id int64, _ bool) (Persistent, bool, error) {
 		return &retirementPlayer{id: id}, false, nil
 	})
 	return m, func() {

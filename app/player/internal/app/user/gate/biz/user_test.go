@@ -74,7 +74,7 @@ func (r *loginRow) Release(_ context.Context, _ int64, token ownership.Token, ve
 func TestNewUserUseCaseRequiresStorage(t *testing.T) {
 	t.Parallel()
 	users := domain.NewUserDomain(new(loginRow))
-	mgr, stop := core.NewManager(slog.Default(), new(loginNode), users, nil)
+	mgr, stop := core.NewManager(slog.Default(), new(loginNode), users)
 	defer stop()
 
 	require.PanicsWithValue(t, "user: storageDo is required", func() {
@@ -118,7 +118,7 @@ func TestColdLoginBeforeFirstTick(t *testing.T) {
 				node := new(loginNode)
 				row := &loginRow{token: ownership.Token{Epoch: 1, BootID: node.BootID(), ActivationID: "active"}, ip: stored, version: 7}
 				users := domain.NewUserDomain(row)
-				mgr, stop := core.NewManager(slog.Default(), node, users, nil)
+				mgr, stop := core.NewManager(slog.Default(), node, users)
 				defer stop()
 				uc := NewUserUseCase(mgr, users, storagedo.NewStorageDomain(slog.Default()), slog.Default())
 				ctx := xcontext.AppendToServerContext(t.Context(), xcontext.CtxStatus, "1", xcontext.CtxUID, "17", xcontext.CtxOID, "17", xcontext.CtxSID, "5", xcontext.CtxClientIP, tc.ip)

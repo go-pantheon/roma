@@ -94,7 +94,7 @@ func runDrainDemo(ctx context.Context, out io.Writer) error {
 	p1 := &drainPlayer{id: drainUID1, boot: node.BootID(), entered: make(chan struct{}), allow: allowCh1, err: firstErr}
 	p2 := &drainPlayer{id: drainUID2, boot: node.BootID(), entered: make(chan struct{}), allow: allowCh2, err: unknownErr}
 
-	mgr, _ := life.NewManager(slog.Default(), node, nil, life.NewContext, func(_ context.Context, id int64, _ bool) (life.Persistent, bool, error) {
+	mgr, _ := life.NewManager(slog.Default(), node, life.NewContext, func(_ context.Context, id int64, _ bool) (life.Persistent, bool, error) {
 		switch id {
 		case drainUID1:
 			return p1, false, nil

@@ -97,7 +97,7 @@ func TestStopAfterTakeover(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		r := &pausedUser{started: make(chan struct{}), resume: make(chan struct{}), doc: committedPlayer(t)}
-		m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r), nil)
+		m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r))
 		defer stop()
 		var ran atomic.Int32
 		m.RegisterSecondTick(func(Context) error { ran.Add(1); return nil })
@@ -133,7 +133,7 @@ func TestPlayerCheckpointAndReload(t *testing.T) {
 	t.Parallel()
 	r := new(pausedUser)
 	ctx := gate(t.Context())
-	m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r), nil)
+	m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r))
 	defer stop()
 	m.RegisterOnCreatedEvent(func(c Context) error { c.User().SID = c.SID(); return nil })
 	s, err := m.Connect(ctx, 17, NewResponser(mockSendFunc))
@@ -161,7 +161,7 @@ func TestPlayerCheckpointAndReload(t *testing.T) {
 	require.NoError(t, m.Stop(t.Context()))
 	require.Equal(t, []int64{0, 1, 2}, r.writes)
 	require.Equal(t, []int64{3}, r.releases)
-	m2, stop2 := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r), nil)
+	m2, stop2 := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r))
 	defer stop2()
 	s3, err := m2.Connect(ctx, 17, NewResponser(mockSendFunc))
 	require.NoError(t, err)
@@ -182,7 +182,7 @@ func TestPlayerCheckpointAndReload(t *testing.T) {
 func TestPlayerUnknownFreezesQueue(t *testing.T) {
 	t.Parallel()
 	r := &pausedUser{failure: ownership.ErrUnknown, doc: committedPlayer(t)}
-	m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r), nil)
+	m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r))
 	defer stop()
 	s, err := m.Connect(gate(t.Context()), 17, NewResponser(mockSendFunc))
 	require.NoError(t, err)
@@ -199,7 +199,7 @@ func TestPlayerUnknownFreezesQueue(t *testing.T) {
 func TestPlayerConcurrentConnect(t *testing.T) {
 	t.Parallel()
 	r := new(pausedUser)
-	m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r), nil)
+	m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r))
 	defer stop()
 	var wg sync.WaitGroup
 	sessions := make([]*life.Session, 32)
@@ -222,7 +222,7 @@ func TestPlayerConcurrentConnect(t *testing.T) {
 
 func BenchmarkResidentPlayer(b *testing.B) {
 	r := new(pausedUser)
-	m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r), nil)
+	m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r))
 	defer stop()
 	s, err := m.Connect(gate(b.Context()), 17, NewResponser(mockSendFunc))
 	require.NoError(b, err)
@@ -240,7 +240,7 @@ func TestPlayerReconnectAndIdleUnload(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		r := new(pausedUser)
-		m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r), nil)
+		m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r))
 		defer stop()
 		connect := func() *life.Session {
 			s, err := m.Connect(gate(t.Context()), 17, NewResponser(mockSendFunc))
@@ -284,7 +284,7 @@ func TestPlayerReconnectAndIdleUnload(t *testing.T) {
 func TestPlayerReservationRequiresAuthorizedCreation(t *testing.T) {
 	t.Parallel()
 	r := &pausedUser{doc: bson.M{"id": int64(17), "version": int64(0), "sid": int64(0), "server_version": "", "modules": bson.M{}, "initializing": true}}
-	m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r), nil)
+	m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r))
 	defer stop()
 	var created atomic.Int32
 	m.RegisterOnCreatedEvent(func(Context) error { created.Add(1); return nil })
@@ -319,7 +319,7 @@ func TestPlayerRejectsInvalidInitialization(t *testing.T) {
 			doc := bson.M{"id": int64(17), "sid": int64(0), "server_version": "", "modules": bson.M{}}
 			maps.Copy(doc, state)
 			r := &pausedUser{doc: doc}
-			m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r), nil)
+			m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r))
 			defer stop()
 			var callback atomic.Bool
 			m.RegisterOnCreatedEvent(func(Context) error { callback.Store(true); return nil })
@@ -354,7 +354,7 @@ func TestRejectIncompletePlayer(t *testing.T) {
 	check := func(t *testing.T, doc bson.M) {
 		t.Helper()
 		r := &pausedUser{doc: doc}
-		m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r), nil)
+		m, stop := NewManager(slog.Default(), &r.node, domain.NewUserDomain(r))
 		defer stop()
 		var called atomic.Bool
 		m.RegisterOnLoadEvent(func(Context) error { called.Store(true); return nil })

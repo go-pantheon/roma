@@ -40,7 +40,7 @@ func runAdmin(ctx context.Context, out io.Writer) error {
 	defer cancel()
 	node := newLocalNode(rand.Text())
 	repo := newMemoryUserRepo(node, false)
-	mgr, _ := core.NewManager(slog.Default(), node, domain.NewUserDomain(repo), nil)
+	mgr, _ := core.NewManager(slog.Default(), node, domain.NewUserDomain(repo))
 	err := adminSession(ctx, mgr, node, out)
 	if err = finishPlayer(ctx, mgr, err); err != nil {
 		return err

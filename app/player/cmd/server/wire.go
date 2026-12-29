@@ -11,7 +11,6 @@ import (
 	"github.com/go-kratos/kratos/v3"
 	"github.com/go-pantheon/fabrica-net/http/health"
 	"github.com/go-pantheon/roma/app/player/internal/app"
-	"github.com/go-pantheon/roma/app/player/internal/client"
 	"github.com/go-pantheon/roma/app/player/internal/conf"
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	"github.com/go-pantheon/roma/app/player/internal/data"
@@ -22,5 +21,5 @@ import (
 
 // initApp init kratos application.
 func initApp(*conf.Server, *conf.Label, *conf.Recharge, *conf.Registry, *conf.Data, *slog.Logger, *health.Server) (*kratos.App, func(), error) {
-	panic(wire.Build(core.ProviderSet, intra.ProviderSet, data.ProviderSet, server.ProviderSet, client.ProviderSet, app.ProviderSet, server.NewNode, newApp))
+	panic(wire.Build(core.ProviderSet, intra.ProviderSet, data.ProviderSet, server.ProviderSet, app.ProviderSet, server.NewNode, newApp))
 }

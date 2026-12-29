@@ -54,7 +54,7 @@ func runOpenPack(ctx context.Context, out io.Writer) error {
 
 func newOpenPackRuntime(repo *memoryUserRepo, observe func([]int64)) (*core.Manager, *storage.StorageDomain, *storagebiz.StorageUseCase) {
 	log := slog.Default()
-	mgr, _ := core.NewManager(log, repo.node, userdom.NewUserDomain(repo), nil)
+	mgr, _ := core.NewManager(log, repo.node, userdom.NewUserDomain(repo))
 	storageDo := storage.NewStorageDomain(log)
 	if observe != nil {
 		storageDo.OnPackOpened(observe)

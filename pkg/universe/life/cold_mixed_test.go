@@ -60,7 +60,7 @@ func (tc mixedColdCase) run(t *testing.T) {
 	node := new(retirementNode)
 	p := &mixedColdPlayer{retirementPlayer: retirementPlayer{id: uid}}
 	var creates []bool
-	m, cleanup := NewManager(slog.Default(), node, nil, NewContext, func(ctx context.Context, id int64, create bool) (Persistent, bool, error) {
+	m, cleanup := NewManager(slog.Default(), node, NewContext, func(ctx context.Context, id int64, create bool) (Persistent, bool, error) {
 		creates = append(creates, create)
 		if id != uid || create != IsGateContext(ctx) || !create && !IsSvcContext(ctx) {
 			return nil, false, ownership.ErrEnvelope

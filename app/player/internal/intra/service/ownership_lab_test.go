@@ -131,7 +131,7 @@ func (l *playerLab) start(t *testing.T) *labPlayer {
 	require.NoError(t, err)
 	do := domain.NewUserDomain(repo)
 	log := slog.Default()
-	mgr, stop := core.NewManager(log, node, do, nil)
+	mgr, stop := core.NewManager(log, node, do)
 	t.Cleanup(stop)
 	user := usersvc.NewUserService(log, biz.NewUserUseCase(mgr, do, storage.NewStorageDomain(log), log))
 	return &labPlayer{node, mgr, servePlayer(t, mgr, user)}

@@ -47,7 +47,7 @@ import (
 func journeyRuntime(repo *memoryUserRepo) (*core.Manager, intra.TunnelServiceServer) {
 	log := slog.Default()
 	users := domain.NewUserDomain(repo)
-	mgr, _ := core.NewManager(log, repo.node, users, nil)
+	mgr, _ := core.NewManager(log, repo.node, users)
 	developer := dev.NewDevUseCase(mgr, log)
 	commands.NewShowTimeCommander(developer)
 	commands.NewChangeTimeCommander(developer)

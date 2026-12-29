@@ -94,7 +94,7 @@ func playerClient(t *testing.T, g *gateStore, opts ...grpc.ServerOption) (intra.
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	do := domain.NewUserDomain(userStore{g})
-	m, stop := core.NewManager(log, g, do, nil)
+	m, stop := core.NewManager(log, g, do)
 	t.Cleanup(stop)
 	login := &loginServer{UserServiceServer: usersvc.NewUserService(log, biz.NewUserUseCase(m, do, storage.NewStorageDomain(log), log))}
 	return servePlayer(t, m, login, opts...), login

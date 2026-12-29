@@ -26,7 +26,7 @@ func TestReconnectWithinGraceExcludesOfflineDuration(t *testing.T) {
 			version: 7,
 		}
 		users := domain.NewUserDomain(row)
-		mgr, stop := core.NewManager(slog.Default(), node, users, nil)
+		mgr, stop := core.NewManager(slog.Default(), node, users)
 		defer stop()
 
 		uc := NewUserUseCase(mgr, users, storagedo.NewStorageDomain(slog.Default()), slog.Default())

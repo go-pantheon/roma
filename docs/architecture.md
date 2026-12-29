@@ -64,3 +64,7 @@ Clear 先记下要通知的余额，再清空道具、礼包和恢复记录。�
 | Unknown | 端点 | 未取得可判定的回复，消息可能已发布 |
 
 部分缺少路由且已发布的端点都确认时调用仍成功。有拒绝或结果未知时调用失败，报告仍可用。不要因调用失败或报告丢失重发整批。即使全部确认也无法判断玩家是否收到消息。
+
+## Player 不依赖广播客户端
+
+Player 在绑定流上发送私有更新。启动时不再为未使用的发布路径建立 Broadcaster 连接，Redis 仍参与依赖检查。其他服务需要公开发布时使用 `pkg/client/broadcaster`。已移除旧 Go 类型 `PushRepo`、`WorkerBroadcaster` 和管理器的 `Pusher()`。调用 `life.NewManager` 时去掉原第三个参数，Player 内部 `core.NewManager` 去掉原第四个参数。存档和线上消息不变。

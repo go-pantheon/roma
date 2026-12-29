@@ -42,7 +42,7 @@ func runInventory(ctx context.Context, repo *memoryUserRepo, out io.Writer) erro
 	var prev repoSnapshot
 	var restored *msg.UserStorageProto
 	for range 2 {
-		mgr, _ := core.NewManager(slog.Default(), repo.node, domain.NewUserDomain(repo), nil)
+		mgr, _ := core.NewManager(slog.Default(), repo.node, domain.NewUserDomain(repo))
 		var err error
 		if !prev.exists {
 			err = editInventory(ctx, mgr, out)

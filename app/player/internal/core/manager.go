@@ -6,7 +6,6 @@ import (
 
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
 	"github.com/go-pantheon/roma/pkg/ownership"
-	"github.com/go-pantheon/roma/pkg/universe/data"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 )
 
@@ -14,12 +13,12 @@ type Manager struct {
 	*life.Manager
 }
 
-func NewManager(logger *slog.Logger, node ownership.Node, userDo *domain.UserDomain, pusher *data.PushRepo) (*Manager, func()) {
+func NewManager(logger *slog.Logger, node ownership.Node, userDo *domain.UserDomain) (*Manager, func()) {
 	newPersister := func(ctx context.Context, uid int64, allowBorn bool) (persister life.Persistent, born bool, err error) {
 		return newUserPersister(ctx, userDo, uid, allowBorn)
 	}
 
-	lifeMgr, stopFunc := life.NewManager(logger, node, pusher, newContext, newPersister)
+	lifeMgr, stopFunc := life.NewManager(logger, node, newContext, newPersister)
 
 	m := &Manager{
 		Manager: lifeMgr,

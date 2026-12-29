@@ -102,7 +102,7 @@ func newHeroUnlockEnv(t *testing.T, pieceQty uint64) (*core.Manager, *HeroUseCas
 		uid:  testHeroUID,
 		raw:  buildSnapshotWithHero2Pieces(t, pieceQty),
 	}
-	m, stop := core.NewManager(log, node, userdomain.NewUserDomain(store), nil)
+	m, stop := core.NewManager(log, node, userdomain.NewUserDomain(store))
 	t.Cleanup(stop)
 	heroDo := domain.NewHeroDomain(log)
 	uc := NewHeroUseCase(m, log, heroDo, storagedo.NewStorageDomain(log))

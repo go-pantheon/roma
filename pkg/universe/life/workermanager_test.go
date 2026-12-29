@@ -51,7 +51,7 @@ func TestStopAfterLastWorkerRemoved(t *testing.T) {
 			t.Parallel()
 			node := new(retirementNode)
 			p := &retirementPlayer{id: 17, saveErr: tc.save, releaseErr: tc.release}
-			m, cleanup := NewManager(slog.Default(), node, nil, NewContext, func(context.Context, int64, bool) (Persistent, bool, error) { return p, false, nil })
+			m, cleanup := NewManager(slog.Default(), node, NewContext, func(context.Context, int64, bool) (Persistent, bool, error) { return p, false, nil })
 			defer func() { require.ErrorIs(t, cleanup(), tc.want) }()
 			ctx := xcontext.AppendToServerContext(t.Context(), xcontext.CtxStatus, "1", xcontext.CtxUID, "17", xcontext.CtxOID, "17")
 			session, err := m.Connect(ctx, 17, nil)
@@ -90,7 +90,7 @@ func TestStopWithResidentWorker(t *testing.T) {
 			t.Parallel()
 			node := new(retirementNode)
 			p := &retirementPlayer{id: 17, releaseErr: tc.release}
-			m, cleanup := NewManager(slog.Default(), node, nil, NewContext, func(context.Context, int64, bool) (Persistent, bool, error) { return p, false, nil })
+			m, cleanup := NewManager(slog.Default(), node, NewContext, func(context.Context, int64, bool) (Persistent, bool, error) { return p, false, nil })
 			w, err := m.worker(t.Context(), 17, nil, false)
 			require.NoError(t, err)
 			require.ErrorIs(t, cleanup(), tc.want)
@@ -105,7 +105,7 @@ func TestStopAfterUnknownActivation(t *testing.T) {
 	t.Parallel()
 	node := new(retirementNode)
 	failure := fmt.Errorf("activation: %w", ownership.ErrUnknown)
-	m, cleanup := NewManager(slog.Default(), node, nil, NewContext, func(context.Context, int64, bool) (Persistent, bool, error) { return nil, false, failure })
+	m, cleanup := NewManager(slog.Default(), node, NewContext, func(context.Context, int64, bool) (Persistent, bool, error) { return nil, false, failure })
 	_, err := m.worker(t.Context(), 17, nil, true)
 	require.ErrorIs(t, err, failure)
 	require.False(t, node.Valid())
@@ -116,7 +116,7 @@ func TestStopKeepsFirstRetirementFailure(t *testing.T) {
 	t.Parallel()
 	node := new(retirementNode)
 	first, second := errors.New("first release"), errors.New("second release")
-	m, cleanup := NewManager(slog.Default(), node, nil, NewContext, func(_ context.Context, id int64, _ bool) (Persistent, bool, error) {
+	m, cleanup := NewManager(slog.Default(), node, NewContext, func(_ context.Context, id int64, _ bool) (Persistent, bool, error) {
 		failure := first
 		if id == 2 {
 			failure = second

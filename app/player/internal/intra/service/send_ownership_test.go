@@ -143,7 +143,7 @@ func newPlayerOwnershipTunnel(t *testing.T) (*TunnelService, *core.Manager) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	g := new(gateStore)
 	do := domain.NewUserDomain(userStore{g})
-	m, stop := core.NewManager(log, g, do, nil)
+	m, stop := core.NewManager(log, g, do)
 	t.Cleanup(stop)
 	m.RegisterOnCreatedEvent(func(ctx core.Context) error {
 		ctx.User().SID = ctx.SID()
