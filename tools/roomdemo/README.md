@@ -1,4 +1,4 @@
-# Go Pantheon R21 · 本地演示与开发服务客户端
+# Go Pantheon R22 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -7,7 +7,7 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r21-darwin-arm64.tar.gz
+tar -xzf roomdemo-r22-darwin-arm64.tar.gz
 python3 roomdemo/run.py --inventory
 python3 roomdemo/run.py --admin
 python3 roomdemo/run.py --broadcast
@@ -132,7 +132,9 @@ PY
 
 运行 `--player-idle`，约需 16 秒。这个模式在 `roma-player` 中运行真实玩家管理器和背包逻辑，使用包内数据表与内存仓。请保留 `catalog`。
 
-先在独立内存仓以开发身份执行一次离线发奖。释放写权时，80 毫秒期限的登录会超时，下一次登录在原期限内等到释放后读到 1 份奖励。保存或释放失败、结果未知时停止交接，不重放业务。随后换一个空仓演示空闲退场。
+先观察两名玩家退出。包内存储适配器让第一人释放失败，第二人的回复暂时延迟。等待超时时仍有 1 人未退出。第二人最终返回结果未知，排空完成后仍有 1 人未决，首个错误保持不变。排空完成只表示不再有退出任务，不能据此补写或断定数据已保存。
+
+随后在独立内存仓以开发身份执行一次离线发奖。释放写权时，80 毫秒期限的登录会超时，下一次登录在原期限内等到释放后读到 1 份奖励。保存或释放失败、结果未知时停止交接，不重放业务。随后换一个空仓演示空闲退场。
 
 1. 玩家 17 断开后在宽限期内重连，沿用第 1 代写权，获得 1 份道具后下线。
 2. 等待正常的 15 秒空闲宽限期结束。内存仓将第一次释放延迟半秒。一条等待 80 毫秒的连接应超时退出。下一条连接在原本的 2 秒内等到释放完成。
@@ -177,7 +179,7 @@ PY
 在包含同版 Roma、Janus 源码和各自固定的三个 Fabrica 子模块的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器会将 Roma 的 `gen/gamedata/json` 数据表复制到发行包中。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r21-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r22-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

@@ -30,8 +30,16 @@ type Manager struct {
 	stopOnce     sync.Once
 	closed       chan struct{}
 	done         chan struct{}
-	stopErrMu    sync.Mutex
-	stopErr      error
+	drainMu      sync.Mutex
+	report       DrainReport
+}
+
+// DrainReport counts player lifecycles from cold load through worker exit.
+type DrainReport struct {
+	First    error // First failure that required retirement.
+	Unknown  int   // Lifecycles ending with an unknown ownership outcome.
+	Pending  int   // Active loads and workers, excluding queued requests.
+	Complete bool  // Shutdown has finished waiting for admission and workers.
 }
 
 type newContextFunc func(context.Context, *Worker, Responsive) Context
@@ -286,10 +294,18 @@ func (m *Manager) loadCold(ctx context.Context, id int64, r Responsive, create b
 	if err := ctx.Err(); err != nil {
 		return nil, true, err
 	}
-	w, err := m.load(activate, id, r, create)
-	if errors.Is(err, ownership.ErrUnknown) {
-		m.retire(err)
-	}
+	m.drainMu.Lock()
+	m.report.Pending++
+	m.drainMu.Unlock()
+	// A published worker owns the decrement even if it exits before load returns.
+	var w *Worker
+	var err error
+	defer func() {
+		if w == nil {
+			m.finishLifecycle(err, false)
+		}
+	}()
+	w, err = m.load(activate, id, r, create)
 	return w, false, err
 }
 
@@ -352,14 +368,35 @@ func (m *Manager) accepting() bool {
 	}
 }
 
-// Record the first failure before retirement can trigger a snapshot without this worker.
-func (m *Manager) retire(err error) {
-	m.stopErrMu.Lock()
-	if m.stopErr == nil {
-		m.stopErr = err
+func (m *Manager) finishLifecycle(err error, activated bool) {
+	// Error matching can invoke arbitrary code. Keep it outside the report lock.
+	unknown := errors.Is(err, ownership.ErrUnknown)
+	retire := unknown || (activated && err != nil && !errors.Is(err, ownership.ErrFenced) && !errors.Is(err, ownership.ErrClosed))
+	m.drainMu.Lock()
+	m.report.Pending--
+	if unknown {
+		m.report.Unknown++
 	}
-	m.stopErrMu.Unlock()
-	m.node.Retire()
+	if retire && m.report.First == nil {
+		m.report.First = err
+	}
+	m.drainMu.Unlock()
+	if retire {
+		m.node.Retire()
+	}
+}
+
+// DrainReport returns a snapshot without waiting for shutdown.
+func (m *Manager) DrainReport() DrainReport {
+	m.drainMu.Lock()
+	defer m.drainMu.Unlock()
+	report := m.report
+	select {
+	case <-m.done:
+		report.Complete = true
+	default:
+	}
+	return report
 }
 
 func (m *Manager) shutdown() {
@@ -386,9 +423,7 @@ func (m *Manager) Stop(ctx context.Context) error {
 	m.shutdown()
 	select {
 	case <-m.done:
-		m.stopErrMu.Lock()
-		defer m.stopErrMu.Unlock()
-		return m.stopErr
+		return m.DrainReport().First
 	case <-ctx.Done():
 		m.node.Retire()
 		return ctx.Err()

@@ -42,6 +42,9 @@ func (r *slowReleaseRepo) Release(ctx context.Context, id int64, t ownership.Tok
 func runIdleReconnect(ctx context.Context, out io.Writer) error {
 	ctx, cancel := context.WithTimeout(ctx, reconnectWindow+10*time.Second)
 	defer cancel()
+	if err := runDrainDemo(ctx, out); err != nil {
+		return err
+	}
 	if err := runHandoff(ctx, offlineSession, out); err != nil {
 		return err
 	}

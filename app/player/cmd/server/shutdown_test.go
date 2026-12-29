@@ -131,6 +131,11 @@ func checkShutdown(t *testing.T, want error, retire bool) {
 		}
 		require.EqualValues(t, 1, store.saves.Load())
 		require.ErrorIs(t, err, want)
+		report := manager.DrainReport()
+		require.True(t, report.Complete)
+		require.Zero(t, report.Pending)
+		require.Zero(t, report.Unknown)
+		require.ErrorIs(t, report.First, want)
 	case <-time.After(6 * time.Second):
 		t.Fatal("shutdown timed out")
 	}

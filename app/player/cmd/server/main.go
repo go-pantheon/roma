@@ -61,7 +61,14 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 	drain := func() error {
 		stop, cancel := context.WithTimeout(context.Background(), constants.ManagerStopTimeout)
 		defer cancel()
-		return mgr.Stop(stop)
+		err := mgr.Stop(stop)
+		if err != nil {
+			report := mgr.DrainReport()
+			slog.Error("player drain failed", "complete", report.Complete,
+				"pending", report.Pending, "unknown", report.Unknown,
+				"first_failure", report.First != nil, "deadline_expired", stop.Err() != nil)
+		}
+		return err
 	}
 	var app *kratos.App
 	app = admission.NewApp(gate, rr, drain, []admission.Server{health, hs, gs},
