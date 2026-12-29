@@ -37,6 +37,7 @@ type proxy struct {
 	zeroFirst   bool
 	emptyTopic  string
 	reject      string
+	rejectReply string
 	batch       int
 	connections int
 	mu          sync.Mutex
@@ -142,7 +143,9 @@ func (p *proxy) respond(conn net.Conn, r *bufio.Reader, id int, args []string, d
 	op := strings.ToLower(args[0])
 	n := 1
 	if op == "publish" || drop {
+		p.mu.Lock()
 		n = p.batch
+		p.mu.Unlock()
 	}
 	batch := make([]command, n)
 	replies := make([]string, n)
@@ -178,12 +181,33 @@ func (p *proxy) respond(conn net.Conn, r *bufio.Reader, id int, args []string, d
 		if _, err := io.WriteString(conn, reply); err != nil {
 			return err
 		}
+		p.mu.Lock()
 		batch[i].reply = reply
+		p.mu.Unlock()
 		if drop {
 			break
 		}
 	}
 	return nil
+}
+
+func (p *proxy) setFault(batch int, drop string) {
+	p.mu.Lock()
+	p.batch = batch
+	p.drop = drop
+	p.mu.Unlock()
+}
+
+func (p *proxy) publishCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	count := 0
+	for _, cmd := range p.commands {
+		if len(cmd.args) > 0 && strings.EqualFold(cmd.args[0], "publish") {
+			count++
+		}
+	}
+	return count
 }
 
 func (p *proxy) execute(op string, args []string) (string, error) {
@@ -212,6 +236,9 @@ func (p *proxy) execute(op string, args []string) (string, error) {
 		return "", errors.New("PUBLISH 参数数量异常")
 	}
 	if args[1] == p.reject {
+		if p.rejectReply != "" {
+			return p.rejectReply, nil
+		}
 		return refused, nil
 	}
 	if args[1] == p.emptyTopic {

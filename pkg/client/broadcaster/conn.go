@@ -5,9 +5,7 @@ import (
 	"log/slog"
 
 	"github.com/go-kratos/kratos/contrib/otel/v3/tracing"
-	"github.com/go-kratos/kratos/v3/middleware/logging"
 	"github.com/go-kratos/kratos/v3/middleware/metadata"
-	"github.com/go-kratos/kratos/v3/middleware/recovery"
 	"github.com/go-kratos/kratos/v3/registry"
 	kgrpc "github.com/go-kratos/kratos/v3/transport/grpc"
 	"github.com/go-pantheon/fabrica-kit/metrics"
@@ -15,6 +13,7 @@ import (
 	"github.com/go-pantheon/fabrica-kit/router/conn"
 	"github.com/go-pantheon/fabrica-kit/router/routetable"
 	"github.com/go-pantheon/fabrica-kit/router/routetable/redis"
+	"github.com/go-pantheon/roma/pkg/broadcastlog"
 	goredis "github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
 )
@@ -35,7 +34,13 @@ func NewConn(logger *slog.Logger, _ *GateRouteTable, r registry.Discovery) (*Con
 		kgrpc.WithSubset(0),
 		kgrpc.WithNodeFilter(balancer.NewFilter()),
 		kgrpc.WithOptions(grpc.WithDisableRetry()),
-		kgrpc.WithMiddleware(recovery.Recovery(), metadata.Client(), tracing.Client(), metrics.Client(), logging.Client(logger)),
+		kgrpc.WithMiddleware(
+			broadcastlog.Recovery(logger, "client", "grpc"),
+			metadata.Client(),
+			tracing.Client(),
+			metrics.Client(),
+			broadcastlog.Request(logger, "client", "grpc"),
+		),
 	)
 	if err != nil {
 		return nil, err

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -36,10 +35,12 @@ func (n *demoNode) Alive(_ context.Context, id string) (bool, error) {
 }
 
 type endpoints struct {
-	web  string
-	rpc  push.PushServiceClient
-	gate *admission.Gate
-	node *demoNode
+	web      string
+	rpc      push.PushServiceClient
+	gate     *admission.Gate
+	node     *demoNode
+	httpLogs *logCapture
+	grpcLogs *logCapture
 }
 
 func announcementRequest() *push.BroadcastRequest {
@@ -95,9 +96,10 @@ func withPublishers(ctx context.Context, client redis.UniversalClient, allowed s
 	defer func() { err = errors.Join(err, routes.Stop(ctx)) }()
 	const addr = "127.0.0.1:0"
 	cfg := &conf.Server{Http: &conf.Server_HTTP{Addr: addr}, Grpc: &conf.Server_GRPC{Addr: addr}}
-	log := slog.New(slog.DiscardHandler)
-	web := server.NewHTTPServer(cfg, log, svc, gate, callers)
-	rpc := server.NewGRPCServer(cfg, log, svc, gate, callers)
+	httpLogs := newLogCapture()
+	grpcLogs := newLogCapture()
+	web := server.NewHTTPServer(cfg, httpLogs.logger(), svc, gate, callers)
+	rpc := server.NewGRPCServer(cfg, grpcLogs.logger(), svc, gate, callers)
 	webAddr, err := web.Endpoint()
 	if err != nil {
 		return err
@@ -120,8 +122,10 @@ func withPublishers(ctx context.Context, client redis.UniversalClient, allowed s
 	if !gate.Ready() {
 		return errors.New("广播服务未就绪")
 	}
-	return run(endpoints{webAddr.String(), push.NewPushServiceClient(cc), gate, node})
+	return run(endpoints{webAddr.String(), push.NewPushServiceClient(cc), gate, node, httpLogs, grpcLogs})
 }
+
+var boundaryForbiddenMarkers = []string{"公开公告：活动开始", "192.0.2.9", "simulated Redis outage"}
 
 func boundary(ctx context.Context, out io.Writer) error {
 	const topic = "gate.broadcast.message"
@@ -131,13 +135,22 @@ func boundary(ctx context.Context, out io.Writer) error {
 	p := &proxy{batch: 1, inbox: map[string]chan string{topic: events}, replies: replies}
 	err := p.exchange(ctx, func(client redis.UniversalClient) error {
 		if err := withPublishers(ctx, client, "192.0.2.9", func(e endpoints) error {
-			return errors.Join(e.post(ctx, http.StatusForbidden), e.call(ctx, codes.PermissionDenied))
+			return errors.Join(
+				e.post(ctx, http.StatusForbidden),
+				e.call(ctx, codes.PermissionDenied),
+				e.httpLogs.expect(nil, boundaryForbiddenMarkers),
+				e.grpcLogs.expect(nil, boundaryForbiddenMarkers),
+			)
 		}); err != nil {
 			return err
 		}
 		if err := withPublishers(ctx, client, "127.0.0.1", func(e endpoints) error {
 			e.node.Retire()
-			return e.reject(ctx)
+			return errors.Join(
+				e.reject(ctx),
+				e.httpLogs.expect(nil, boundaryForbiddenMarkers),
+				e.grpcLogs.expect(nil, boundaryForbiddenMarkers),
+			)
 		}); err != nil {
 			return err
 		}
@@ -165,6 +178,12 @@ func (e endpoints) exerciseDrain(ctx context.Context, client redis.UniversalClie
 	if err := e.reject(ctx); err != nil {
 		return err
 	}
+	if err := errors.Join(
+		e.httpLogs.expect(nil, boundaryForbiddenMarkers),
+		e.grpcLogs.expect(nil, boundaryForbiddenMarkers),
+	); err != nil {
+		return err
+	}
 	e.gate.Refresh(ctx, server.NewDependencies(client))
 	if err := e.post(ctx, http.StatusOK); err != nil {
 		return err
@@ -173,6 +192,10 @@ func (e endpoints) exerciseDrain(ctx context.Context, client redis.UniversalClie
 		return errors.New("HTTP 发布次数异常")
 	}
 	<-events
+	wantHTTP := []wantLog{{role: "server", transport: "http", operation: "Broadcast", result: "ok"}}
+	if err := e.httpLogs.expect(wantHTTP, boundaryForbiddenMarkers); err != nil {
+		return err
+	}
 	done := make(chan error, 1)
 	go func() { done <- e.call(ctx, codes.OK) }()
 	select {
@@ -194,5 +217,9 @@ func (e endpoints) exerciseDrain(ctx context.Context, client redis.UniversalClie
 	if e.gate.Status().State != "drained" {
 		return errors.New("广播服务未排空")
 	}
-	return nil
+	wantGRPC := []wantLog{{role: "server", transport: "grpc", operation: "Broadcast", result: "ok"}}
+	return errors.Join(
+		e.httpLogs.expect(wantHTTP, boundaryForbiddenMarkers),
+		e.grpcLogs.expect(wantGRPC, boundaryForbiddenMarkers),
+	)
 }

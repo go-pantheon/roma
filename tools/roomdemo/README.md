@@ -1,4 +1,4 @@
-# Go Pantheon R38 · 本地演示与开发服务客户端
+# Go Pantheon R39 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -9,7 +9,7 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r38-darwin-arm64.tar.gz
+tar -xzf roomdemo-r39-darwin-arm64.tar.gz
 ./roomdemo/lares-notice
 python3 roomdemo/run.py --inventory
 python3 roomdemo/run.py --admin
@@ -186,15 +186,15 @@ PY
 | 只收到第一个回复就断开 | 1 | 1 | 0 | 2 |
 | 首条回复为零订阅，随后断开 | 1 | 1 | 0 | 2 |
 
-全部无路由时不发布。部分失败和回复未知时不会整批重发。随后程序在临时回环端口启动正式 HTTP 和 gRPC 入口。名单外的直连地址即使带上伪造的转发头，也无法发布。失权或依赖不可用时两个入口均拒绝新请求。恢复依赖后 HTTP 广播成功一次。再让一条 gRPC 广播等待模拟 Redis 回复，进入排空后两个入口都不再接单，释放回复只确认一次。这里用本地节点模拟注册有效性，不连接 etcd。最后演示单推和全服广播。
+全部无路由时不发布。部分失败和回复未知时不会整批重发。随后程序在临时回环端口启动正式 HTTP 和 gRPC 入口。名单外的直连地址即使带上伪造的转发头，也无法发布。失权或依赖不可用时两个入口均拒绝新请求。恢复依赖后 HTTP 广播成功一次。再让一条 gRPC 广播等待模拟 Redis 回复，进入排空后两个入口都不再接单，释放回复只确认一次。同时程序捕获双端服务日志并核对常规与异常路径均不透传敏感请求内容，正常模式下直接输出“广播日志脱敏核对通过”。这里用本地节点模拟注册有效性，不连接 etcd。最后演示单推和全服广播。
 
 同一个客户端先查到空地址，再把目录从 A 切到 B，单推会跟随切换。C 明确拒绝，Z 回复零订阅。最后分别丢弃一次单推和一次全服广播的回复，程序会显示结果未知，并核对各次只发出一条发布命令。看到“完成 · 公开多播 · 部分失败未重发”且退出码为 0 表示全部场景符合预期。
 
-确认只表示 Redis 回复了发布结果，订阅数可以为 0。演示没有接入 Janus 订阅、真实 Redis 集群或玩家私密下行。慢消费者暂停读取与 Redis 延迟回复也是两种不同的情况。独立 Janus Push 在服务端返回不支持，玩家绑定流仍可使用。
+确认只表示 Redis 回复了发布结果，订阅数可以为 0。演示没有接入 Janus 订阅、真实 Redis 集群或玩家私密下行。慢消费者暂停读取与 Redis 延迟回复也是两种不同的情况。独立 Janus Push 在服务端返回不支持，玩家绑定流仍可使用。包内 `--broadcast` 仅覆盖 HTTP 与 gRPC 服务端请求日志脱敏核对；内部 gRPC 客户端 `NewConn` 日志脱敏由 Go 测试单独验证；框架监听/发现日志与 OTel 追踪日志不在本项声明范围内。
 
 #### 调用已部署的 Broadcaster
 
-`--broadcast` 只演示本机发布，不连接已部署的服务。以下接口供受信集群内部发布公开消息。HTTP 与 gRPC 各自注册同一套 PushService，入口中间件负责异常恢复、元数据、追踪、指标和日志。两端都依赖网络隔离和上游身份及权限检查。调用前确认部署地址、允许的消息类型与接收范围，不能直接向玩家开放。私密下行请走玩家绑定流。
+`--broadcast` 只演示本机发布，不连接已部署的服务。以下接口供受信集群内部发布公开消息。HTTP 与 gRPC 各自注册同一套 PushService，入口中间件负责异常恢复、元数据、追踪、指标和日志。两端都依赖网络隔离和上游身份及权限检查。广播 HTTP/gRPC 服务端及内部 gRPC 客户端的请求与异常恢复日志仅记录固定摘要字段（`role`、`transport`、`operation`、`result`、`duration`），不透传收件人、请求载荷、错误原文、reason、panic 值或堆栈；框架监听/发现日志和 OTel 追踪不在该脱敏声明内，既有回执语义、错误链、尾部报告与排空行为不变。调用前确认部署地址、允许的消息类型与接收范围，不能直接向玩家开放。私密下行请走玩家绑定流。
 
 正式服务启用前须同步更新配置。新版本使用 `roma.broadcaster.service`，节点名以 `broadcaster-` 开头且全局唯一。使用单个受信 etcd 地址、Redis 和主服务同样的控制目录与槽位清理流程。健康端口为 8000，HTTP 为 8100，gRPC 为 9100。旧端口配置需迁移。使用模板时设置 `PANTHEON_NODE`、`PANTHEON_POD_IP`（业务 IPv4）、`PANTHEON_REDIS_ADDR`、`PANTHEON_ETCD_ENDPOINT` 及对应凭据。为进程提供独占的控制目录 `/run/pantheon/control`。
 
@@ -315,7 +315,7 @@ python3 "$trial/roomdemo/run.py" --player
 在包含同版 Roma、Janus、Lares 源码和各自固定的三个 Fabrica 子模块的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus` 和 `lares`（可通过 `--janus`、`--lares` 指定），并将 Roma 的 `gen/gamedata/json` 数据表复制到发行包中。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r38-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r39-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。
