@@ -66,7 +66,11 @@ func TestCollectionIdentity(t *testing.T) {
 func (store *registryStore) start(t *testing.T, role string) (*registrar, *registry.ServiceInstance) {
 	t.Helper()
 	name := "roma." + role + ".service"
-	node, stop, err := ownership.StartForSlot(store.client, "DEV", name, "local", role)
+	slot := role
+	if role == "broadcaster" {
+		slot = "broadcaster-0"
+	}
+	node, stop, err := ownership.StartForSlot(store.client, "DEV", name, "local", slot)
 	require.NoError(t, err)
 	t.Cleanup(stop)
 	r := newRegistrar(store.client, New(node), func(context.Context) error { return nil })
@@ -82,7 +86,7 @@ func (store *registryStore) start(t *testing.T, role string) (*registrar, *regis
 	s := &registry.ServiceInstance{
 		ID: node.BootID(), Name: name, Version: "v0.0.1",
 		Metadata: map[string]string{"svc": name, "ver": "v0.0.1", "profile": "DEV", "color": "local",
-			"node": role, "pantheon.boot": node.BootID()},
+			"node": slot, "pantheon.boot": node.BootID()},
 		Endpoints: []string{"http://10.42.0.2:8000", "http://10.42.0.2:8100", "grpc://10.42.0.2:9100"},
 	}
 	if role == "room" {
@@ -112,7 +116,7 @@ func TestSlotPreflight(t *testing.T) {
 
 func TestRegistrarLifecycle(t *testing.T) {
 	t.Parallel()
-	for _, role := range []string{"player", "room"} {
+	for _, role := range []string{"player", "room", "broadcaster"} {
 		t.Run(role, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
@@ -128,7 +132,8 @@ func TestRegistrarLifecycle(t *testing.T) {
 				raw, err := json.Marshal(s)
 				require.NoError(t, err)
 				key := "/microservices/" + s.Name + "/" + s.ID
-				slot, pending := "/pantheon-local/slots/"+role, "/pantheon-local/pending/"+role
+				node := s.Metadata["node"]
+				slot, pending := "/pantheon-local/slots/"+node, "/pantheon-local/pending/"+node
 				var boot, reg *mvccpb.KeyValue
 				store.locked(func() {
 					boot = store.rows["/pantheon/boots/DEV/"+s.Name+"/local/"+s.ID]
@@ -181,7 +186,7 @@ func TestRegistrarLifecycle(t *testing.T) {
 				require.Equal(t, 1, store.removals)
 				require.Equal(t, s.ID, string(store.rows[pending].Value))
 				require.Equal(t, reg.ModRevision, store.rows[pending].ModRevision)
-				_, _, err = ownership.StartForSlot(store.client, "DEV", s.Name, "local", role)
+				_, _, err = ownership.StartForSlot(store.client, "DEV", s.Name, "local", node)
 				require.ErrorIs(t, err, ownership.ErrFenced)
 			})
 		})
@@ -414,5 +419,25 @@ func TestRegistrationCloseWithoutDeregister(t *testing.T) {
 		require.Contains(t, store.rows, "/microservices/"+s.Name+"/"+s.ID)
 		require.Contains(t, store.rows, "/pantheon-local/slots/player")
 		require.Equal(t, s.ID, string(store.rows["/pantheon-local/pending/player"].Value))
+	})
+}
+
+func TestBroadcasterInstance(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		store := newRegistryStore(t)
+		_, s := store.start(t, "broadcaster")
+		require.True(t, validInstance(s, s.ID))
+		s.Name, s.Metadata["svc"] = "roma.broadcaster.service.extra", "roma.broadcaster.service.extra"
+		require.False(t, validInstance(s, s.ID))
+		s.Name, s.Metadata["svc"] = "roma.broadcaster.service", "roma.broadcaster.service"
+		s.Metadata["pantheon.shard"] = "0"
+		require.False(t, validInstance(s, s.ID))
+		for _, key := range []string{"profile", "color", "node"} {
+			value := s.Metadata[key]
+			delete(s.Metadata, key)
+			require.False(t, validInstance(s, s.ID))
+			s.Metadata[key] = value
+		}
 	})
 }

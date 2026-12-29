@@ -126,6 +126,8 @@ func validInstance(s *registry.ServiceInstance, id string) bool {
 	switch s.Name {
 	case "roma.player.service":
 		return len(md) == 6
+	case "roma.broadcaster.service":
+		return len(md) == 6 && md["profile"] != "" && md["color"] != "" && md["node"] != ""
 	case "roma.room.service":
 		index, e1 := strconv.ParseUint(md["pantheon.shard"], 10, 31)
 		count, e2 := strconv.ParseUint(md["pantheon.shards"], 10, 31)

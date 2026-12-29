@@ -1,4 +1,4 @@
-# Go Pantheon R34 · 本地演示与开发服务客户端
+# Go Pantheon R35 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -9,7 +9,7 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r34-darwin-arm64.tar.gz
+tar -xzf roomdemo-r35-darwin-arm64.tar.gz
 python3 roomdemo/run.py --inventory
 python3 roomdemo/run.py --admin
 python3 roomdemo/run.py --broadcast
@@ -104,7 +104,7 @@ PY
 | 只收到第一个回复就断开 | 1 | 1 | 0 | 2 |
 | 首条回复为零订阅，随后断开 | 1 | 1 | 0 | 2 |
 
-全部无路由时不发布。部分失败和回复未知时不会整批重发。随后演示单推和全服广播。
+全部无路由时不发布。部分失败和回复未知时不会整批重发。随后程序在临时回环端口启动正式 HTTP 和 gRPC 入口。名单外的直连地址即使带上伪造的转发头，也无法发布。失权或依赖不可用时两个入口均拒绝新请求。恢复依赖后 HTTP 广播成功一次。再让一条 gRPC 广播等待模拟 Redis 回复，进入排空后两个入口都不再接单，释放回复只确认一次。这里用本地节点模拟注册有效性，不连接 etcd。最后演示单推和全服广播。
 
 同一个客户端先查到空地址，再把目录从 A 切到 B，单推会跟随切换。C 明确拒绝，Z 回复零订阅。最后分别丢弃一次单推和一次全服广播的回复，程序会显示结果未知，并核对各次只发出一条发布命令。看到“完成 · 公开多播 · 部分失败未重发”且退出码为 0 表示全部场景符合预期。
 
@@ -113,6 +113,12 @@ PY
 #### 调用已部署的 Broadcaster
 
 `--broadcast` 只演示本机发布，不连接已部署的服务。以下接口供受信集群内部发布公开消息。HTTP 与 gRPC 各自注册同一套 PushService，入口中间件负责异常恢复、元数据、追踪、指标和日志。两端都依赖网络隔离和上游身份及权限检查。调用前确认部署地址、允许的消息类型与接收范围，不能直接向玩家开放。私密下行请走玩家绑定流。
+
+正式服务启用前须同步更新配置。新版本使用 `roma.broadcaster.service`，节点名以 `broadcaster-` 开头且全局唯一。使用单个受信 etcd 地址、Redis 和主服务同样的控制目录与槽位清理流程。健康端口为 8000，HTTP 为 8100，gRPC 为 9100。旧端口配置需迁移。使用模板时设置 `PANTHEON_NODE`、`PANTHEON_POD_IP`（业务 IPv4）、`PANTHEON_REDIS_ADDR`、`PANTHEON_ETCD_ENDPOINT` 及对应凭据。为进程提供独占的控制目录 `/run/pantheon/control`。
+
+设置 `PANTHEON_BROADCAST_CALLERS` 为逗号分隔、无空格、互不重复的直连 IP，例如 `192.0.2.10,192.0.2.11`。缺失或格式不合法会阻止启动。该限制只检查实际网络对端，不能区分同一代理或 NAT 后的多个调用者，代理必须在转发前完成授权。名单外的 HTTP 调用收到 403，gRPC 收到 PermissionDenied。
+
+独立健康端口的 `/readyz` 需要注册和 Redis 均健康。先运行服务程序的 `-drain-status` 查看本代 ID，再以 `-drain <ID>` 停止接单，确认排空后停止进程。停机时最多等 30 秒让在途发布取得结果。超时、注销失败或失权都不能视为正常退出。不得因结果未知重发。
 
 | gRPC 方法 | HTTP JSON | 调用要求 |
 | --- | --- | --- |
@@ -227,7 +233,7 @@ python3 "$trial/roomdemo/run.py" --player
 在包含同版 Roma、Janus 源码和各自固定的三个 Fabrica 子模块的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器会将 Roma 的 `gen/gamedata/json` 数据表复制到发行包中。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r34-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r35-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

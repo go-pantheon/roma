@@ -66,6 +66,8 @@ func TestBroadcastDemo(t *testing.T) {
 	require.NoError(t, run(t.Context(), nil, &out))
 	require.Contains(t, out.String(), "明确拒绝")
 	require.Contains(t, out.String(), "未知")
+	require.Contains(t, out.String(), "HTTP 与 gRPC 均拒绝非白名单来源和失权请求")
+	require.Contains(t, out.String(), "排空期间拒绝新发布，在途广播确认 1 次")
 	require.Contains(t, out.String(), "单推从 A 切到 B")
 	require.Contains(t, out.String(), "单推和全服广播各只发布一次")
 	require.True(t, bytes.HasSuffix(out.Bytes(), []byte("\nBROADCAST OK\n")))

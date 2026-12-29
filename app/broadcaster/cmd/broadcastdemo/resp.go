@@ -42,6 +42,7 @@ type proxy struct {
 	mu          sync.Mutex
 	drop        string
 	commands    []*command
+	replies     <-chan struct{}
 }
 
 func (p *proxy) exchange(ctx context.Context, call func(redis.UniversalClient) error) error {
@@ -218,6 +219,13 @@ func (p *proxy) execute(op string, args []string) (string, error) {
 	}
 	select {
 	case p.inbox[args[1]] <- args[2]:
+		if p.replies != nil {
+			select {
+			case <-p.replies:
+			case <-time.After(2 * time.Second):
+				return "", errors.New("等待发布回执超时")
+			}
+		}
 		return accepted, nil
 	default:
 		return "", fmt.Errorf("本地队列不存在或已满 %q", args[1])

@@ -16,6 +16,7 @@ import (
 	"github.com/go-pantheon/roma/app/broadcaster/internal/core"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/data"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/server"
+	"github.com/go-pantheon/roma/pkg/admission"
 	"log/slog"
 )
 
@@ -23,25 +24,55 @@ import (
 
 // initApp init kratos application.
 func initApp(srv *conf.Server, label *conf.Label, registry *conf.Registry, dataConf *conf.Data, logger *slog.Logger, health2 *health.Server) (*kratos.App, func(), error) {
-	universalClient, cleanup, err := data.NewRedisClient(dataConf)
+	callers, err := server.NewCallers()
 	if err != nil {
 		return nil, nil, err
 	}
-	pubSubManager := data.NewPubSubManager(universalClient, logger)
-	routeTableManager, cleanup2 := core.NewRouteTableManager(universalClient)
-	pubDomain := domain.NewPubDomain(pubSubManager, routeTableManager, logger)
-	broadcasterUsecase := biz.NewBroadcasterUsecase(pubDomain, logger)
-	broadcasterService := service.NewBroadcasterService(broadcasterUsecase, logger)
-	httpServer := server.NewHTTPServer(srv, logger, broadcasterService)
-	grpcServer := server.NewGRPCServer(srv, logger, broadcasterService)
-	registrar, err := server.NewRegistrar(registry)
+	client, cleanup, err := server.NewEtcdClient(registry)
+	if err != nil {
+		return nil, nil, err
+	}
+	universalClient, cleanup2, err := data.NewRedisClient(dataConf)
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	probe := server.NewDependencies(universalClient)
+	node, cleanup3, err := server.NewNode(callers, client, label, probe)
 	if err != nil {
 		cleanup2()
 		cleanup()
 		return nil, nil, err
 	}
-	app := newApp(httpServer, grpcServer, health2, label, registrar)
+	pubSubManager := data.NewPubSubManager(universalClient, logger)
+	routeTableManager, cleanup4 := core.NewRouteTableManager(universalClient)
+	pubDomain := domain.NewPubDomain(pubSubManager, routeTableManager, logger)
+	broadcasterUsecase := biz.NewBroadcasterUsecase(pubDomain, logger)
+	broadcasterService := service.NewBroadcasterService(broadcasterUsecase, logger)
+	gate := admission.New(node)
+	httpServer := server.NewHTTPServer(srv, logger, broadcasterService, gate, callers)
+	grpcServer := server.NewGRPCServer(srv, logger, broadcasterService, gate, callers)
+	registrar, cleanup5, err := admission.NewRegistrar(client, gate, probe)
+	if err != nil {
+		cleanup4()
+		cleanup3()
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
+	app, err := newApp(node, httpServer, grpcServer, health2, label, registrar, gate)
+	if err != nil {
+		cleanup5()
+		cleanup4()
+		cleanup3()
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
 	return app, func() {
+		cleanup5()
+		cleanup4()
+		cleanup3()
 		cleanup2()
 		cleanup()
 	}, nil

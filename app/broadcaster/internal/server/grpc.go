@@ -14,13 +14,15 @@ import (
 	"github.com/go-pantheon/roma/app/broadcaster/internal/app/broadcaster/service"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/conf"
 	v1 "github.com/go-pantheon/roma/gen/api/server/broadcaster/service/push/v1"
+	"github.com/go-pantheon/roma/pkg/admission"
 	grpcgo "google.golang.org/grpc"
 )
 
-func NewGRPCServer(c *conf.Server, logger *slog.Logger, svc *service.BroadcasterService) *grpc.Server {
+func NewGRPCServer(c *conf.Server, logger *slog.Logger, svc *service.BroadcasterService, gate *admission.Gate, callers *Callers) *grpc.Server {
 	var opts = []grpc.ServerOption{
 		grpc.Middleware(
 			middleware.Chain(
+				callers.unary, gate.Unary,
 				recovery.Recovery(recovery.WithLogger(logger)),
 				metadata.Server(),
 				tracing.Server(),

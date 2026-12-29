@@ -86,6 +86,8 @@ def check(package):
         for _ in range(2):
             result = invoke(*launcher, "--broadcast")
             if (result.returncode or
+                    "HTTP 与 gRPC 均拒绝非白名单来源和失权请求" not in result.stdout or
+                    "排空期间拒绝新发布，在途广播确认 1 次" not in result.stdout or
                     "单推从 A 切到 B" not in result.stdout or
                     "单推和全服广播各只发布一次，结果未知" not in result.stdout or
                     "无路由 5 人，未发布" not in result.stdout or

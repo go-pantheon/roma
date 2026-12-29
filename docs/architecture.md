@@ -46,7 +46,7 @@ Clear 先记下要通知的余额，再清空道具、礼包和恢复记录。�
 
 ### 受信集群内调用
 
-[HTTP](../app/broadcaster/internal/server/http.go) 和 [gRPC](../app/broadcaster/internal/server/grpc.go) 同时注册 [PushService](../api/server/broadcaster/service/push/v1/push.proto)。两端的异常恢复、元数据、追踪、指标和日志中间件均不承担调用方认证。部署方负责网络隔离与上游授权。HTTP 的三个 POST 入口与 gRPC 共用发布逻辑，HTTP 无多播尾部报告。具体参数见[调用说明](../tools/roomdemo/README.md#调用已部署的-broadcaster)。
+[HTTP](../app/broadcaster/internal/server/http.go) 和 [gRPC](../app/broadcaster/internal/server/grpc.go) 同时注册 [PushService](../api/server/broadcaster/service/push/v1/push.proto)。两端的异常恢复、元数据、追踪、指标和日志中间件均不承担调用方认证。HTTP 和 gRPC 共用直连地址名单，忽略转发头。部署方负责网络隔离与上游授权。注册、Redis 探测、准入计数和停机排空与主服务共用 admission。排空前已接纳的发布可继续，超时后保留未知结果。HTTP 的三个 POST 入口与 gRPC 共用发布逻辑，HTTP 无多播尾部报告。具体参数见[调用说明](../tools/roomdemo/README.md#调用已部署的-broadcaster)。
 
 正式路由管理器不启动缓存清理任务。单推直接查询，公开多播用一次完整名单查询，广播将颜色和 SID 写入消息后发往 `gate.broadcast.message`。服务进程内三条路径都会保留原始错误链。当前 Janus 未接入旧的 Redis 订阅路径，发布仅限公开内容，不能依靠该通道向在线玩家可靠送达。
 

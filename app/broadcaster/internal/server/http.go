@@ -14,14 +14,16 @@ import (
 	"github.com/go-pantheon/roma/app/broadcaster/internal/app/broadcaster/service"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/conf"
 	v1 "github.com/go-pantheon/roma/gen/api/server/broadcaster/service/push/v1"
+	"github.com/go-pantheon/roma/pkg/admission"
 )
 
 func NewHTTPServer(
 	c *conf.Server, logger *slog.Logger,
-	broadcasterSvc *service.BroadcasterService,
+	broadcasterSvc *service.BroadcasterService, gate *admission.Gate, callers *Callers,
 ) *http.Server {
 	var opts = []http.ServerOption{
 		protohttp.JSON,
+		http.Filter(callers.http, gate.HTTP),
 		http.Middleware(
 			middleware.Chain(
 				recovery.Recovery(recovery.WithLogger(logger)),

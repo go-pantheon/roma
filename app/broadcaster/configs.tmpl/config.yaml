@@ -11,16 +11,17 @@ log:
   type: zap
   level: debug
 server:
+  health: "0.0.0.0:8000"
   http:
-    addr: 0.0.0.0:8003
+    addr: "${POD_IP}:8100"
     timeout: 5s
   grpc:
-    addr: 0.0.0.0:9103
+    addr: "${POD_IP}:9100"
     timeout: 5s
 data:
   redis:
     addr: ${REDIS_ADDR}
     password: ${REDIS_PASSWORD}
-    dial_timeout: ${REDIS_DIAL_TIMEOUT}
-    read_timeout: ${REDIS_READ_TIMEOUT}
-    write_timeout: ${REDIS_WRITE_TIMEOUT}
+    dial_timeout: "${REDIS_DIAL_TIMEOUT:2s}"
+    read_timeout: "${REDIS_READ_TIMEOUT:2s}"
+    write_timeout: "${REDIS_WRITE_TIMEOUT:2s}"

@@ -9,20 +9,22 @@ import (
 func NewRedisClient(c *conf.Data) (rdb redis.UniversalClient, cleanup func(), err error) {
 	if c.Redis.Cluster {
 		return withPublishHook(xredis.NewCluster(&redis.ClusterOptions{
-			Addrs:        []string{c.Redis.Addr},
-			Password:     c.Redis.Password,
-			DialTimeout:  c.Redis.DialTimeout.AsDuration(),
-			WriteTimeout: c.Redis.WriteTimeout.AsDuration(),
-			ReadTimeout:  c.Redis.ReadTimeout.AsDuration(),
+			Addrs:                 []string{c.Redis.Addr},
+			Password:              c.Redis.Password,
+			ContextTimeoutEnabled: true,
+			DialTimeout:           c.Redis.DialTimeout.AsDuration(),
+			WriteTimeout:          c.Redis.WriteTimeout.AsDuration(),
+			ReadTimeout:           c.Redis.ReadTimeout.AsDuration(),
 		}))
 	}
 
 	return withPublishHook(xredis.NewStandalone(&redis.Options{
-		Addr:         c.Redis.Addr,
-		Password:     c.Redis.Password,
-		DialTimeout:  c.Redis.DialTimeout.AsDuration(),
-		WriteTimeout: c.Redis.WriteTimeout.AsDuration(),
-		ReadTimeout:  c.Redis.ReadTimeout.AsDuration(),
+		Addr:                  c.Redis.Addr,
+		Password:              c.Redis.Password,
+		ContextTimeoutEnabled: true,
+		DialTimeout:           c.Redis.DialTimeout.AsDuration(),
+		WriteTimeout:          c.Redis.WriteTimeout.AsDuration(),
+		ReadTimeout:           c.Redis.ReadTimeout.AsDuration(),
 	}))
 }
 
