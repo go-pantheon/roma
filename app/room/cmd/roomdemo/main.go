@@ -54,31 +54,37 @@ func main() {
 	}
 }
 
-func parseRoomID(args []string, stderr io.Writer) (int64, error) {
+type options struct {
+	roomID int64
+	idle   bool
+}
+
+func parseOptions(args []string, stderr io.Writer) (options, error) {
 	flags := flag.NewFlagSet("roma-room", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	raw := flags.String("room", "", "正整数房间 ID")
+	idle := flags.Bool("idle", false, "等待首次空闲释放并核验第二代重新激活")
 	if err := flags.Parse(args); err != nil {
-		return 0, err
+		return options{}, err
 	}
 	id, err := strconv.ParseInt(*raw, 10, 64)
 	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != *raw || flags.NArg() != 0 {
-		return 0, errors.New("用法: roma-room --room 正整数")
+		return options{}, errors.New("用法: roma-room --room 正整数 [--idle]")
 	}
-	return id, nil
+	return options{roomID: id, idle: *idle}, nil
 }
 
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
-	roomID, err := parseRoomID(args, stderr)
+	opts, err := parseOptions(args, stderr)
 	if err != nil {
 		return err
 	}
 	node := newLocalNode(rand.Text())
-	repo := newMemoryDirectory(roomID, node)
-	return serve(ctx, roomID, node, repo, stdin, stdout, stderr)
+	repo := newMemoryDirectory(opts.roomID, node)
+	return serve(ctx, opts, node, repo, stdin, stdout, stderr)
 }
 
-func serve(ctx context.Context, roomID int64, node *localNode, repo *memoryDirectory, stdin io.Reader, stdout, stderr io.Writer) error {
+func serve(ctx context.Context, opts options, node *localNode, repo *memoryDirectory, stdin io.Reader, stdout, stderr io.Writer) error {
 	initProfile()
 	logger := slog.New(slog.NewTextHandler(stderr, nil))
 	uc, drain := biz.NewRoomUseCase(repo, node)
@@ -121,24 +127,11 @@ func serve(ctx context.Context, roomID int64, node *localNode, repo *memoryDirec
 		eof <- err
 	}()
 
-	var waitErr error
-	var serveDone bool
-	select {
-	case err := <-eof:
-		waitErr = err
-	case err := <-serveErr:
-		serveDone = true
-		if err != nil {
-			waitErr = fmt.Errorf("grpc server failed: %w", err)
-		} else {
-			waitErr = errors.New("grpc server stopped unexpectedly")
-		}
-	case <-ctx.Done():
-		waitErr = ctx.Err()
-	}
+	wait := waitForShutdown(ctx, opts, node.BootID(), repo, eof, serveErr, stdout)
+	waitErr := wait.err
 
 	hs.Shutdown()
-	if !serveDone {
+	if !wait.serveDone {
 		stopGRPC(grpcServer, grpcStopTimeout)
 		if err := <-serveErr; err != nil && waitErr == nil {
 			waitErr = fmt.Errorf("grpc server stop failed: %w", err)
@@ -153,15 +146,79 @@ func serve(ctx context.Context, roomID int64, node *localNode, repo *memoryDirec
 		return fmt.Errorf("room drain failed: %w", drainErr)
 	}
 
-	state, err := repo.Load(roomID)
+	state, err := repo.Load(opts.roomID)
 	if err != nil {
 		return fmt.Errorf("room not saved: %w", err)
 	}
-	if err := verifySaved(roomID, state, repo.Held()); err != nil {
+	if opts.idle {
+		if err := verifyIdleLifecycle(opts.roomID, node.BootID(), wait.firstIdle, wait.idleEmitted, repo.Audit(), state); err != nil {
+			return err
+		}
+	} else if err := verifySaved(opts.roomID, state, repo.Held()); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(stdout, "SAVED %d %d\n", state.ID, state.Version)
 	return err
+}
+
+type waitResult struct {
+	firstIdle   releaseEvent
+	idleEmitted bool
+	serveDone   bool
+	err         error
+}
+
+func waitForShutdown(
+	ctx context.Context,
+	opts options,
+	bootID string,
+	repo *memoryDirectory,
+	eof <-chan error,
+	serveErr <-chan error,
+	stdout io.Writer,
+) waitResult {
+	var (
+		res      waitResult
+		idleCh   <-chan releaseEvent
+		relErrCh <-chan error
+	)
+	if opts.idle {
+		idleCh = repo.FirstRelease()
+		relErrCh = repo.ReleaseErr()
+	}
+	for {
+		select {
+		case ev := <-idleCh:
+			if err := verifyIdleRelease(opts.roomID, bootID, ev); err != nil {
+				res.err = fmt.Errorf("invalid idle release: %w", err)
+				return res
+			}
+			if _, err := fmt.Fprintf(stdout, "IDLE %d %d %d\n", ev.ID, ev.Epoch, ev.Version); err != nil {
+				res.err = err
+				return res
+			}
+			res.firstIdle = ev
+			res.idleEmitted = true
+			idleCh = nil
+		case err := <-relErrCh:
+			res.err = fmt.Errorf("room idle release failed: %w", err)
+			return res
+		case err := <-eof:
+			res.err = err
+			return res
+		case err := <-serveErr:
+			res.serveDone = true
+			if err != nil {
+				res.err = fmt.Errorf("grpc server failed: %w", err)
+			} else {
+				res.err = errors.New("grpc server stopped unexpectedly")
+			}
+			return res
+		case <-ctx.Done():
+			res.err = ctx.Err()
+			return res
+		}
+	}
 }
 
 func stopGRPC(srv *grpc.Server, timeout time.Duration) {

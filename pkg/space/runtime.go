@@ -188,7 +188,9 @@ func (r *Runtime) Unbind(a *Activation) {
 func (r *Runtime) startIdle(a *Activation) {
 	var timer *time.Timer
 	timer = time.AfterFunc(idleDelay, func() {
+		entered := false
 		err := r.do(context.Background(), roomAddress(a.id), func() error {
+			entered = true
 			r.mu.Lock()
 			current := a.idle == timer && a.refs == 0 && r.active[a.id] == a
 			r.mu.Unlock()
@@ -197,15 +199,18 @@ func (r *Runtime) startIdle(a *Activation) {
 			}
 			return r.unload(context.Background(), a)
 		})
-		if errors.Is(err, actor.ErrBusy) {
-			r.mu.Lock()
-			if a.idle == timer {
-				timer.Reset(time.Second)
-			}
-			r.mu.Unlock()
-		} else if err != nil && !errors.Is(err, actor.ErrStopped) {
-			r.report(a.id, err)
+		if err == nil || (!entered && errors.Is(err, actor.ErrStopped)) {
+			return
 		}
+		if entered || !errors.Is(err, actor.ErrBusy) {
+			r.report(a.id, err)
+			return
+		}
+		r.mu.Lock()
+		if a.idle == timer {
+			timer.Reset(time.Second)
+		}
+		r.mu.Unlock()
 	})
 	a.idle = timer
 }

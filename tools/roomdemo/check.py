@@ -12,7 +12,7 @@ def check(package):
         def invoke(*args):
             return subprocess.run(args, cwd=empty, env={"HOME": empty, "PATH": empty},
                                   stdin=subprocess.DEVNULL, capture_output=True,
-                                  encoding="utf-8", timeout=50)
+                                  encoding="utf-8", timeout=120)
 
         launcher = [sys.executable, "-I", package / "run.py"]
         for number in (72, 1, 2**63 - 1, 72):
@@ -35,6 +35,23 @@ def check(package):
                 if result.returncode or not found or result.stdout.count(item) != 1:
                     raise RuntimeError(f"missing {item}\n{result.stdout}\n{result.stderr}")
             print("room", number, "OK")
+
+        idle = invoke(*launcher, "--idle", "--room", "901")
+        steps = [
+            "用户 82（批准后查看）房间 901",
+            "房间 901 已空闲释放",
+            "用户 17（回收后重读）房间 901，房主 17，可见成员 [17 82]，可见待审 []",
+            "用户 82（回收后重读）房间 901，房主 17，可见成员 [17 82]，可见待审 []",
+            "完成 · 房间 901 · 内存快照版本 ",
+        ]
+        output = idle.stdout
+        for step in steps:
+            _, found, output = output.partition(step)
+            if idle.returncode or not found or idle.stdout.count(step) != 1:
+                raise RuntimeError(f"missing {step}\n{idle.stdout}\n{idle.stderr}")
+        if idle.stdout.count("创建房间") != 1 or idle.stdout.count("房主 17 批准用户") != 1:
+            raise RuntimeError(f"unexpected business replay: {idle.stdout}")
+        print("idle reactivation OK")
 
         for invalid in ("0", "-1", "9223372036854775808", "1.2"):
             result = invoke(*launcher, "--room", invalid)
