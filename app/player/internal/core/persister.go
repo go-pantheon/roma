@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"reflect"
+	"slices"
 	"strconv"
 	"sync"
 
@@ -15,19 +18,26 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain/userregister"
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/settlement"
 	"github.com/go-pantheon/roma/pkg/universe/constants"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
-const devAdminInitializedField = "dev_admin_initialized"
+const (
+	devAdminInitializedField = "dev_admin_initialized"
+	deliveryReceiptField     = "payment_delivery_receipt"
+)
+
+var errInvalidDeliveryReceipt = errors.New("invalid player payment_delivery_receipt")
 
 type UserPersister struct {
-	uid     int64
-	token   ownership.Token
-	version int64
-	user    *userobj.User
-	do      *domain.UserDomain
+	uid             int64
+	token           ownership.Token
+	version         int64
+	deliveryReceipt *settlement.DeliveryProof
+	user            *userobj.User
+	do              *domain.UserDomain
 }
 
 func newUserPersister(ctx context.Context, do *domain.UserDomain, uid int64, allowCreate bool) (life.Persistent, bool, error) {
@@ -41,6 +51,7 @@ func newUserPersister(ctx context.Context, do *domain.UserDomain, uid int64, all
 		return nil, false, err
 	}
 	s := &UserPersister{uid: uid, token: token, do: do, user: userobj.NewUser(uid)}
+	s.user.DeliveryValid = s.Valid
 	s.version, _ = raw.Lookup("version").AsInt64OK()
 	born, err := s.restore(raw, allowCreate)
 	if err != nil {
@@ -77,6 +88,10 @@ func (s *UserPersister) restore(raw bson.Raw, allowCreate bool) (bool, error) {
 	if (marker.Type != 0 && !valid) || (born && initialized) {
 		return false, errors.New("invalid player dev_admin_initialized")
 	}
+	receipt, err := decodeDeliveryProof(raw, s.uid, p.Version, born)
+	if err != nil {
+		return false, err
+	}
 	if born && !allowCreate {
 		return false, ownership.ErrMissing
 	}
@@ -92,6 +107,9 @@ func (s *UserPersister) restore(raw bson.Raw, allowCreate bool) (bool, error) {
 		return false, err
 	}
 	s.user.DevAdminInitialized = initialized
+	s.deliveryReceipt = cloneDeliveryProof(receipt)
+	s.user.DeliveryReceipt = cloneDeliveryProof(receipt)
+	s.user.DeliveryPending = nil
 	s.user.SetNewborn(born)
 	return born, nil
 }
@@ -146,6 +164,16 @@ func EncodePlayerSnapshot(user *userobj.User, p *dbv1.UserProto) (bson.M, error)
 	if user.DevAdminInitialized {
 		set[devAdminInitializedField] = true
 	}
+	if user.DeliveryReceipt != nil {
+		if user.DeliveryReceipt.Version > user.Version {
+			return nil, errors.New("invalid player payment_delivery_receipt version")
+		}
+		receiptDoc, err := encodeDeliveryProof(user.DeliveryReceipt, user.ID)
+		if err != nil {
+			return nil, err
+		}
+		set[deliveryReceiptField] = receiptDoc
+	}
 	return set, nil
 }
 
@@ -153,18 +181,260 @@ func (s *UserPersister) Save(ctx context.Context) error {
 	if !s.Valid() {
 		return ownership.ErrFenced
 	}
+	if s.version < 0 || s.version == math.MaxInt64 {
+		return errors.New("invalid player version")
+	}
+	if s.user.Version != s.version {
+		return errors.New("player version mismatch")
+	}
+	if !reflect.DeepEqual(s.user.DeliveryReceipt, s.deliveryReceipt) {
+		return errors.New("cannot mutate durable payment_delivery_receipt")
+	}
+	var candidate *settlement.DeliveryProof
+	if s.user.DeliveryPending != nil {
+		pending := s.user.DeliveryPending
+		if !pending.Valid() || pending.UID != s.uid {
+			return errors.New("invalid pending payment delivery")
+		}
+		if s.deliveryReceipt != nil && sameDeliveryKey(s.deliveryReceipt.Order, *pending) {
+			return errors.New("duplicate pending payment delivery")
+		}
+		candidate = &settlement.DeliveryProof{
+			Order:        cloneDelivery(*pending),
+			Version:      s.version + 1,
+			Epoch:        s.token.Epoch,
+			BootID:       s.token.BootID,
+			ActivationID: s.token.ActivationID,
+		}
+		if !candidate.Valid() {
+			return errors.New("invalid payment_delivery_receipt proof")
+		}
+	}
 	p := dbv1.UserProtoPool.Get()
 	defer dbv1.UserProtoPool.Put(p)
 	set, err := EncodePlayerSnapshot(s.user, p)
 	if err != nil {
 		return err
 	}
+	if candidate != nil {
+		receiptDoc, err := encodeDeliveryProof(candidate, s.uid)
+		if err != nil {
+			return err
+		}
+		set[deliveryReceiptField] = receiptDoc
+	}
 	if err := s.do.Save(ctx, s.uid, s.token, s.version, set); err != nil {
 		return err
 	}
 	s.version++
 	s.user.Version = s.version
+	if candidate != nil {
+		s.deliveryReceipt = cloneDeliveryProof(candidate)
+		s.user.DeliveryReceipt = cloneDeliveryProof(candidate)
+		s.user.DeliveryPending = nil
+	}
 	return nil
+}
+
+func cloneDelivery(d settlement.Delivery) settlement.Delivery {
+	d.Prize = maps.Clone(d.Prize)
+	return d
+}
+
+func cloneDeliveryProof(p *settlement.DeliveryProof) *settlement.DeliveryProof {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.Order = cloneDelivery(p.Order)
+	return &cp
+}
+
+func sameDeliveryKey(a, b settlement.Delivery) bool {
+	return a.Scope == b.Scope && a.Store == b.Store && a.TransID == b.TransID
+}
+
+func encodeDeliveryProof(proof *settlement.DeliveryProof, uid int64) (bson.D, error) {
+	if proof == nil || !proof.Valid() || proof.Order.UID != uid {
+		return nil, errors.New("invalid player payment_delivery_receipt")
+	}
+	ids := make([]int64, 0, len(proof.Order.Prize))
+	for id, amount := range proof.Order.Prize {
+		if id <= 0 || amount == 0 || amount > math.MaxInt64 {
+			return nil, errors.New("invalid player payment_delivery_receipt prize")
+		}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil, errors.New("invalid player payment_delivery_receipt prize")
+	}
+	slices.Sort(ids)
+	prize := make(bson.D, 0, len(ids))
+	for _, id := range ids {
+		prize = append(prize, bson.E{Key: strconv.FormatInt(id, 10), Value: int64(proof.Order.Prize[id])})
+	}
+	return bson.D{
+		{Key: "scope", Value: proof.Order.Scope},
+		{Key: "store", Value: proof.Order.Store},
+		{Key: "trans_id", Value: proof.Order.TransID},
+		{Key: "uid", Value: proof.Order.UID},
+		{Key: "seq", Value: proof.Order.Seq},
+		{Key: "product", Value: proof.Order.Product},
+		{Key: "cents", Value: proof.Order.Cents},
+		{Key: "prize", Value: prize},
+		{Key: "version", Value: proof.Version},
+		{Key: "epoch", Value: proof.Epoch},
+		{Key: "boot_id", Value: proof.BootID},
+		{Key: "activation_id", Value: proof.ActivationID},
+	}, nil
+}
+
+func decodeDeliveryProof(raw bson.Raw, uid, docVersion int64, born bool) (*settlement.DeliveryProof, error) {
+	val, found, err := lookupDeliveryReceipt(raw)
+	if err != nil {
+		return nil, errInvalidDeliveryReceipt
+	}
+	if !found {
+		return nil, nil
+	}
+	if born {
+		return nil, errInvalidDeliveryReceipt
+	}
+	doc, ok := val.DocumentOK()
+	if !ok {
+		return nil, errInvalidDeliveryReceipt
+	}
+	entries, err := doc.Elements()
+	if err != nil {
+		return nil, errInvalidDeliveryReceipt
+	}
+	const expectedFields = 12
+	seen := make(map[string]bool, expectedFields)
+	var proof settlement.DeliveryProof
+	strFields := map[string]*string{
+		"scope":         &proof.Order.Scope,
+		"store":         &proof.Order.Store,
+		"trans_id":      &proof.Order.TransID,
+		"boot_id":       &proof.BootID,
+		"activation_id": &proof.ActivationID,
+	}
+	intFields := map[string]*int64{
+		"uid":     &proof.Order.UID,
+		"seq":     &proof.Order.Seq,
+		"product": &proof.Order.Product,
+		"cents":   &proof.Order.Cents,
+		"version": &proof.Version,
+		"epoch":   &proof.Epoch,
+	}
+	for _, entry := range entries {
+		key := entry.Key()
+		if seen[key] {
+			return nil, errInvalidDeliveryReceipt
+		}
+		seen[key] = true
+		if err := assignDeliveryField(&proof, key, entry.Value(), strFields, intFields); err != nil {
+			return nil, err
+		}
+	}
+	if len(seen) != expectedFields || !proof.Valid() || proof.Order.UID != uid || proof.Version > docVersion {
+		return nil, errInvalidDeliveryReceipt
+	}
+	if own, ok := raw.Lookup("ownership").DocumentOK(); ok {
+		if epoch, ok := strictBSONInt64(own.Lookup("epoch")); ok && proof.Epoch > epoch {
+			return nil, errInvalidDeliveryReceipt
+		}
+	}
+	return &proof, nil
+}
+
+func lookupDeliveryReceipt(raw bson.Raw) (bson.RawValue, bool, error) {
+	entries, err := raw.Elements()
+	if err != nil {
+		return bson.RawValue{}, false, err
+	}
+	var (
+		found int
+		val   bson.RawValue
+	)
+	for _, entry := range entries {
+		if entry.Key() == deliveryReceiptField {
+			found++
+			val = entry.Value()
+		}
+	}
+	if found > 1 {
+		return bson.RawValue{}, false, errInvalidDeliveryReceipt
+	}
+	return val, found == 1, nil
+}
+
+func assignDeliveryField(
+	proof *settlement.DeliveryProof,
+	key string,
+	v bson.RawValue,
+	strFields map[string]*string,
+	intFields map[string]*int64,
+) error {
+	if dst, ok := strFields[key]; ok {
+		s, ok := v.StringValueOK()
+		if !ok {
+			return errInvalidDeliveryReceipt
+		}
+		*dst = s
+		return nil
+	}
+	if dst, ok := intFields[key]; ok {
+		n, ok := strictBSONInt64(v)
+		if !ok {
+			return errInvalidDeliveryReceipt
+		}
+		*dst = n
+		return nil
+	}
+	if key == "prize" {
+		prize, err := decodeDeliveryPrize(v)
+		if err != nil {
+			return err
+		}
+		proof.Order.Prize = prize
+		return nil
+	}
+	return errInvalidDeliveryReceipt
+}
+
+func decodeDeliveryPrize(v bson.RawValue) (map[int64]uint64, error) {
+	doc, ok := v.DocumentOK()
+	if !ok {
+		return nil, errors.New("invalid player payment_delivery_receipt")
+	}
+	entries, err := doc.Elements()
+	if err != nil || len(entries) == 0 {
+		return nil, errors.New("invalid player payment_delivery_receipt")
+	}
+	prize := make(map[int64]uint64, len(entries))
+	for _, entry := range entries {
+		key := entry.Key()
+		id, err := strconv.ParseInt(key, 10, 64)
+		if err != nil || id <= 0 || strconv.FormatInt(id, 10) != key {
+			return nil, errors.New("invalid player payment_delivery_receipt")
+		}
+		if _, dup := prize[id]; dup {
+			return nil, errors.New("invalid player payment_delivery_receipt")
+		}
+		amount, ok := strictBSONInt64(entry.Value())
+		if !ok || amount <= 0 {
+			return nil, errors.New("invalid player payment_delivery_receipt")
+		}
+		prize[id] = uint64(amount)
+	}
+	return prize, nil
+}
+
+func strictBSONInt64(v bson.RawValue) (int64, bool) {
+	if v.Type != bson.TypeInt32 && v.Type != bson.TypeInt64 {
+		return 0, false
+	}
+	return v.AsInt64OK()
 }
 
 func (s *UserPersister) Release(ctx context.Context) error {

@@ -14,6 +14,7 @@ import (
 type committedStore struct {
 	token            ownership.Token
 	doc              bson.Raw
+	lastSet          bson.M
 	writes, releases int
 	err              error
 }
@@ -22,8 +23,9 @@ func (s *committedStore) Acquire(context.Context, int64, bson.M) (ownership.Toke
 	return s.token, s.doc, nil
 }
 func (s *committedStore) Valid(t ownership.Token) bool { return t == s.token }
-func (s *committedStore) Save(context.Context, int64, ownership.Token, int64, bson.M) error {
+func (s *committedStore) Save(_ context.Context, _ int64, _ ownership.Token, _ int64, set bson.M) error {
 	s.writes++
+	s.lastSet = set
 	return s.err
 }
 func (s *committedStore) Release(context.Context, int64, ownership.Token, int64) error {
@@ -102,4 +104,32 @@ func BenchmarkUnchangedCheckpoint(b *testing.B) {
 		}
 	}
 	require.Empty(b, idx.versions)
+}
+
+func TestPlayerStoreSaveForwardsDeliveryReceiptAndClearsCacheOnUnknown(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tok := ownership.Token{Epoch: 2, BootID: "node", ActivationID: "act-2"}
+	db := &committedStore{token: tok}
+	idx := new(writes)
+	repo := &playerStore{UserRepo: db, index: idx}
+
+	set := snapshot("A")
+	receipt := bson.D{{Key: "trans_id", Value: "tx-1"}, {Key: "version", Value: int64(5)}}
+	set["payment_delivery_receipt"] = receipt
+
+	// Directory projection failure still returns nil once Mongo CAS Save succeeds,
+	// and payment_delivery_receipt reaches the underlying ownership store intact.
+	idx.err = errors.New("directory timeout")
+	require.NoError(t, repo.Save(ctx, 17, tok, 4, set))
+	require.Equal(t, receipt, db.lastSet["payment_delivery_receipt"])
+	cached, ok := repo.names.Load(tok)
+	require.True(t, ok)
+	require.Equal(t, "A", cached)
+
+	// Unknown Save outcome clears cached directory name and propagates ErrUnknown.
+	db.err = ownership.ErrUnknown
+	require.ErrorIs(t, repo.Save(ctx, 17, tok, 5, set), ownership.ErrUnknown)
+	_, ok = repo.names.Load(tok)
+	require.False(t, ok)
 }

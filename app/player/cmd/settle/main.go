@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
 	"flag"
@@ -130,11 +129,14 @@ func decodePayment(op string, read func(any) bool) (any, error) {
 func execute(ctx context.Context, db *pg.DB, bc *conf.Bootstrap, dir, op string, cmd any) (any, error) {
 	label := bc.GetLabel()
 	mc := bc.GetData().GetMongo()
-	if label.GetProfile() == "" || label.GetColor() == "" || mc.GetDatabase() == "" {
+	scope, err := settlement.DeliveryScope(label.GetProfile(), label.GetColor(), mc.GetDatabase())
+	if err != nil {
 		return nil, errors.New("missing settlement scope")
 	}
-	encode := base64.RawURLEncoding.EncodeToString
-	scope := encode([]byte(label.Profile)) + "/" + encode([]byte(label.Color)) + "/" + encode([]byte(mc.Database))
+	deliver, err := settlement.DeliveryEnabled()
+	if err != nil {
+		return nil, err
+	}
 	if op == "init" {
 		if err := pkg.EnsureOrders(db); err != nil {
 			return nil, err
@@ -167,7 +169,7 @@ func execute(ctx context.Context, db *pg.DB, bc *conf.Bootstrap, dir, op string,
 	if err != nil {
 		return nil, err
 	}
-	pay := payments{db}
+	pay := payments{db: db, scope: scope, deliver: deliver}
 	switch v := cmd.(type) {
 	case settlement.Terms:
 		return svc.Register(ctx, v)

@@ -122,3 +122,13 @@ python3 roomdemo/run.py --service /path/to/service.json
 - **启动预检与运行期切换**：服务在首次 `Grant` 与注册前对全部端点执行有界 `Status` 核验并确认均属于同一预期集群 ID（Roma 覆盖 `ownership.StartForSlot` 中的 boot 与注册两套租约）；混群、超时或任一端点不可确认均零写入并拒绝启动。运行期持续核验 `Grant`、`Txn`、续约与退出响应并防止端点漂移；同集群丢失单点时，由原生客户端沿剩余固定端点切换并保持原租约续存，不盲目重放，失权即拒绝。
 - **共用控制器拓扑前提**：`deploy/` 共用控制器保留原单 etcd 兼容，同时支持显式多地址拓扑，将固定端点组、集群号、进程配置与持久状态绑定一致；写前预检全部端点，所有 `etcdctl` 读写、清理与恢复均共用该固定端点组（不依赖单一失联节点如 `etcd-0` 执行命令）。恢复时拓扑不符立即拒绝；失联、歧义或清理丢回执均不重放，转入只读核对。继续保持原 `DEV`/`local` 与默认 `sim`/`bench` 拓扑，不创建集群。
 - **独立包与回退前提**：独立包保留上方 `janus-registration` 示例，并新增无参入口 `./roomdemo/roma-registry`（输出 `ROMA_REGISTRY_OK`）与 `./roomdemo/lares-registry`（输出 `LARES_REGISTRY_OK`），以及扩展后的 `python3 -B roomdemo/registry/registry_demo.py`（末行 `REGISTRY_OK` 前输出 `MULTI_ENDPOINTS_OK`）。从多地址配置回退至旧单地址前，须先排空在途请求、完成业务对账并确认旧租约与 `pending` 清理记录全部结清，切勿直接切换端点或混用各版程序。
+
+### 结算订单自动兑现配置
+
+R51 在既有订单结算域与 Player 服务间建立基于不可变持久化证明的自动兑现通道。仅覆盖新结算订单的背包入账，不接入真实支付渠道或退款，也不构成生产支付验收结论。
+
+- **既有 `settle init` 与 `settlement_scope` 绑定**：部署前须先通过既有 `app/player/cmd/settle` 以建表账号离线执行 `init`（`settlement.Init`），在隔离 PostgreSQL 库中补齐独立待发队列表并绑定 `settlement_scope`（沿用 `(label.profile, label.color, data.mongo.database)` 原编码规则）。启用自动兑现后，Player 在启动阶段经正式 Wire 接入并调用 `settlement.OpenDelivery` 校验表结构、运行账号读写权限与同一 `settlement_scope`，任一项不匹配即拒绝启动。
+- **同期开关与旧订单隔离**：通过环境变量 `PANTHEON_PAYMENT_DELIVERY` 控制：未设置或为 `0` 时关闭（默认），设为 `1` 时开启，其他取值拒绝启动。`settle` 与 `Player` 须按变更窗口同步启用。仅在 `PANTHEON_PAYMENT_DELIVERY=1` 时，`settle` 在 `payment_intents → orders + settlement_outbox` 成交同事务另行写入独立待发队列并冻结 `store`/`trans_id`/`uid`/`product`/`cents` 与完整正数物品 `Prize`（随包 `RechargeProduct.json` 三档均为道具 1 正数奖励），后续兑现按冻结内容入账、不重算奖品。默认不启用，历史旧订单不回填；既有 PvP 结算、`settlement_outbox.delivered` 投影回执及旧订单管理接口保持不变。
+- **登录后延迟可见、周期顺序与阻塞重试**：Player 仅在既有 `life.Worker` 单键串行内按真实玩家对象的 UID 限时拉取本用户待发新单，绝不由外部指定发货。登录流程先独立生成登录回包再静默兑现，在线周期兑现严格置于全部库存恢复与通知之后，防止同轮其他回调泄露未保存余额。兑现仅对正数库存物品先整单预检再一次变更，无效奖品或任一项满仓溢出时整单保留待发（不拆单、不截断），按 UID 稳定顺序整单重试并在容量恢复后自动入账。静默入包后仅设置待持久化标记并触发 `ChangedImmediately`，交由既有 Worker 随事件异步 checkpoint，本轮不推送、不 ack，也不引入同步 checkpoint；新库存经持久化确认后，可通过后续正式查询或重新登录看到，不更改登录或传输协议。
+- **不可变持久化证明与恢复规则**：待发内容随背包同 token/version CAS 快照落盘成功（或换主重载见到同一证明）后才产生不可变持久化证明（包含 `scope`、订单键、完整冻结内容、保存版本与保存时 token），普通保存不改写历史证明；每名玩家同一时刻仅推进一单，未确认上个已持久化证明完成独立幂等 ack 前不得覆盖。`Save` 结果未知时停止写入并重载核对；`ack` 结果未知先重读 PostgreSQL；换主后新主可凭同一历史证明完成未确认单的幂等 ack，失权后禁止发起新请求，换主前已发出的迟到提交仅能凭完全匹配条件确认旧主自己已持久化的原单，无法覆盖或确认新单。历史无标记旧存档向下兼容，损坏标记拒绝加载。
+- **停写迁移、离线核对与回退**：切换或回退至关闭态/旧版服务端（Roma 源码基线 `678b51f`）前，必须先停写并排空在途玩家会话与结算任务，完成 PostgreSQL 待发队列与玩家存档持久化标记对账，**保留待发队列数据与玩家存档中的历史标记**，禁止清理未核账数据或新旧版本混用写者。独立发行包提供无参离线入口 `./roomdemo/roma-player --delivery`（仅此 flag，成功输出单独行 `DELIVERY_OK`），仅模拟外部持久化与已核验支付源，不连接真实数据库或支付商店。

@@ -30,7 +30,11 @@ type payment struct {
 	State string `json:"state"`
 }
 
-type payments struct{ db *pg.DB }
+type payments struct {
+	db      *pg.DB
+	scope   string
+	deliver bool
+}
 
 func (p payments) status(ctx context.Context, key orderKey) (payment, error) {
 	var o payment
@@ -132,7 +136,18 @@ func (p payments) InsertIfAbsent(ctx context.Context, o domain.Order) error {
  RETURNING store,trans_id,uid,info)
  INSERT INTO settlement_outbox(source,business_id,uid,entitlement)
  SELECT store,trans_id,uid,info->'entitlement' FROM paid`, o.Store, o.TransID, o.UID, info, int32(dbv1.OrderAckState_ORDER_ACK_STATE_SUCCEEDED))
-		return err
+		if err != nil || !p.deliver {
+			return err
+		}
+		return settlement.EnqueueDeliveryTx(ctx, tx, settlement.Delivery{
+			Scope:   p.scope,
+			Store:   string(o.Store),
+			TransID: o.TransID,
+			UID:     o.UID,
+			Product: o.Info.Entitlement.ProductID,
+			Cents:   o.Info.Entitlement.Cents,
+			Prize:   o.Info.Entitlement.Prize,
+		})
 	})
 }
 

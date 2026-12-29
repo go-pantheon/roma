@@ -32,3 +32,28 @@ CREATE TABLE IF NOT EXISTS settlement_receipts (
 CREATE TABLE IF NOT EXISTS settlement_projection (
  uid bigint PRIMARY KEY, points numeric NOT NULL, cents numeric NOT NULL
 );
+CREATE TABLE IF NOT EXISTS payment_deliveries (
+ seq bigserial UNIQUE NOT NULL,
+ scope text NOT NULL CHECK (scope <> ''),
+ store text NOT NULL CHECK (store <> ''),
+ trans_id text NOT NULL CHECK (trans_id <> ''),
+ uid bigint NOT NULL CHECK (uid > 0),
+ product bigint NOT NULL CHECK (product > 0),
+ cents bigint NOT NULL CHECK (cents > 0),
+ prize jsonb NOT NULL,
+ digest text NOT NULL CHECK (digest <> ''),
+ state text NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','delivered')),
+ created_at timestamptz NOT NULL DEFAULT now(),
+ delivered_at timestamptz,
+ proof_version bigint,
+ proof_epoch bigint,
+ proof_boot_id text,
+ proof_activation_id text,
+ PRIMARY KEY(scope,store,trans_id),
+ CHECK (
+  (state='pending' AND delivered_at IS NULL AND proof_version IS NULL AND proof_epoch IS NULL AND proof_boot_id IS NULL AND proof_activation_id IS NULL)
+  OR
+  (state='delivered' AND delivered_at IS NOT NULL AND proof_version IS NOT NULL AND proof_version > 0 AND proof_epoch IS NOT NULL AND proof_epoch > 0 AND proof_boot_id IS NOT NULL AND proof_boot_id <> '' AND proof_activation_id IS NOT NULL AND proof_activation_id <> '')
+ )
+);
+CREATE INDEX IF NOT EXISTS payment_deliveries_pending ON payment_deliveries(scope,uid,seq) WHERE state='pending';

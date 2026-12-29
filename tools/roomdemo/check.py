@@ -233,6 +233,28 @@ def verify_registry_demo_markers(stdout):
         raise RuntimeError("registry controller demo MULTI_ENDPOINTS_OK must appear before REGISTRY_OK")
 
 
+def verify_player_delivery_output(stdout, stderr, returncode):
+    if returncode != 0 or "panic:" in stderr:
+        raise RuntimeError(f"player --delivery failed: exit={returncode}")
+    if not stdout or "\r" in stdout or not stdout.endswith("\n"):
+        raise RuntimeError("player --delivery stdout must use LF line endings and end with newline")
+    lines = stdout[:-1].split("\n")
+    if lines.count("DELIVERY_OK") != 1:
+        raise RuntimeError(f"player --delivery missing standalone marker 'DELIVERY_OK': {lines[-5:]!r}")
+
+
+def verify_player_delivery(player_bin, invoke):
+    if not player_bin.is_file():
+        raise RuntimeError(f"missing packaged binary: {player_bin.name}")
+    res = invoke(player_bin, "--delivery", timeout=120)
+    verify_player_delivery_output(res.stdout, res.stderr, res.returncode)
+    for extra in (("--unexpected",), ("extra",)):
+        bad = invoke(player_bin, "--delivery", *extra, timeout=15)
+        if (bad.returncode == 0 or bad.stdout or not bad.stderr or
+                "panic:" in bad.stderr or "DELIVERY_OK" in bad.stdout):
+            raise RuntimeError(f"unexpected player --delivery arguments accepted {extra!r}: exit={bad.returncode}")
+
+
 def check(package):
     with tempfile.TemporaryDirectory() as empty:
         def invoke(*args, timeout=120, input_text=None):
@@ -370,6 +392,9 @@ def check(package):
         if bad_routes.returncode == 0 or bad_routes.stdout or not bad_routes.stderr:
             raise RuntimeError(f"unexpected player --routes arguments accepted: {bad_routes}")
         print("player HTTP admin routes closed-set check OK")
+
+        verify_player_delivery(package / "roma-player", invoke)
+        print("player settlement delivery check OK")
         for _ in range(2):
             result = invoke(*launcher, "--broadcast")
             if (result.returncode or

@@ -1,6 +1,8 @@
-"""Unit tests for closed-set admin --verbose stderr verification in check.py."""
+"""Unit tests for black-box verification helpers in check.py."""
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -184,6 +186,76 @@ class VerifyInvalidPackStderrTests(unittest.TestCase):
                 self.CATALOG,
                 self.EMPTY_REASON,
             )
+
+
+class VerifyPlayerDeliveryTests(unittest.TestCase):
+    def test_accepts_standalone_delivery_ok(self):
+        for stdout in (
+            "DELIVERY_OK\n",
+            "login deferred\ntick delivered\nDELIVERY_OK\n",
+            "step 1\nDELIVERY_OK\nsummary\n",
+        ):
+            with self.subTest(stdout=stdout):
+                check.verify_player_delivery_output(stdout, "", 0)
+
+    def test_rejects_bad_delivery_output(self):
+        cases = (
+            ("nonzero_exit", "DELIVERY_OK\n", "", 1),
+            ("panic_in_stderr", "DELIVERY_OK\n", "panic: boom\n", 0),
+            ("empty_stdout", "", "", 0),
+            ("missing_newline", "DELIVERY_OK", "", 0),
+            ("crlf", "DELIVERY_OK\r\n", "", 0),
+            ("missing_marker", "step 1\nstep 2\n", "", 0),
+            ("substring_prefix", "PRE_DELIVERY_OK\n", "", 0),
+            ("substring_suffix", "DELIVERY_OK_EXTRA\n", "", 0),
+            ("duplicate_marker", "DELIVERY_OK\nDELIVERY_OK\n", "", 0),
+        )
+        for name, stdout, stderr, code in cases:
+            with self.subTest(case=name), self.assertRaises(RuntimeError):
+                check.verify_player_delivery_output(stdout, stderr, code)
+
+    def test_verify_player_delivery_invokes_only_flag_with_tick_budget_and_rejects_extra_args(self):
+        calls = []
+
+        def fake_invoke(*args, timeout=None):
+            calls.append((args, timeout))
+            if len(args) == 2 and args[1] == "--delivery":
+                return subprocess.CompletedProcess(args, 0, "step\nDELIVERY_OK\n", "")
+            return subprocess.CompletedProcess(args, 1, "", "roma-player: usage\n")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "roma-player"
+            binary.write_text("#!/bin/sh\n", encoding="utf-8")
+            check.verify_player_delivery(binary, fake_invoke)
+
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0][0], (binary, "--delivery"))
+        self.assertGreaterEqual(calls[0][1], 120)
+        self.assertEqual(calls[1][0], (binary, "--delivery", "--unexpected"))
+        self.assertEqual(calls[2][0], (binary, "--delivery", "extra"))
+
+    def test_verify_player_delivery_rejects_missing_binary_and_accepted_extra_args(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "roma-player"
+            with self.assertRaises(RuntimeError):
+                check.verify_player_delivery(missing, lambda *a, **kw: None)
+
+            binary = Path(tmp) / "roma-player"
+            binary.write_text("#!/bin/sh\n", encoding="utf-8")
+            bad_extra_results = (
+                ("exit_zero", subprocess.CompletedProcess((), 0, "", "usage\n")),
+                ("stdout_present", subprocess.CompletedProcess((), 1, "DELIVERY_OK\n", "usage\n")),
+                ("empty_stderr", subprocess.CompletedProcess((), 1, "", "")),
+                ("panic_stderr", subprocess.CompletedProcess((), 1, "", "panic: bad\n")),
+            )
+            for name, bad_res in bad_extra_results:
+                def fake_invoke(*args, timeout=None, res=bad_res):
+                    if len(args) == 2:
+                        return subprocess.CompletedProcess(args, 0, "DELIVERY_OK\n", "")
+                    return res
+
+                with self.subTest(case=name), self.assertRaises(RuntimeError):
+                    check.verify_player_delivery(binary, fake_invoke)
 
 
 if __name__ == "__main__":

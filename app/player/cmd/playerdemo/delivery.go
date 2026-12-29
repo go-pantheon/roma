@@ -1,0 +1,1215 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"maps"
+	"reflect"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/go-pantheon/fabrica-kit/profile"
+	"github.com/go-pantheon/fabrica-net/xnet"
+	plunder "github.com/go-pantheon/roma/app/player/internal/app/plunder/gate/domain"
+	storagebiz "github.com/go-pantheon/roma/app/player/internal/app/storage/gate/biz"
+	storagedo "github.com/go-pantheon/roma/app/player/internal/app/storage/gate/domain"
+	userbiz "github.com/go-pantheon/roma/app/player/internal/app/user/gate/biz"
+	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
+	"github.com/go-pantheon/roma/app/player/internal/core"
+	"github.com/go-pantheon/roma/gamedata"
+	msg "github.com/go-pantheon/roma/gen/api/client/message"
+	mod "github.com/go-pantheon/roma/gen/api/client/module"
+	seq "github.com/go-pantheon/roma/gen/api/client/sequence"
+	intra "github.com/go-pantheon/roma/gen/api/server/player/intra/v1"
+	"github.com/go-pantheon/roma/gen/app/player/handler"
+	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/settlement"
+	"github.com/go-pantheon/roma/pkg/universe/life"
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+const (
+	deliveryDemoBudget      = 45 * time.Second
+	deliveryWaitBudget      = 10 * time.Second
+	deliveryReceiptBSONKey  = "payment_delivery_receipt"
+	deliveryDemoStoreName   = "apple"
+	deliveryDemoDatabase    = "demo"
+	deliveryProductGift     = int64(1)
+	deliveryProductBigGift  = int64(2)
+	deliveryPriceGift       = int64(99)
+	deliveryPriceBigGift    = int64(999)
+	deliveryGiftItemAmount  = uint64(1000)
+	deliveryBigGiftAmount   = uint64(12000)
+	deliverySteakItemID     = int64(3)
+	deliveryPrimaryItemID   = int64(1)
+	deliveryUpdatedNickname = "Nova17"
+)
+
+type deliveryKey struct {
+	scope   string
+	store   string
+	transID string
+}
+
+func deliveryKeyOf(d settlement.Delivery) deliveryKey {
+	return deliveryKey{scope: d.Scope, store: d.Store, transID: d.TransID}
+}
+
+type ackFaultMode int
+
+const (
+	ackFaultNone ackFaultMode = iota
+	ackFaultUnknownCommitted
+	ackFaultUnknownUncommitted
+)
+
+type deliveryRecord struct {
+	order settlement.Delivery
+	acked bool
+	proof *settlement.DeliveryProof
+}
+
+// memoryDeliveryStore simulates only the external settlement delivery queue.
+// All grant, precheck, persistence and reconciliation logic runs in production Player code.
+type memoryDeliveryStore struct {
+	scope string
+
+	mu        sync.Mutex
+	changed   chan struct{}
+	nextSeq   int64
+	records   []*deliveryRecord
+	index     map[deliveryKey]*deliveryRecord
+	nextCalls int
+	getCalls  int
+	ackCalls  int
+	ackFault  ackFaultMode
+}
+
+func newMemoryDeliveryStore(scope string) *memoryDeliveryStore {
+	return &memoryDeliveryStore{
+		scope:   scope,
+		changed: make(chan struct{}),
+		index:   make(map[deliveryKey]*deliveryRecord),
+	}
+}
+
+func (s *memoryDeliveryStore) notifyLocked() {
+	close(s.changed)
+	s.changed = make(chan struct{})
+}
+
+func (s *memoryDeliveryStore) Scope() string {
+	return s.scope
+}
+
+func (s *memoryDeliveryStore) enqueue(transID string, uid, product, cents int64, prize map[int64]uint64) settlement.Delivery {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nextSeq++
+	order := settlement.Delivery{
+		Scope:   s.scope,
+		Store:   deliveryDemoStoreName,
+		TransID: transID,
+		UID:     uid,
+		Seq:     s.nextSeq,
+		Product: product,
+		Cents:   cents,
+		Prize:   maps.Clone(prize),
+	}
+	rec := &deliveryRecord{order: cloneDeliveryOrder(order)}
+	s.records = append(s.records, rec)
+	s.index[deliveryKeyOf(order)] = rec
+	s.notifyLocked()
+	return cloneDeliveryOrder(order)
+}
+
+func (s *memoryDeliveryStore) setNextAckFault(mode ackFaultMode) {
+	s.mu.Lock()
+	s.ackFault = mode
+	s.mu.Unlock()
+}
+
+func (s *memoryDeliveryStore) seedConflictingProof(order settlement.Delivery, proof settlement.DeliveryProof) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rec, ok := s.index[deliveryKeyOf(order)]; ok {
+		rec.acked = true
+		rec.proof = cloneDeliveryProof(&proof)
+		s.notifyLocked()
+	}
+}
+
+func (s *memoryDeliveryStore) NextPending(ctx context.Context, uid int64) (*settlement.Delivery, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if uid <= 0 {
+		return nil, settlement.ErrInvalid
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nextCalls++
+	defer s.notifyLocked()
+	for _, rec := range s.records {
+		if !rec.acked && rec.order.Scope == s.scope && rec.order.UID == uid {
+			cp := cloneDeliveryOrder(rec.order)
+			return &cp, nil
+		}
+	}
+	return nil, nil
+}
+
+func (s *memoryDeliveryStore) Get(ctx context.Context, order settlement.Delivery) (*settlement.DeliveryProof, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !order.Valid() {
+		return nil, settlement.ErrInvalid
+	}
+	if order.Scope != s.scope {
+		return nil, settlement.ErrConflict
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.getCalls++
+	defer s.notifyLocked()
+	rec, ok := s.index[deliveryKeyOf(order)]
+	if !ok {
+		return nil, settlement.ErrNotFound
+	}
+	if !reflect.DeepEqual(rec.order, order) {
+		return nil, settlement.ErrConflict
+	}
+	if !rec.acked {
+		return nil, nil
+	}
+	return cloneDeliveryProof(rec.proof), nil
+}
+
+func (s *memoryDeliveryStore) Ack(ctx context.Context, proof settlement.DeliveryProof) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !proof.Valid() {
+		return settlement.ErrInvalid
+	}
+	if proof.Order.Scope != s.scope {
+		return settlement.ErrConflict
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ackCalls++
+	defer s.notifyLocked()
+	fault := s.ackFault
+	s.ackFault = ackFaultNone
+
+	rec, ok := s.index[deliveryKeyOf(proof.Order)]
+	if !ok {
+		return settlement.ErrNotFound
+	}
+	if !reflect.DeepEqual(rec.order, proof.Order) {
+		return settlement.ErrConflict
+	}
+	if fault == ackFaultUnknownUncommitted {
+		return ownership.ErrUnknown
+	}
+	if rec.acked {
+		if reflect.DeepEqual(*rec.proof, proof) {
+			if fault == ackFaultUnknownCommitted {
+				return ownership.ErrUnknown
+			}
+			return nil
+		}
+		return settlement.ErrConflict
+	}
+	rec.acked = true
+	rec.proof = cloneDeliveryProof(&proof)
+	if fault == ackFaultUnknownCommitted {
+		return ownership.ErrUnknown
+	}
+	return nil
+}
+
+func (s *memoryDeliveryStore) isAcked(order settlement.Delivery) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.index[deliveryKeyOf(order)]
+	return ok && rec.acked
+}
+
+func (s *memoryDeliveryStore) ackedProof(order settlement.Delivery) *settlement.DeliveryProof {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.index[deliveryKeyOf(order)]
+	if !ok || !rec.acked {
+		return nil
+	}
+	return cloneDeliveryProof(rec.proof)
+}
+
+func (s *memoryDeliveryStore) counts() (nextCalls, getCalls, ackCalls int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.nextCalls, s.getCalls, s.ackCalls
+}
+
+func (s *memoryDeliveryStore) wait(ctx context.Context, pred func() bool) error {
+	waitCtx, cancel := context.WithTimeout(ctx, deliveryWaitBudget)
+	defer cancel()
+	for {
+		// Snapshot the notification channel before unlocking so pred can safely
+		// acquire s.mu without deadlock and no concurrent notifyLocked is missed.
+		s.mu.Lock()
+		ch := s.changed
+		s.mu.Unlock()
+		if pred() {
+			return nil
+		}
+		select {
+		case <-ch:
+		case <-waitCtx.Done():
+			return waitCtx.Err()
+		}
+	}
+}
+
+func cloneDeliveryOrder(d settlement.Delivery) settlement.Delivery {
+	d.Prize = maps.Clone(d.Prize)
+	return d
+}
+
+func cloneDeliveryProof(p *settlement.DeliveryProof) *settlement.DeliveryProof {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.Order = cloneDeliveryOrder(p.Order)
+	return &cp
+}
+
+type saveFaultMode int
+
+const (
+	saveFaultNone saveFaultMode = iota
+	saveFaultUnknownCommitted
+	saveFaultUnknownUncommitted
+)
+
+// deliveryUserRepo wraps memoryUserRepo to inject external storage Save-unknown faults
+// and lease-expiry owner handovers while preserving real BSON CAS semantics.
+type deliveryUserRepo struct {
+	*memoryUserRepo
+
+	faultMu   sync.Mutex
+	saveFault saveFaultMode
+	onSave    func()
+}
+
+func newDeliveryUserRepo(node *localNode) *deliveryUserRepo {
+	return &deliveryUserRepo{
+		memoryUserRepo: newMemoryUserRepo(node, false),
+	}
+}
+
+func (r *deliveryUserRepo) setNextSaveFault(mode saveFaultMode) {
+	r.faultMu.Lock()
+	r.saveFault = mode
+	r.faultMu.Unlock()
+}
+
+func (r *deliveryUserRepo) setOnSave(fn func()) {
+	r.faultMu.Lock()
+	r.onSave = fn
+	r.faultMu.Unlock()
+}
+
+func (r *deliveryUserRepo) Save(ctx context.Context, id int64, t ownership.Token, version int64, set bson.M) error {
+	r.faultMu.Lock()
+	fault := r.saveFault
+	r.saveFault = saveFaultNone
+	hook := r.onSave
+	r.faultMu.Unlock()
+
+	if hook != nil {
+		hook()
+	}
+	switch fault {
+	case saveFaultUnknownUncommitted:
+		return ownership.ErrUnknown
+	case saveFaultUnknownCommitted:
+		if err := r.memoryUserRepo.Save(ctx, id, t, version, set); err != nil {
+			return err
+		}
+		return ownership.ErrUnknown
+	default:
+		return r.memoryUserRepo.Save(ctx, id, t, version, set)
+	}
+}
+
+// handover simulates lease expiry after the old node retires so a fresh owner
+// can acquire Epoch+1 against the exact same persisted BSON snapshot.
+func (r *deliveryUserRepo) handover(oldNode, newNode *localNode) {
+	if oldNode != nil {
+		oldNode.Retire()
+	}
+	r.mu.Lock()
+	r.node = newNode
+	r.held = false
+	r.token = ownership.Token{Epoch: r.epoch}
+	r.mu.Unlock()
+}
+
+func (r *deliveryUserRepo) mutateDoc(fn func(bson.M)) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.exists {
+		return ownership.ErrMissing
+	}
+	fn(r.doc)
+	return nil
+}
+
+type deliveryPushTrace struct {
+	mu          sync.Mutex
+	itemPushes  int
+	otherPushes int
+}
+
+func (t *deliveryPushTrace) receive(out xnet.TunnelMessage) error {
+	resp, ok := out.(*intra.TunnelResponse)
+	if !ok {
+		return nil
+	}
+	defer handler.PutPlayerTunnelResponse(resp)
+	t.mu.Lock()
+	if resp.Mod == int32(mod.ModuleID_Storage) && resp.Seq == int32(seq.StorageSeq_PushItemUpdated) {
+		t.itemPushes++
+	} else {
+		t.otherPushes++
+	}
+	t.mu.Unlock()
+	return nil
+}
+
+func (t *deliveryPushTrace) itemPushCount() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.itemPushes
+}
+
+type deliveryRuntime struct {
+	repo    *deliveryUserRepo
+	mgr     *core.Manager
+	storage *storagedo.StorageDomain
+	users   *userbiz.UserUseCase
+}
+
+func newDeliveryRuntime(repo *deliveryUserRepo, store settlement.DeliveryStore, beforeUserTick func(core.Context) error) *deliveryRuntime {
+	log := slog.Default()
+	userDo := domain.NewUserDomain(repo)
+	mgr, _ := core.NewManager(log, repo.node, userDo)
+	inventory := storagedo.NewStorageDomain(log)
+	storagebiz.NewStorageUseCase(mgr, log, inventory, plunder.NewPlunderDomain(log))
+	if beforeUserTick != nil {
+		mgr.RegisterSecondTick(beforeUserTick)
+	}
+	uc := userbiz.NewUserUseCase(mgr, userDo, inventory, log)
+	if store != nil {
+		uc.SetDeliveryStore(store)
+	}
+	return &deliveryRuntime{
+		repo:    repo,
+		mgr:     mgr,
+		storage: inventory,
+		users:   uc,
+	}
+}
+
+func runDeliveryDemo(ctx context.Context, out io.Writer) error {
+	demoCtx, cancel := context.WithTimeout(ctx, deliveryDemoBudget)
+	defer cancel()
+
+	scope, err := settlement.DeliveryScope(profile.ProfileDev, demoColor, deliveryDemoDatabase)
+	if err != nil {
+		return err
+	}
+	if err := deliveryLoginAndOnline(demoCtx, scope, out); err != nil {
+		return err
+	}
+	if err := deliveryFullInventoryRetention(demoCtx, scope, out); err != nil {
+		return err
+	}
+	if err := deliveryLegacyAndCorrupt(demoCtx, scope, out); err != nil {
+		return err
+	}
+	if err := deliverySaveUnknown(demoCtx, scope, out); err != nil {
+		return err
+	}
+	if err := deliveryAckUnknownAndTakeover(demoCtx, scope, out); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(out, "DELIVERY_OK")
+	return err
+}
+
+func callLogin(s *life.Session, uc *userbiz.UserUseCase) (*msg.SCLogin, error) {
+	var reply *msg.SCLogin
+	err := s.Call(func(c life.Context, _ *ownership.Window) error {
+		var loginErr error
+		reply, loginErr = uc.Login(c.(core.Context), &msg.CSLogin{})
+		return loginErr
+	})
+	return reply, err
+}
+
+func deliveryLoginAndOnline(ctx context.Context, scope string, out io.Writer) error {
+	node := newLocalNode(rand.Text())
+	repo := newDeliveryUserRepo(node)
+	store := newMemoryDeliveryStore(scope)
+	otherOrder := store.enqueue("tx-other-uid", demoUID+1, deliveryProductGift, deliveryPriceGift, map[int64]uint64{deliveryPrimaryItemID: deliveryGiftItemAmount})
+	order1 := store.enqueue("tx-login-1", demoUID, deliveryProductGift, deliveryPriceGift, map[int64]uint64{deliveryPrimaryItemID: deliveryGiftItemAmount})
+
+	var (
+		regularTickMu      sync.Mutex
+		savesBeforeOrder2  int
+		order2Queued       bool
+		sawOrder2InRegTick bool
+	)
+	rt := newDeliveryRuntime(repo, store, func(c core.Context) error {
+		var bal uint64
+		if item := c.User().Storage().Items[deliveryPrimaryItemID]; item != nil {
+			bal = item.Amount()
+		}
+		regularTickMu.Lock()
+		// Regular second-tick callbacks must never observe unsaved Order 2 balance before checkpoint.
+		if order2Queued && bal == deliveryGiftItemAmount+deliveryBigGiftAmount && repo.Snapshot().saves <= savesBeforeOrder2 {
+			sawOrder2InRegTick = true
+		}
+		regularTickMu.Unlock()
+		return nil
+	})
+	pushes := new(deliveryPushTrace)
+	var ackCountAtSave atomic.Int64
+	repo.setOnSave(func() {
+		_, _, acks := store.counts()
+		ackCountAtSave.Store(int64(acks))
+	})
+
+	s, err := rt.mgr.Connect(demoGateContext(ctx, "delivery-login"), demoUID, core.NewResponser(pushes.receive))
+	if err != nil {
+		return finishPlayer(ctx, rt.mgr, err)
+	}
+	proof2, err := verifyLoginAndOnlineSession(ctx, rt, s, store, pushes, order1, otherOrder, &ackCountAtSave, &regularTickMu, &savesBeforeOrder2, &order2Queued, &sawOrder2InRegTick)
+	s.Close()
+	if err = finishPlayer(ctx, rt.mgr, err); err != nil {
+		return err
+	}
+	firstSnap := repo.Snapshot()
+	if err := checkRelease(node, repoSnapshot{}, firstSnap); err != nil {
+		return err
+	}
+
+	// Reload in a fresh manager: verify balances, preserved receipt, and zero duplicate grants.
+	reloadRT := newDeliveryRuntime(repo, store, nil)
+	reloadErr := verifyDeliveryReload(ctx, reloadRT, store, firstSnap.saves, proof2)
+	if err := finishPlayer(ctx, reloadRT.mgr, reloadErr); err != nil {
+		return err
+	}
+	if err := checkDeliveryRelease(node, firstSnap, repo.Snapshot()); err != nil {
+		return err
+	}
+	saved, err := savedUser(repo.memoryUserRepo)
+	if err != nil {
+		return err
+	}
+	wantTotal := deliveryGiftItemAmount + deliveryBigGiftAmount
+	if saved.Modules["storage"].GetStorage().GetItems()[deliveryPrimaryItemID] != wantTotal {
+		return errors.New("重载落盘后的库存余额异常")
+	}
+	_, err = fmt.Fprintln(out, "登录延迟可见、在线周期顺位兑现与重载幂等核对通过。")
+	return err
+}
+
+func checkDeliveryRelease(node ownership.Node, prev, snap repoSnapshot) error {
+	n := prev.acquires + 1
+	t := snap.lastToken
+	if !node.Valid() || !snap.exists || snap.held || snap.acquires != n || snap.releases != n ||
+		t != snap.releaseToken || t.Epoch != int64(n) || t.BootID != node.BootID() ||
+		t.ActivationID == "" || t.ActivationID == prev.lastToken.ActivationID {
+		return fmt.Errorf("第 %d 次激活的写权获取或释放记录异常", n)
+	}
+	if snap.saves < prev.saves || snap.version != int64(snap.saves) {
+		return fmt.Errorf("第 %d 次激活后版本或保存次数异常：%d，%d", n, snap.version, snap.saves)
+	}
+	return nil
+}
+
+func verifyLoginAndOnlineSession(
+	ctx context.Context,
+	rt *deliveryRuntime,
+	s *life.Session,
+	store *memoryDeliveryStore,
+	pushes *deliveryPushTrace,
+	order1 settlement.Delivery,
+	otherOrder settlement.Delivery,
+	ackCountAtSave *atomic.Int64,
+	regularTickMu *sync.Mutex,
+	savesBeforeOrder2 *int,
+	order2Queued *bool,
+	sawOrder2InRegTick *bool,
+) (*settlement.DeliveryProof, error) {
+	proof1, err := verifyLoginDeliveryStep(ctx, rt, s, store, pushes, order1, otherOrder, ackCountAtSave)
+	if err != nil {
+		return nil, err
+	}
+	return verifyOnlineDeliveryStep(ctx, rt, s, store, pushes, proof1, otherOrder, regularTickMu, savesBeforeOrder2, order2Queued, sawOrder2InRegTick)
+}
+
+func verifyLoginDeliveryStep(
+	ctx context.Context,
+	rt *deliveryRuntime,
+	s *life.Session,
+	store *memoryDeliveryStore,
+	pushes *deliveryPushTrace,
+	order1 settlement.Delivery,
+	otherOrder settlement.Delivery,
+	ackCountAtSave *atomic.Int64,
+) (*settlement.DeliveryProof, error) {
+	beforeSaves := rt.repo.Snapshot().saves
+	var (
+		loginReply       *msg.SCLogin
+		savesInsideLogin int
+		acksInsideLogin  int
+		tok              = s.Token()
+	)
+	if err := s.Call(func(c life.Context, _ *ownership.Window) error {
+		var loginErr error
+		loginReply, loginErr = rt.users.Login(c.(core.Context), &msg.CSLogin{})
+		savesInsideLogin = rt.repo.Snapshot().saves
+		_, _, acksInsideLogin = store.counts()
+		return loginErr
+	}); err != nil {
+		return nil, err
+	}
+	rt.repo.setOnSave(nil)
+	if loginReply.GetCode() != msg.SCLogin_Succeeded || loginReply.GetUser().GetStorage().GetItems()[deliveryPrimaryItemID] != 0 {
+		return nil, errors.New("登录回包泄露了未保存的新订单余额")
+	}
+	if savesInsideLogin != beforeSaves || acksInsideLogin != 0 || ackCountAtSave.Load() != 0 || pushes.itemPushCount() != 0 {
+		return nil, errors.New("登录同轮出现了同步保存、同轮推送或同轮 ack")
+	}
+	saveAfterOrder1 := rt.repo.Snapshot()
+	if saveAfterOrder1.saves <= beforeSaves {
+		return nil, errors.New("登录兑现后未由 Worker 异步落盘")
+	}
+	if err := store.wait(ctx, func() bool { return store.isAcked(order1) }); err != nil {
+		return nil, fmt.Errorf("等待登录单周期 ack 超时: %w", err)
+	}
+	if store.isAcked(otherOrder) {
+		return nil, errors.New("其他用户的待发订单被错误兑现")
+	}
+	proof1 := store.ackedProof(order1)
+	if proof1 == nil || proof1.Version != saveAfterOrder1.version ||
+		proof1.Epoch != tok.Epoch || proof1.BootID != tok.BootID || proof1.ActivationID != tok.ActivationID {
+		return nil, errors.New("登录单持久化证明与快照版本或写权令牌不符")
+	}
+	replyAfterOrder1, err := callLogin(s, rt.users)
+	if err != nil {
+		return nil, err
+	}
+	if replyAfterOrder1.GetUser().GetStorage().GetItems()[deliveryPrimaryItemID] != deliveryGiftItemAmount {
+		return nil, errors.New("登录单持久化后正式登录未见到余额")
+	}
+	return proof1, nil
+}
+
+func verifyOnlineDeliveryStep(
+	ctx context.Context,
+	rt *deliveryRuntime,
+	s *life.Session,
+	store *memoryDeliveryStore,
+	pushes *deliveryPushTrace,
+	proof1 *settlement.DeliveryProof,
+	otherOrder settlement.Delivery,
+	regularTickMu *sync.Mutex,
+	savesBeforeOrder2 *int,
+	order2Queued *bool,
+	sawOrder2InRegTick *bool,
+) (*settlement.DeliveryProof, error) {
+	tok := s.Token()
+	rt.repo.setOnSave(nil)
+	regularTickMu.Lock()
+	*savesBeforeOrder2 = rt.repo.Snapshot().saves
+	*order2Queued = true
+	regularTickMu.Unlock()
+	order2 := store.enqueue("tx-online-2", demoUID, deliveryProductBigGift, deliveryPriceBigGift, map[int64]uint64{deliveryPrimaryItemID: deliveryBigGiftAmount})
+	if err := store.wait(ctx, func() bool { return store.isAcked(order2) }); err != nil {
+		return nil, fmt.Errorf("等待在线周期单兑现与 ack 超时: %w", err)
+	}
+	if store.isAcked(otherOrder) {
+		return nil, errors.New("在线周期错误兑现了其他用户的订单")
+	}
+	regularTickMu.Lock()
+	leaked := *sawOrder2InRegTick
+	regularTickMu.Unlock()
+	if leaked || pushes.itemPushCount() != 0 {
+		return nil, errors.New("在线周期兑现未排在常规库存回调之后或触发了同轮推送")
+	}
+	proof2 := store.ackedProof(order2)
+	if proof2 == nil || proof2.Version <= proof1.Version || proof2.Epoch != tok.Epoch {
+		return nil, errors.New("在线周期单持久化证明异常")
+	}
+
+	// Ordinary gameplay write must succeed and preserve the historical delivery proof unchanged.
+	var receiptAfterName *settlement.DeliveryProof
+	if err := s.Call(func(c life.Context, _ *ownership.Window) error {
+		reply, err := rt.users.UpdateName(c.(core.Context), &msg.CSUpdateName{Name: deliveryUpdatedNickname})
+		if err != nil {
+			return err
+		}
+		if reply.GetCode() != msg.SCUpdateName_Succeeded {
+			return fmt.Errorf("普通改名业务受影响: %s", reply.GetCode())
+		}
+		c.ChangedImmediately()
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if err := s.Call(func(c life.Context, _ *ownership.Window) error {
+		receiptAfterName = cloneDeliveryProof(c.(core.Context).User().DeliveryReceipt)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if !reflect.DeepEqual(receiptAfterName, proof2) {
+		return nil, errors.New("普通业务保存改写了历史兑现证明")
+	}
+	replyAfterOnline, err := callLogin(s, rt.users)
+	if err != nil {
+		return nil, err
+	}
+	wantTotal := deliveryGiftItemAmount + deliveryBigGiftAmount
+	if replyAfterOnline.GetUser().GetStorage().GetItems()[deliveryPrimaryItemID] != wantTotal ||
+		replyAfterOnline.GetUser().GetBasic().GetName() != deliveryUpdatedNickname {
+		return nil, errors.New("在线周期单兑现后正式查询余额或昵称不符")
+	}
+	return proof2, nil
+}
+
+func verifyDeliveryReload(ctx context.Context, rt *deliveryRuntime, store *memoryDeliveryStore, prevSaves int, wantProof *settlement.DeliveryProof) error {
+	s, err := rt.mgr.Connect(demoGateContext(ctx, "delivery-reload"), demoUID, core.NewResponser(discardSend))
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	reply, err := callLogin(s, rt.users)
+	if err != nil {
+		return err
+	}
+	wantTotal := deliveryGiftItemAmount + deliveryBigGiftAmount
+	if reply.GetUser().GetStorage().GetItems()[deliveryPrimaryItemID] != wantTotal ||
+		reply.GetUser().GetBasic().GetName() != deliveryUpdatedNickname {
+		return errors.New("重载后余额或昵称不符")
+	}
+	beforeNext, _, _ := store.counts()
+	if err := store.wait(ctx, func() bool {
+		next, _, _ := store.counts()
+		return next >= beforeNext+1
+	}); err != nil {
+		return err
+	}
+	if rt.repo.Snapshot().saves != prevSaves {
+		return errors.New("无新单重载在周期检查中出现了立即落盘")
+	}
+	return s.Call(func(c life.Context, _ *ownership.Window) error {
+		u := c.(core.Context).User()
+		got := u.Storage().EncodeClient().Items[deliveryPrimaryItemID]
+		if got != wantTotal {
+			return fmt.Errorf("重载后出现重复发奖: got=%d want=%d", got, wantTotal)
+		}
+		if !reflect.DeepEqual(u.DeliveryReceipt, wantProof) {
+			return errors.New("重载后历史兑现证明丢失或被篡改")
+		}
+		return nil
+	})
+}
+
+func deliveryFullInventoryRetention(ctx context.Context, scope string, out io.Writer) error {
+	node := newLocalNode(rand.Text())
+	repo := newDeliveryUserRepo(node)
+	store := newMemoryDeliveryStore(scope)
+	rt := newDeliveryRuntime(repo, store, nil)
+
+	s, err := rt.mgr.Connect(demoGateContext(ctx, "delivery-cap"), demoUID, core.NewResponser(discardSend))
+	if err != nil {
+		return finishPlayer(ctx, rt.mgr, err)
+	}
+	runErr := verifyFullInventorySession(ctx, rt, s, store)
+	s.Close()
+	if err := finishPlayer(ctx, rt.mgr, runErr); err != nil {
+		return err
+	}
+	if err := checkRelease(node, repoSnapshot{}, repo.Snapshot()); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(out, "满仓整单预检保留与腾出容量后自动恢复核对通过。")
+	return err
+}
+
+func verifyFullInventorySession(ctx context.Context, rt *deliveryRuntime, s *life.Session, store *memoryDeliveryStore) error {
+	// Fill Steak (item 3, Max=100) to 95 so an order granting {1: 500, 3: 10} overflows item 3.
+	if err := s.Call(func(c life.Context, _ *ownership.Window) error {
+		prize, err := gamedata.TryNewItemPrize(deliverySteakItemID, 85)
+		if err != nil {
+			return err
+		}
+		if err := rt.storage.Add(c.(core.Context), storagedo.WithItems(prize), storagedo.WithSilent(true)); err != nil {
+			return err
+		}
+		c.ChangedImmediately()
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	orderBlocked := store.enqueue("tx-cap-1", demoUID, deliveryProductGift, deliveryPriceGift, map[int64]uint64{
+		deliveryPrimaryItemID: 500,
+		deliverySteakItemID:   10,
+	})
+	orderBehind := store.enqueue("tx-cap-2", demoUID, deliveryProductGift, deliveryPriceGift, map[int64]uint64{
+		deliveryPrimaryItemID: 200,
+	})
+
+	if _, err := callLogin(s, rt.users); err != nil {
+		return err
+	}
+	beforeNext, _, _ := store.counts()
+	if err := store.wait(ctx, func() bool {
+		next, _, _ := store.counts()
+		return next >= beforeNext+2
+	}); err != nil {
+		return err
+	}
+	if store.isAcked(orderBlocked) || store.isAcked(orderBehind) {
+		return errors.New("满仓阻塞期间订单被错误确认或越序发放")
+	}
+	if err := s.Call(func(c life.Context, _ *ownership.Window) error {
+		items := c.(core.Context).User().Storage().EncodeClient().Items
+		if items[deliveryPrimaryItemID] != 0 || items[deliverySteakItemID] != 95 {
+			return fmt.Errorf("满仓订单出现部分发放或截断: item1=%d item3=%d", items[deliveryPrimaryItemID], items[deliverySteakItemID])
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	// Consume 50 Steak (95 -> 45) to free capacity well below Max=100, then wait for real ticks.
+	if err := s.Call(func(c life.Context, _ *ownership.Window) error {
+		costs, err := gamedata.TryNewCosts(map[int64]uint64{deliverySteakItemID: 50})
+		if err != nil {
+			return err
+		}
+		if err := rt.storage.Cost(c.(core.Context), costs); err != nil {
+			return err
+		}
+		c.ChangedImmediately()
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := store.wait(ctx, func() bool {
+		return store.isAcked(orderBlocked) && store.isAcked(orderBehind)
+	}); err != nil {
+		return fmt.Errorf("腾出容量后等待整单重试恢复超时: %w", err)
+	}
+	reply, err := callLogin(s, rt.users)
+	if err != nil {
+		return err
+	}
+	items := reply.GetUser().GetStorage().GetItems()
+	if items[deliveryPrimaryItemID] != 700 || items[deliverySteakItemID] < 55 || items[deliverySteakItemID] > 100 {
+		return fmt.Errorf("容量恢复后整单余额异常: item1=%d item3=%d", items[deliveryPrimaryItemID], items[deliverySteakItemID])
+	}
+	return nil
+}
+
+func deliveryLegacyAndCorrupt(ctx context.Context, scope string, out io.Writer) error {
+	node := newLocalNode(rand.Text())
+	repo := newDeliveryUserRepo(node)
+
+	// 1. Create a legacy save with delivery disabled (no payment_delivery_receipt field).
+	legacyRT := newDeliveryRuntime(repo, nil, nil)
+	s, err := legacyRT.mgr.Connect(demoGateContext(ctx, "delivery-legacy"), demoUID, core.NewResponser(discardSend))
+	if err != nil {
+		return finishPlayer(ctx, legacyRT.mgr, err)
+	}
+	_, loginErr := callLogin(s, legacyRT.users)
+	s.Close()
+	if err := finishPlayer(ctx, legacyRT.mgr, loginErr); err != nil {
+		return err
+	}
+	doc, err := repo.Doc()
+	if err != nil {
+		return err
+	}
+	if _, exists := doc[deliveryReceiptBSONKey]; exists {
+		return errors.New("未启用兑现的旧档不应包含兑现证明字段")
+	}
+
+	// 2. Reload legacy save with delivery enabled and complete one order.
+	store := newMemoryDeliveryStore(scope)
+	order := store.enqueue("tx-legacy-1", demoUID, deliveryProductGift, deliveryPriceGift, map[int64]uint64{deliveryPrimaryItemID: 100})
+	rt := newDeliveryRuntime(repo, store, nil)
+	s2, err := rt.mgr.Connect(demoGateContext(ctx, "delivery-legacy-on"), demoUID, core.NewResponser(discardSend))
+	if err != nil {
+		return finishPlayer(ctx, rt.mgr, err)
+	}
+	runErr := func() error {
+		if _, err := callLogin(s2, rt.users); err != nil {
+			return err
+		}
+		return store.wait(ctx, func() bool { return store.isAcked(order) })
+	}()
+	s2.Close()
+	if err := finishPlayer(ctx, rt.mgr, runErr); err != nil {
+		return err
+	}
+
+	// 3. Corrupt payment_delivery_receipt in persisted BSON and verify load is rejected.
+	if err := repo.mutateDoc(func(d bson.M) {
+		d[deliveryReceiptBSONKey] = "corrupt-receipt"
+	}); err != nil {
+		return err
+	}
+	badRT := newDeliveryRuntime(repo, store, nil)
+	badSession, loadErr := badRT.mgr.Connect(demoGateContext(ctx, "delivery-corrupt"), demoUID, core.NewResponser(discardSend))
+	if badSession != nil {
+		badSession.Close()
+	}
+	stopErr := finishPlayer(ctx, badRT.mgr, nil)
+	if loadErr == nil {
+		return errors.New("损坏的兑现证明未被拒绝加载")
+	}
+	if stopErr != nil {
+		return stopErr
+	}
+	_, err = fmt.Fprintln(out, "旧档向下兼容与损坏证明拒载核对通过。")
+	return err
+}
+
+func deliverySaveUnknown(ctx context.Context, scope string, out io.Writer) error {
+	if err := verifySaveUnknownCommitted(ctx, scope); err != nil {
+		return err
+	}
+	if err := verifySaveUnknownUncommitted(ctx, scope); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintln(out, "Save 未知结果（已落盘与未落盘）停写及重载对账核对通过。")
+	return err
+}
+
+func verifySaveUnknownCommitted(ctx context.Context, scope string) error {
+	node1 := newLocalNode(rand.Text())
+	repo := newDeliveryUserRepo(node1)
+	store := newMemoryDeliveryStore(scope)
+	// First establish version 1 cleanly so only the delivery Save fails unknown.
+	rt1 := newDeliveryRuntime(repo, store, nil)
+	s1, err := rt1.mgr.Connect(demoGateContext(ctx, "save-unk-c1"), demoUID, core.NewResponser(discardSend))
+	if err != nil {
+		return finishPlayer(ctx, rt1.mgr, err)
+	}
+	order1 := store.enqueue("tx-save-unk-c1", demoUID, deliveryProductGift, deliveryPriceGift, map[int64]uint64{deliveryPrimaryItemID: 1000})
+	order2 := store.enqueue("tx-save-unk-c2", demoUID, deliveryProductGift, deliveryPriceGift, map[int64]uint64{deliveryPrimaryItemID: 500})
+	repo.setNextSaveFault(saveFaultUnknownCommitted)
+	_, err = callLogin(s1, rt1.users)
+	s1.Close()
+	stopErr := finishPlayer(ctx, rt1.mgr, nil)
+	if !errors.Is(err, ownership.ErrUnknown) && !errors.Is(stopErr, ownership.ErrUnknown) {
+		return fmt.Errorf("Save 未知（已落盘）未触发停写退出: %w", errors.Join(err, stopErr))
+	}
+	if store.isAcked(order1) {
+		return errors.New("Save 未知时不应提前确认订单")
+	}
+
+	// Takeover on fresh node: persisted snapshot already has order1 items + receipt; must ack without double-grant and advance to order2.
+	node2 := newLocalNode(rand.Text())
+	repo.handover(node1, node2)
+	rt2 := newDeliveryRuntime(repo, store, nil)
+	s2, err := rt2.mgr.Connect(demoGateContext(ctx, "save-unk-c2"), demoUID, core.NewResponser(discardSend))
+	if err != nil {
+		return finishPlayer(ctx, rt2.mgr, err)
+	}
+	runErr := func() error {
+		if _, err := callLogin(s2, rt2.users); err != nil {
+			return err
+		}
+		if err := store.wait(ctx, func() bool {
+			return store.isAcked(order1) && store.isAcked(order2)
+		}); err != nil {
+			return err
+		}
+		reply, err := callLogin(s2, rt2.users)
+		if err != nil {
+			return err
+		}
+		if got := reply.GetUser().GetStorage().GetItems()[deliveryPrimaryItemID]; got != 1500 {
+			return fmt.Errorf("Save 未知（已落盘）重载后余额异常: got=%d want=1500", got)
+		}
+		return nil
+	}()
+	s2.Close()
+	return finishPlayer(ctx, rt2.mgr, runErr)
+}
+
+func verifySaveUnknownUncommitted(ctx context.Context, scope string) error {
+	node1 := newLocalNode(rand.Text())
+	repo := newDeliveryUserRepo(node1)
+	store := newMemoryDeliveryStore(scope)
+	rt1 := newDeliveryRuntime(repo, store, nil)
+	s1, err := rt1.mgr.Connect(demoGateContext(ctx, "save-unk-u1"), demoUID, core.NewResponser(discardSend))
+	if err != nil {
+		return finishPlayer(ctx, rt1.mgr, err)
+	}
+	order := store.enqueue("tx-save-unk-u1", demoUID, deliveryProductGift, deliveryPriceGift, map[int64]uint64{deliveryPrimaryItemID: 300})
+	repo.setNextSaveFault(saveFaultUnknownUncommitted)
+	_, err = callLogin(s1, rt1.users)
+	s1.Close()
+	stopErr := finishPlayer(ctx, rt1.mgr, nil)
+	if !errors.Is(err, ownership.ErrUnknown) && !errors.Is(stopErr, ownership.ErrUnknown) {
+		return fmt.Errorf("Save 未知（未落盘）未触发停写退出: %w", errors.Join(err, stopErr))
+	}
+	if store.isAcked(order) {
+		return errors.New("Save 未知（未落盘）不应确认订单")
+	}
+
+	node2 := newLocalNode(rand.Text())
+	repo.handover(node1, node2)
+	rt2 := newDeliveryRuntime(repo, store, nil)
+	s2, err := rt2.mgr.Connect(demoGateContext(ctx, "save-unk-u2"), demoUID, core.NewResponser(discardSend))
+	if err != nil {
+		return finishPlayer(ctx, rt2.mgr, err)
+	}
+	runErr := func() error {
+		if _, err := callLogin(s2, rt2.users); err != nil {
+			return err
+		}
+		if err := store.wait(ctx, func() bool { return store.isAcked(order) }); err != nil {
+			return err
+		}
+		reply, err := callLogin(s2, rt2.users)
+		if err != nil {
+			return err
+		}
+		if got := reply.GetUser().GetStorage().GetItems()[deliveryPrimaryItemID]; got != 300 {
+			return fmt.Errorf("Save 未知（未落盘）重载后余额异常: got=%d want=300", got)
+		}
+		return nil
+	}()
+	s2.Close()
+	return finishPlayer(ctx, rt2.mgr, runErr)
+}
+
+func deliveryAckUnknownAndTakeover(ctx context.Context, scope string, out io.Writer) error {
+	if err := verifyAckUnknown(ctx, scope, ackFaultUnknownCommitted); err != nil {
+		return err
+	}
+	if err := verifyAckUnknown(ctx, scope, ackFaultUnknownUncommitted); err != nil {
+		return err
+	}
+	if err := verifyTakeoverAndLateAck(ctx, scope); err != nil {
+		return err
+	}
+	if err := verifyConflictingProofBlocksAdvance(ctx, scope); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintln(out, "Ack 未知重读、换主接管、旧主迟到 ack 与冲突阻断核对通过。")
+	return err
+}
+
+func verifyAckUnknown(ctx context.Context, scope string, mode ackFaultMode) error {
+	node := newLocalNode(rand.Text())
+	repo := newDeliveryUserRepo(node)
+	store := newMemoryDeliveryStore(scope)
+	order1 := store.enqueue("tx-ack-unk-1", demoUID, deliveryProductGift, deliveryPriceGift, map[int64]uint64{deliveryPrimaryItemID: 400})
+	order2 := store.enqueue("tx-ack-unk-2", demoUID, deliveryProductGift, deliveryPriceGift, map[int64]uint64{deliveryPrimaryItemID: 200})
+
+	rt := newDeliveryRuntime(repo, store, nil)
+	s, err := rt.mgr.Connect(demoGateContext(ctx, "ack-unk"), demoUID, core.NewResponser(discardSend))
+	if err != nil {
+		return finishPlayer(ctx, rt.mgr, err)
+	}
+	runErr := func() error {
+		store.setNextAckFault(mode)
+		if _, err := callLogin(s, rt.users); err != nil {
+			return err
+		}
+		if err := store.wait(ctx, func() bool {
+			return store.isAcked(order1) && store.isAcked(order2)
+		}); err != nil {
+			return err
+		}
+		_, getCalls, _ := store.counts()
+		if getCalls == 0 {
+			return errors.New("Ack 结果未知后未通过 Get 重读核对")
+		}
+		reply, err := callLogin(s, rt.users)
+		if err != nil {
+			return err
+		}
+		if got := reply.GetUser().GetStorage().GetItems()[deliveryPrimaryItemID]; got != 600 {
+			return fmt.Errorf("Ack 未知恢复后余额异常: got=%d want=600", got)
+		}
+		return nil
+	}()
+	s.Close()
+	return finishPlayer(ctx, rt.mgr, runErr)
+}
+
+func verifyTakeoverAndLateAck(ctx context.Context, scope string) error {
+	node1 := newLocalNode(rand.Text())
+	repo := newDeliveryUserRepo(node1)
+	store := newMemoryDeliveryStore(scope)
+	order1 := store.enqueue("tx-takeover-1", demoUID, deliveryProductGift, deliveryPriceGift, map[int64]uint64{deliveryPrimaryItemID: 700})
+
+	// Owner 1 delivers and durably persists order1's receipt, then retires before Ack completes.
+	rt1 := newDeliveryRuntime(repo, store, nil)
+	s1, err := rt1.mgr.Connect(demoGateContext(ctx, "takeover-1"), demoUID, core.NewResponser(discardSend))
+	if err != nil {
+		return finishPlayer(ctx, rt1.mgr, err)
+	}
+	var oldProof *settlement.DeliveryProof
+	if _, err := callLogin(s1, rt1.users); err != nil {
+		s1.Close()
+		return finishPlayer(ctx, rt1.mgr, err)
+	}
+	if err := s1.Call(func(c life.Context, _ *ownership.Window) error {
+		oldProof = cloneDeliveryProof(c.(core.Context).User().DeliveryReceipt)
+		return nil
+	}); err != nil {
+		s1.Close()
+		return finishPlayer(ctx, rt1.mgr, err)
+	}
+	if oldProof == nil || oldProof.Epoch != 1 || oldProof.BootID != node1.BootID() {
+		s1.Close()
+		_ = finishPlayer(ctx, rt1.mgr, nil)
+		return errors.New("旧主持久化证明缺失或代次异常")
+	}
+
+	// Simulate node1 losing ownership before acking: node1 is fenced, cannot accept new work.
+	node2 := newLocalNode(rand.Text())
+	repo.handover(node1, node2)
+	if node1.Valid() {
+		s1.Close()
+		_ = finishPlayer(ctx, rt1.mgr, nil)
+		return errors.New("旧主退场后仍有效")
+	}
+	if err := s1.Call(func(life.Context, *ownership.Window) error { return nil }); err == nil {
+		s1.Close()
+		_ = finishPlayer(ctx, rt1.mgr, nil)
+		return errors.New("旧主失权后仍接受了新请求")
+	}
+	s1.Close()
+	_ = finishPlayer(ctx, rt1.mgr, nil)
+
+	// Enqueue order2, then let Owner 2 take over, inherit oldProof, ack order1, and advance to order2.
+	order2 := store.enqueue("tx-takeover-2", demoUID, deliveryProductGift, deliveryPriceGift, map[int64]uint64{deliveryPrimaryItemID: 800})
+	rt2 := newDeliveryRuntime(repo, store, nil)
+	s2, err := rt2.mgr.Connect(demoGateContext(ctx, "takeover-2"), demoUID, core.NewResponser(discardSend))
+	if err != nil {
+		return finishPlayer(ctx, rt2.mgr, err)
+	}
+	runErr := func() error {
+		if _, err := callLogin(s2, rt2.users); err != nil {
+			return err
+		}
+		if err := store.wait(ctx, func() bool {
+			return store.isAcked(order1) && store.isAcked(order2)
+		}); err != nil {
+			return err
+		}
+		proof1 := store.ackedProof(order1)
+		proof2 := store.ackedProof(order2)
+		if !reflect.DeepEqual(proof1, oldProof) {
+			return errors.New("新主接管未沿用旧主已落盘的原证明确认旧单")
+		}
+		if proof2 == nil || proof2.Epoch != 2 || proof2.BootID != node2.BootID() {
+			return errors.New("新主新单证明代次或节点标识异常")
+		}
+
+		// Late Ack from Owner 1 for its own order1 is idempotent; trying to use Owner 1's identity on order2 is rejected.
+		if err := store.Ack(ctx, *oldProof); err != nil {
+			return fmt.Errorf("旧主迟到确认原单失败: %w", err)
+		}
+		forged := *oldProof
+		forged.Order = cloneDeliveryOrder(order2)
+		if err := store.Ack(ctx, forged); !errors.Is(err, settlement.ErrConflict) {
+			return fmt.Errorf("旧主迟到提交未被阻断跨单覆盖: %w", err)
+		}
+		reply, err := callLogin(s2, rt2.users)
+		if err != nil {
+			return err
+		}
+		if got := reply.GetUser().GetStorage().GetItems()[deliveryPrimaryItemID]; got != 1500 {
+			return fmt.Errorf("换主接管后余额异常: got=%d want=1500", got)
+		}
+		return nil
+	}()
+	s2.Close()
+	return finishPlayer(ctx, rt2.mgr, runErr)
+}
+
+func verifyConflictingProofBlocksAdvance(ctx context.Context, scope string) error {
+	node := newLocalNode(rand.Text())
+	repo := newDeliveryUserRepo(node)
+	store := newMemoryDeliveryStore(scope)
+	order1 := store.enqueue("tx-conflict-1", demoUID, deliveryProductGift, deliveryPriceGift, map[int64]uint64{deliveryPrimaryItemID: 111})
+
+	rt := newDeliveryRuntime(repo, store, nil)
+	s, err := rt.mgr.Connect(demoGateContext(ctx, "delivery-conflict"), demoUID, core.NewResponser(discardSend))
+	if err != nil {
+		return finishPlayer(ctx, rt.mgr, err)
+	}
+	runErr := func() error {
+		if _, err := callLogin(s, rt.users); err != nil {
+			return err
+		}
+		var receipt *settlement.DeliveryProof
+		if err := s.Call(func(c life.Context, _ *ownership.Window) error {
+			receipt = cloneDeliveryProof(c.(core.Context).User().DeliveryReceipt)
+			return nil
+		}); err != nil {
+			return err
+		}
+		if receipt == nil {
+			return errors.New("冲突测试未产生持久化证明")
+		}
+		bad := *receipt
+		bad.ActivationID = "foreign-activation"
+		store.seedConflictingProof(order1, bad)
+		order2 := store.enqueue("tx-conflict-2", demoUID, deliveryProductGift, deliveryPriceGift, map[int64]uint64{deliveryPrimaryItemID: 222})
+
+		_, beforeGet, beforeAck := store.counts()
+		if err := store.wait(ctx, func() bool {
+			_, g, a := store.counts()
+			return g+a >= beforeGet+beforeAck+2
+		}); err != nil {
+			return err
+		}
+		if store.isAcked(order2) {
+			return errors.New("历史证明冲突时错误推进到了下一单")
+		}
+		return s.Call(func(c life.Context, _ *ownership.Window) error {
+			if got := c.(core.Context).User().Storage().EncodeClient().Items[deliveryPrimaryItemID]; got != 111 {
+				return fmt.Errorf("历史证明冲突时错误发放了下一单: got=%d want=111", got)
+			}
+			return nil
+		})
+	}()
+	s.Close()
+	return finishPlayer(ctx, rt.mgr, runErr)
+}

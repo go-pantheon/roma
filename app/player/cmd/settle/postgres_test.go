@@ -180,7 +180,7 @@ func TestOrderProjection(t *testing.T) {
 	var p payment
 	f.call(t, "authorize", auth, &p)
 	require.Equal(t, settlement.Pending, p.State)
-	pay := payments{f.DB}
+	pay := payments{db: f.DB}
 	order := domain.Order{Store: pkg.StoreGoogle, TransID: "tx", UID: 42, Info: domain.OrderInfo{
 		Purchase:    domain.Purchase{App: "game", ProductID: "108", Token: "test", PurchasedMS: 1000},
 		Entitlement: domain.Entitlement{ProductID: 8, Cents: 99, Prize: map[int64]uint64{7: 11}},
@@ -220,7 +220,7 @@ func TestOrderProjection(t *testing.T) {
 func TestOrderCancelRace(t *testing.T) {
 	t.Parallel()
 	f := setup(t)
-	pay := payments{f.DB}
+	pay := payments{db: f.DB}
 	ctx := t.Context()
 	for i := range 8 {
 		id := fmt.Sprint(i)

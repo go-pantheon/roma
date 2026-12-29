@@ -94,3 +94,12 @@ Player、Room 与 Broadcaster 继续沿用现有 YAML `endpoints` 数组，经�
 - **配置与兼容**：未设置环境变量 `PANTHEON_ETCD_CLUSTER_ID` 时保留旧单地址兼容（仅允许 1 个非空地址，拒绝 0 个或多地址）。设置 `PANTHEON_ETCD_CLUSTER_ID` 后（含单地址），显式空值、零值、前导零或非十进制正 `uint64` 均拒绝；`endpoints` 须满足 1..16 个去重地址，沿用 Janus `host:port` 语法（合法公网/内网全局单播 IP 或小写 DNS 标签，拒绝环回地址 `127.0.0.1`、`::1`、`localhost`、非规范写法及端口越界）。跨服务与 Janus `PANTHEON_GATE_CLUSTER_ID` 共用同一受信 etcd 集群 ID。
 - **启动预检与运行期护栏**：客户端构造配置有界 `DialTimeout`（3s）以约束认证等建连路径；在 `StartForSlot` 首次 `Grant` 之前对全部配置地址执行有界 `Status` 预检，任一地址超时或 `Header.ClusterId` 不一致时直接失败且零租约、零写入。后续准入、`Grant`、建档与发布 `Txn`、`Alive`、`KeepAliveOnce`、`TimeToLive`、探针轮转、摘除与 `LeaseRevoke` 均在写前与响应后校验 `Header.ClusterId` 与客户端地址/活动连接未漂移（`sameTarget` / `BoundTo`），发现端点漂移立即失权并停止接纳新请求，避免向计划外地址写入，同时禁止对结果未知的写事务盲目重放。同集群单地址失效时由 `clientv3` 原生切换至剩余健康地址，boot 租约与注册租约以原租约 ID 继续续约与退场；租约丢失或地址漂移立即触发围栏退出。
 - **离线验证与回退**：独立离线演示入口位于 `cmd/romaregistry`（编译产物 `roma-registry`，无参数运行，成功末行输出 `ROMA_REGISTRY_OK`，失败或传入参数非零退出），使用两个环回 TCP gRPC 服务仅模拟 etcd 后端，经生产配置解析、`StartForSlot` 与 `admission.NewRegistrarInDir` 真实演练混集群零写入拒绝、单节点失效原生切换与租约续期、以及运行期地址漂移围栏。如需回退至单地址模式，须先按正常流程排空并等待旧租约释放、由运维清理残留 `/pantheon-local/pending/` 后再切回单地址配置或回退至 Roma 基线 `6c76a2e`。
+
+## 结算自动兑现（R51）
+
+支付结算自动兑现由环境变量 `PANTHEON_PAYMENT_DELIVERY` 显式开关控制（未设置或 `0` 关闭，`1` 开启，其他值启动拒绝），默认关闭，不回填历史订单，不改动 PvP、旧管理订单接口或 `projection.delivered`。
+
+- **范围绑定与正式接入**：`settlement.Init` 显式建表；`settle` 在 `payment_intents → orders + settlement_outbox` 成功同一事务中，启用开关时写入独立待发队列并冻结 `scope/store/trans_id/uid/product/cents/prize` 内容，兑现期不再重算奖品。Player 服务端在正式 Wire（`app/player/internal/app/user/gate/biz.NewDeliveryStore` + `ProvideUserUseCase`，保留 `NewUserUseCase` 签名并通过 `SetDeliveryStore` 注入）中校验 `PANTHEON_PAYMENT_DELIVERY` 与 `settlement_scope`（`profile`/`color`/`mongo.database`）绑定后才开启兑现。
+- **单键串行与不可变持久化证明**：兑现仅在既有 `life.Worker` 单键串行内执行，UID 始终取实际玩家对象 `ctx.User().ID`，每次操作先校验本地 ownership token 有效（`DeliveryValid`），禁止失权后发起外部请求。登录先独立生成 `SCLogin` 回包，再静默执行兑现；在线周期兑现挂在 `life.BuiltinEventFuncs.RegisterSecondTickTail`，严格位于所有常规秒级回调（含库存恢复与通知）之后，避免同轮泄露未保存余额。
+- **整单预检、原子静默入包与下一轮确认**：仅发放正数库存物品（≤ `MaxInt64`），任一物品无效、满仓或溢出时整单保留待发（不拆单、不截断、不脏标、不推送），待容量恢复后按单整单重试。全部预检通过后一次静默写入 `Storage`（不触发推送与同步解锁通知），在内存记录 `DeliveryPending` 并调用 `ChangedImmediately`，完全交由既有 Worker 在事件末尾执行带 token/version CAS 的快照持久化；本轮不推送、不 ack、不引入同步 checkpoint。只有 CAS 保存成功或重载读取到不可变 `DeliveryReceipt` 后，下一轮（含换主后的新主）才按原证明核对 PG（`Get`）并执行幂等 `Ack`（`Ack` 结果未知先重读 `Get`）；普通保存不得改写历史证明，未确认、冲突或未知时禁止推进下一单，新库存由后续正式查询或重新登录可见。
+- **回退约束**：回退至关闭开关或旧版前，须先停写排空玩家 Worker 并对账，保留待发队列与 Mongo 持久化证明标记，禁止新旧版本混用。

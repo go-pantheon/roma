@@ -9,6 +9,7 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain/userregister"
 	message "github.com/go-pantheon/roma/gen/api/client/message"
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
+	"github.com/go-pantheon/roma/pkg/settlement"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/pkg/errors"
 )
@@ -20,6 +21,9 @@ type User struct {
 	newborn bool
 
 	DevAdminInitialized bool
+	DeliveryPending     *settlement.Delivery
+	DeliveryReceipt     *settlement.DeliveryProof
+	DeliveryValid       func() bool
 
 	Version       int64
 	ServerVersion string

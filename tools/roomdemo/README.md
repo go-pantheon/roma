@@ -1,20 +1,21 @@
-# Go Pantheon R50 · 本地演示与开发服务客户端
+# Go Pantheon R51 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
-附带 [Janus 注册配置检查器](SERVICES.md#自定义网关部署) 与 Roma/Lares 多地址 etcd 注册预检入口，详见 [多地址 etcd 注册配置](SERVICES.md#多地址-etcd-注册配置)。
+附带 [Janus 注册配置检查器](SERVICES.md#自定义网关部署)、Roma/Lares 多地址 etcd 注册预检入口（见 [多地址 etcd 注册配置](SERVICES.md#多地址-etcd-注册配置)）以及新结算订单自动兑现离线核对入口（见 [结算订单自动兑现配置](SERVICES.md#结算订单自动兑现配置)）。
 
 ## 运行本地演示
 
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r50-darwin-arm64.tar.gz
+tar -xzf roomdemo-r51-darwin-arm64.tar.gz
 ./roomdemo/lares-notice
 ./roomdemo/roma-registry
 ./roomdemo/lares-registry
 ./roomdemo/roma-player --routes
 ./roomdemo/roma-player --check-progression
+./roomdemo/roma-player --delivery
 python3 -B roomdemo/registry/registry_demo.py
 python3 roomdemo/run.py --inventory
 python3 roomdemo/run.py --admin
@@ -325,6 +326,23 @@ cp roomdemo/catalog/RechargeProduct.json "$trial/roomdemo/catalog/"
 核对要点：坏表时两个入口均在就绪前以非零状态退出，stderr 包含 `RechargeProduct duplicate ID=1`，且不输出 `PROGRESSION WARNINGS 0` 或管理端成功结果；还原 `RechargeProduct.json` 后，`--check-progression` 输出 `PROGRESSION WARNINGS 0`、`--admin` 正常通过。
 
 回退说明：若服务端因既有重复 `RechargeProduct` 配置被拦截，应先修正重复 `ID` 配置，确需回退校验行为须切换 Roma 服务端源码至 `fcabf8c`；仅在本地演示包本身异常时，另建空目录整体回退至 R47 独立包（`roomdemo-r47-darwin-arm64.tar.gz`），两者不能混用。
+
+### 新结算订单自动兑现核对
+
+在空目录解包后直接运行 `./roomdemo/roma-player --delivery`（仅传 `--delivery`，不带其他参数，不新增 `run.py` 模式）。该入口复用生产 `life.Worker` 单键串行回调、正式兑现逻辑、库存容量校验与同快照 CAS 不可变持久化证明，仅以进程内模拟替代外部持久化与已核验支付源，不在测试宿主侧发奖。命令需等待真实 Worker 周期 tick 完成，请预留充足运行时间；全部核对通过时以退出码 `0` 结束，并在 stdout 输出单独一行 `DELIVERY_OK`；传入多余参数或任一步骤失败均以非零状态退出。
+
+```sh
+./roomdemo/roma-player --delivery
+```
+
+核对要点与行为契约：
+
+- **复用既有结算域与同期开关**：沿用既有 `app/player/cmd/settle` 的 `init` 显式建表与按 `(label.profile, label.color, data.mongo.database)` 编码的 `settlement_scope`。自动兑现默认关闭（`PANTHEON_PAYMENT_DELIVERY` 未设置或为 `0`），仅设为 `1` 时启用，其他值拒绝启动；`settle` 与 Player 须同期开关。启用时 `settle` 在 `payment_intents → orders + settlement_outbox` 成交同事务另行写入独立待发队列，冻结 `store`、`trans_id`、`uid`、`product`、`cents` 与完整正数库存物品 `Prize`（随包三档 `RechargeProduct.json` 均为道具 1 正数奖励），不回填旧订单，也不改动原有 PvP 结算、`settlement_outbox.delivered` 投影回执与旧订单管理路径。
+- **登录后延迟可见与在线周期顺序**：Player 仅在既有 `life.Worker` 单键串行内按真实玩家对象的 UID 限时拉取本用户新单，绝不由外部指定发货。登录时先独立生成登录回包再静默兑现；在线周期兑现置于全部库存恢复与通知之后，避免同轮其他回调泄露未保存余额。兑现仅静默入包、记录待持久化标记并置 `ChangedImmediately`，严格由既有 Worker 随事件异步 checkpoint，本轮不推送、不 ack，也不引入同步 checkpoint；新库存经保存确认后，由后续已有正式查询或重新登录可见，不改动登录或传输协议。
+- **整单预检、满仓阻塞与重试**：仅发放正数库存物品，组合先全预检再一次变更；无效奖品或任一项满仓溢出时整单保留待发（不拆单、不截断），按 UID 稳定顺序整单重试，腾出容量后自动恢复入账。
+- **不可变持久化证明与未知恢复**：与背包同 token/version CAS 快照持久化成功（或新主重载见到同一证明）后才产生不可变持久化证明（含 `scope`、订单键、完整冻结内容、保存版本与保存时 token），普通保存不改写历史证明；每名玩家同一时刻仅推进一单，确认上一条已持久化证明完成独立幂等 ack 后才能覆盖。`Save` 结果未知时停写并重载核对；`ack` 结果未知先重读 PostgreSQL；换主重载后新主可凭同一历史证明完成未确认单的幂等 ack，失权后禁止发起新请求，换主前已发出的迟到提交仅能按完全匹配条件确认旧主自己已持久化的原单，无法覆盖或确认新单；历史旧档向下兼容，损坏标记拒绝加载。
+
+边界、迁移与回退说明：本离线入口仅覆盖本地模拟持久化与已核验支付源下的登录/在线周期兑现、延迟可见、重复重载不双发、满仓阻塞与恢复、未知回执、旧主迟到 ack/新主接管及历史隔离，不连接真实数据库或真实支付商店，**不宣称真实支付渠道验收**；真实 PostgreSQL 事务、状态与 `settlement_scope` 由源仓在临时私有 Unix socket PostgreSQL 中单独验证。正式环境启用、停写迁移与回退要求见 [结算订单自动兑现配置](SERVICES.md#结算订单自动兑现配置)：启用前须完成 `settle init`、`settlement_scope` 一致性核对并按步骤同步开关；回退前必须先停写并排空在途会话与结算任务、完成待发队列与存档回执对账，**保留待发队列与玩家存档中的历史标记，禁止新旧版本混用**（Roma 源码回退基线 `678b51f`）；若仅本地演示包异常，另建空目录整体回退至 R50 独立包（`roomdemo-r50-darwin-arm64.tar.gz`），勿混用各版程序。
 
 ## 写入结果未确认时查原房
 
@@ -649,7 +667,7 @@ python3 "$trial/roomdemo/run.py" --player
 在包含同版 Roma、Janus、Lares 源码、各自固定的三个 Fabrica 子模块及父目录 `deploy/`（含 `layout.py`、`registration.py`、`controller.py`、`registry_demo.py`）的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus`、`lares` 和 `deploy`（可通过 `--janus`、`--lares`、`--deploy` 指定），将 Roma 的 `gen/gamedata/json` 数据表复制到 `roomdemo/catalog/`，并将 `deploy/` 上述四个非 Git 文件按精确快照原样复制到 `roomdemo/registry/`。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r50-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r51-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

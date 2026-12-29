@@ -13,6 +13,7 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
+	"github.com/go-pantheon/roma/pkg/settlement"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 )
 
@@ -27,6 +28,7 @@ type UserUseCase struct {
 	mgr       *core.Manager
 	do        *domain.UserDomain
 	storageDo *storagedo.StorageDomain
+	delivery  settlement.DeliveryStore
 }
 
 func NewUserUseCase(mgr *core.Manager, do *domain.UserDomain, storageDo *storagedo.StorageDomain, logger *slog.Logger) *UserUseCase {
@@ -43,6 +45,9 @@ func NewUserUseCase(mgr *core.Manager, do *domain.UserDomain, storageDo *storage
 
 	mgr.RegisterOnCreatedEvent(uc.onCreated)
 	mgr.RegisterSecondTick(uc.SecondTick)
+	mgr.RegisterSecondTickTail(func(ctx life.Context) error {
+		return uc.deliverTick(ctx.(core.Context))
+	})
 
 	return uc
 }
@@ -136,12 +141,16 @@ func (uc *UserUseCase) Login(ctx core.Context, cs *climsg.CSLogin) (*climsg.SCLo
 		ctx.Changed(statusobj.ModuleKey)
 	}
 
-	return &climsg.SCLogin{
+	sc := &climsg.SCLogin{
 		Code:       climsg.SCLogin_Succeeded,
 		User:       user.EncodeClientWithBasic(basic),
 		ServerTime: now.Unix(),
 		Newborn:    user.GetAndResetNewborn(),
-	}, nil
+	}
+	if err := uc.deliverPayment(ctx); err != nil {
+		return nil, err
+	}
+	return sc, nil
 }
 
 func (uc *UserUseCase) UpdateName(ctx core.Context, cs *climsg.CSUpdateName) (*climsg.SCUpdateName, error) {

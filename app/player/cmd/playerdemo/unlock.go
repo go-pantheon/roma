@@ -41,6 +41,8 @@ func inventoryDemo(ctx context.Context, out io.Writer, mode string) error {
 		return runIdleReconnect(ctx, out)
 	case "--check-progression":
 		return runCheckProgression(out)
+	case "--delivery":
+		return runDeliveryDemo(ctx, out)
 	}
 	return runUnlock(ctx, newMemoryUserRepo(newLocalNode(rand.Text()), false), out)
 }

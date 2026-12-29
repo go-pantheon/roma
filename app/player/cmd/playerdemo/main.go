@@ -71,14 +71,14 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		switch args[0] {
 		case "--journey":
 			return serveJourney(ctx, stdout)
-		case "--admin", "--inventory", "--unlock", "--player-idle", "--check-progression":
+		case "--admin", "--inventory", "--unlock", "--player-idle", "--check-progression", "--delivery":
 			return inventoryDemo(ctx, stdout, args[0])
 		case "--routes":
 			return listRoutes(stdout)
 		}
 	}
 	if len(args) != 0 {
-		return errors.New("用法: roma-player [--admin | --inventory | --unlock | --player-idle | --check-progression | --journey | --routes]")
+		return errors.New("用法: roma-player [--admin | --inventory | --unlock | --player-idle | --check-progression | --delivery | --journey | --routes]")
 	}
 	node := newLocalNode(rand.Text())
 	repo := newMemoryUserRepo(node, true)

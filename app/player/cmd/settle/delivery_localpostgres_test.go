@@ -1,0 +1,271 @@
+//go:build localpostgres
+
+package main
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/go-pantheon/fabrica-util/data/db/pg"
+	"github.com/go-pantheon/roma/app/player/internal/app/recharge/gate/domain"
+	"github.com/go-pantheon/roma/app/player/internal/app/recharge/pkg"
+	"github.com/go-pantheon/roma/app/player/internal/conf"
+	"github.com/go-pantheon/roma/pkg/settlement"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/require"
+)
+
+// Start an isolated local PostgreSQL on a private Unix socket (no TCP).
+func localSettleDB(t *testing.T) *pg.DB {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "settle-delivery-")
+	require.NoError(t, err)
+	runCmd := func(cmd *exec.Cmd) {
+		t.Helper()
+		cmd.Dir = dir
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C"}
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s: %s", cmd.Path, out)
+	}
+	t.Cleanup(func() {
+		if _, err := os.Stat(filepath.Join(dir, "postmaster.pid")); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			runCmd(exec.CommandContext(ctx, "pg_ctl", "-D", ".", "-w", "-m", "fast", "stop"))
+		} else {
+			require.ErrorIs(t, err, os.ErrNotExist)
+		}
+		require.NoError(t, os.RemoveAll(dir))
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	runCmd(exec.CommandContext(ctx, "initdb", "-D", ".", "-U", "fixture", "--no-sync", "--auth-local=trust",
+		"--auth-host=reject", "--locale=C", "--encoding=UTF8"))
+	runCmd(exec.CommandContext(ctx, "pg_ctl", "-D", ".", "-l", "test.log", "-w", "-o",
+		"-F -c listen_addresses= -c unix_socket_directories=. -p 5432", "start"))
+
+	cfg, err := pgxpool.ParseConfig("host=" + dir + " port=5432 dbname=postgres user=fixture sslmode=disable pool_max_conns=8")
+	require.NoError(t, err)
+	require.Equal(t, dir, cfg.ConnConfig.Host)
+	cfg.ConnConfig.Fallbacks = nil
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	return pg.NewDB(pool)
+}
+
+func verifiedOrder(store pkg.Store, transID string, uid, product, cents int64, prize map[int64]uint64) domain.Order {
+	return domain.Order{
+		Store:   store,
+		TransID: transID,
+		UID:     uid,
+		Info: domain.OrderInfo{
+			Purchase: domain.Purchase{
+				App:         "game",
+				ProductID:   "sku",
+				Token:       "verified-token",
+				PurchasedMS: 1000,
+			},
+			Entitlement: domain.Entitlement{
+				ProductID: product,
+				Cents:     cents,
+				Prize:     prize,
+			},
+		},
+	}
+}
+
+func TestSettlePaymentDeliveryFlagOffAndNoBackfill(t *testing.T) {
+	t.Parallel()
+
+	db := localSettleDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	scope, err := settlement.DeliveryScope("prod", "blue", "player")
+	require.NoError(t, err)
+	require.NoError(t, pkg.EnsureOrders(db))
+	require.NoError(t, settlement.Init(ctx, db, scope))
+
+	payOff := payments{db: db, scope: scope, deliver: false}
+	_, err = payOff.change(ctx, intent{orderKey{UID: 42, Store: "GooglePlay", Transaction: "old-tx"}, 1}, false)
+	require.NoError(t, err)
+	require.NoError(t, payOff.InsertIfAbsent(ctx, verifiedOrder(pkg.StoreGoogle, "old-tx", 42, 1, 99, map[int64]uint64{1: 1000})))
+
+	// Re-running Init after old orders exist must not backfill payment_deliveries.
+	require.NoError(t, settlement.Init(ctx, db, scope))
+
+	store, err := settlement.OpenDelivery(ctx, db, scope)
+	require.NoError(t, err)
+	next, err := store.NextPending(ctx, 42)
+	require.NoError(t, err)
+	require.Nil(t, next)
+
+	var orderCount, outboxCount, deliveryCount int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT
+ (SELECT count(*) FROM orders),
+ (SELECT count(*) FROM settlement_outbox),
+ (SELECT count(*) FROM payment_deliveries)`).Scan(&orderCount, &outboxCount, &deliveryCount))
+	require.Equal(t, []int{1, 1, 0}, []int{orderCount, outboxCount, deliveryCount})
+}
+
+func TestSettlePaymentDeliverySameTxCommitRollbackAndScope(t *testing.T) {
+	t.Parallel()
+
+	db := localSettleDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	scope, err := settlement.DeliveryScope("prod", "blue", "player")
+	require.NoError(t, err)
+	require.NoError(t, pkg.EnsureOrders(db))
+	require.NoError(t, settlement.Init(ctx, db, scope))
+
+	// 1. Scope mismatch must roll back the entire settle transaction.
+	wrongScopePay := payments{db: db, scope: "wrong/scope/value", deliver: true}
+	_, err = wrongScopePay.change(ctx, intent{orderKey{UID: 42, Store: "GooglePlay", Transaction: "tx-scope"}, 1}, false)
+	require.NoError(t, err)
+	require.ErrorIs(t, wrongScopePay.InsertIfAbsent(ctx, verifiedOrder(pkg.StoreGoogle, "tx-scope", 42, 1, 99, map[int64]uint64{1: 1000})), settlement.ErrConflict)
+
+	var state string
+	var orderCount, outboxCount, deliveryCount int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT
+ (SELECT state FROM payment_intents WHERE trans_id='tx-scope'),
+ (SELECT count(*) FROM orders),
+ (SELECT count(*) FROM settlement_outbox),
+ (SELECT count(*) FROM payment_deliveries)`).Scan(&state, &orderCount, &outboxCount, &deliveryCount))
+	require.Equal(t, settlement.Pending, state)
+	require.Equal(t, []int{0, 0, 0}, []int{orderCount, outboxCount, deliveryCount})
+
+	// 2. Delivery table constraint failure must roll back payment_intents, orders, and settlement_outbox atomically.
+	_, err = db.ExecContext(ctx, "ALTER TABLE payment_deliveries ADD CONSTRAINT fail_enqueue CHECK (trans_id <> 'tx-scope')")
+	require.NoError(t, err)
+
+	payOn := payments{db: db, scope: scope, deliver: true}
+	require.Error(t, payOn.InsertIfAbsent(ctx, verifiedOrder(pkg.StoreGoogle, "tx-scope", 42, 1, 99, map[int64]uint64{1: 1000})))
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT
+ (SELECT state FROM payment_intents WHERE trans_id='tx-scope'),
+ (SELECT count(*) FROM orders),
+ (SELECT count(*) FROM settlement_outbox),
+ (SELECT count(*) FROM payment_deliveries)`).Scan(&state, &orderCount, &outboxCount, &deliveryCount))
+	require.Equal(t, settlement.Pending, state)
+	require.Equal(t, []int{0, 0, 0}, []int{orderCount, outboxCount, deliveryCount})
+
+	_, err = db.ExecContext(ctx, "ALTER TABLE payment_deliveries DROP CONSTRAINT fail_enqueue")
+	require.NoError(t, err)
+
+	// 3. Settle all 3 bundled product tiers in order; replay is idempotent and leaves outbox.delivered untouched.
+	tiers := []struct {
+		store   pkg.Store
+		transID string
+		uid     int64
+		product int64
+		cents   int64
+		prize   map[int64]uint64
+	}{
+		{pkg.StoreGoogle, "tx-scope", 42, 1, 99, map[int64]uint64{1: 1000}},
+		{pkg.StoreApple, "tx-tier2", 42, 2, 999, map[int64]uint64{1: 12000}},
+		{pkg.StoreGoogle, "tx-tier3", 42, 3, 1999, map[int64]uint64{1: 28000}},
+		{pkg.StoreApple, "tx-other-uid", 99, 1, 99, map[int64]uint64{1: 1000}},
+	}
+
+	for _, tier := range tiers {
+		_, err = payOn.change(ctx, intent{orderKey{UID: tier.uid, Store: string(tier.store), Transaction: tier.transID}, tier.product}, false)
+		require.NoError(t, err)
+		ord := verifiedOrder(tier.store, tier.transID, tier.uid, tier.product, tier.cents, tier.prize)
+		require.NoError(t, payOn.InsertIfAbsent(ctx, ord))
+		// Duplicate settle replay does not duplicate delivery row.
+		require.NoError(t, payOn.InsertIfAbsent(ctx, ord))
+	}
+
+	// Cancelled order produces no delivery row.
+	_, err = payOn.change(ctx, intent{orderKey{UID: 42, Store: "GooglePlay", Transaction: "tx-cancel"}, 1}, false)
+	require.NoError(t, err)
+	_, err = payOn.change(ctx, intent{orderKey{UID: 42, Store: "GooglePlay", Transaction: "tx-cancel"}, 1}, true)
+	require.NoError(t, err)
+	require.ErrorIs(t, payOn.InsertIfAbsent(ctx, verifiedOrder(pkg.StoreGoogle, "tx-cancel", 42, 1, 99, map[int64]uint64{1: 1000})), settlement.ErrCancelled)
+
+	store, err := settlement.OpenDelivery(ctx, db, scope)
+	require.NoError(t, err)
+
+	var prevSeq int64
+	for i, tier := range tiers[:3] {
+		next, err := store.NextPending(ctx, 42)
+		require.NoError(t, err)
+		require.NotNil(t, next)
+		require.Greater(t, next.Seq, prevSeq)
+		prevSeq = next.Seq
+		require.Equal(t, scope, next.Scope)
+		require.Equal(t, string(tier.store), next.Store)
+		require.Equal(t, tier.transID, next.TransID)
+		require.Equal(t, int64(42), next.UID)
+		require.Equal(t, tier.product, next.Product)
+		require.Equal(t, tier.cents, next.Cents)
+		require.Equal(t, tier.prize, next.Prize)
+
+		proof := settlement.DeliveryProof{
+			Order:        *next,
+			Version:      int64(10 + i),
+			Epoch:        1,
+			BootID:       "boot-settle",
+			ActivationID: "act-settle",
+		}
+		require.NoError(t, store.Ack(ctx, proof))
+	}
+
+	none, err := store.NextPending(ctx, 42)
+	require.NoError(t, err)
+	require.Nil(t, none)
+
+	// Other UID order remains pending and isolated.
+	otherNext, err := store.NextPending(ctx, 99)
+	require.NoError(t, err)
+	require.NotNil(t, otherNext)
+	require.Equal(t, "tx-other-uid", otherNext.TransID)
+
+	// Confirm settlement_outbox.delivered remains false (independent of delivery queue).
+	var outboxDelivered int
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT count(*) FROM settlement_outbox WHERE delivered").Scan(&outboxDelivered))
+	require.Zero(t, outboxDelivered)
+}
+
+//nolint:paralleltest // Exercises process-level PANTHEON_PAYMENT_DELIVERY lookup via execute.
+func TestSettleExecuteInitAndInvalidDeliveryEnv(t *testing.T) {
+	prev, had := os.LookupEnv(settlement.DeliveryEnv)
+	t.Cleanup(func() {
+		if had {
+			_ = os.Setenv(settlement.DeliveryEnv, prev)
+		} else {
+			_ = os.Unsetenv(settlement.DeliveryEnv)
+		}
+	})
+
+	db := localSettleDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	bc := &conf.Bootstrap{
+		Label: &conf.Label{Profile: "prod", Color: "blue"},
+		Data:  &conf.Data{Mongo: &conf.Data_Mongo{Database: "player"}},
+	}
+
+	t.Setenv(settlement.DeliveryEnv, "invalid")
+	_, err := execute(ctx, db, bc, "", "init", struct{}{})
+	require.ErrorIs(t, err, settlement.ErrInvalid)
+
+	t.Setenv(settlement.DeliveryEnv, "0")
+	res, err := execute(ctx, db, bc, "", "init", struct{}{})
+	require.NoError(t, err)
+	require.Equal(t, "ready", res)
+
+	scope, err := settlement.DeliveryScope("prod", "blue", "player")
+	require.NoError(t, err)
+	store, err := settlement.OpenDelivery(ctx, db, scope)
+	require.NoError(t, err)
+	require.Equal(t, scope, store.Scope())
+}

@@ -160,7 +160,17 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 	storageServiceServer := service7.NewStorageService(logger, storageUseCase)
 	systemUseCase := biz7.NewSystemUseCase(manager, logger)
 	systemServiceServer := service8.NewSystemService(logger, systemUseCase)
-	bizUserUseCase := biz8.NewUserUseCase(manager, userDomain, storageDomain, logger)
+	deliveryStore, err := biz8.NewDeliveryStore(label, confData, db)
+	if err != nil {
+		cleanup6()
+		cleanup5()
+		cleanup4()
+		cleanup3()
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
+	bizUserUseCase := biz8.ProvideUserUseCase(manager, userDomain, storageDomain, logger, deliveryStore)
 	userServiceServer := service9.NewUserService(logger, bizUserUseCase)
 	playerServices := service10.NewPlayerServices(devServiceServer, heroServiceServer, storageServiceServer, systemServiceServer, userServiceServer)
 	tunnelServiceServer := service11.NewTunnelService(logger, manager, playerServices)
