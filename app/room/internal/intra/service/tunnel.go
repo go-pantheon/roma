@@ -409,6 +409,10 @@ func (s *TunnelService) handle(ctx context.Context, oid int64, in *intrav1.Tunne
 		out, err = handler.RoomHandle(ctx, s.svc, in)
 		return err
 	})
+	return s.handleResult(in, out, err)
+}
+
+func (s *TunnelService) handleResult(in *intrav1.TunnelRequest, out xnet.TunnelMessage, err error) (xnet.TunnelMessage, error, error) {
 	if err == nil && out != nil {
 		return out, nil, nil
 	}
@@ -416,11 +420,11 @@ func (s *TunnelService) handle(ctx context.Context, oid int64, in *intrav1.Tunne
 		return nil, nil, space.ErrReadBusy
 	}
 
-	s.log.ErrorContext(ctx, "room request failed", "index", in.Index, "mod", in.Mod, "seq", in.Seq, "oid", oid, "error", err)
 	handledErr := err
 	if handledErr == nil {
 		handledErr = status.Error(codes.Internal, "empty room response")
 	}
+	s.log.Error("room request failed", "operation", sli.RoomOp(in.Seq), "kind", sli.ClassifyError(handledErr))
 	resp, respErr := handler.TakeProtoRoomTunnelResponse(
 		in.Index,
 		int32(climod.ModuleID_System),

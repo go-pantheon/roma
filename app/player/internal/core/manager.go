@@ -6,6 +6,7 @@ import (
 
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/sli"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 )
 
@@ -26,7 +27,7 @@ func NewManager(logger *slog.Logger, node ownership.Node, userDo *domain.UserDom
 
 	return m, func() {
 		if err := stopFunc(); err != nil {
-			logger.Error("stop manager failed", "error", err)
+			logger.Error("stop manager failed", "kind", sli.ClassifyError(err))
 		}
 	}
 }

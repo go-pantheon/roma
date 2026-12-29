@@ -1,0 +1,200 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+
+	"github.com/go-pantheon/fabrica-kit/xcontext"
+	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
+	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/sli"
+	"github.com/go-pantheon/roma/pkg/universe/life"
+	pkgerrors "github.com/pkg/errors"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+type managerLogCapture struct {
+	slog.Handler
+	mu              sync.Mutex
+	buf             bytes.Buffer
+	sawRequestIdent bool
+}
+
+func newManagerLogCapture() (*slog.Logger, *managerLogCapture) {
+	c := &managerLogCapture{}
+	c.Handler = slog.NewJSONHandler(&c.buf, nil)
+	return slog.New(c), c
+}
+
+func (c *managerLogCapture) Handle(ctx context.Context, r slog.Record) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ctx != nil && (xcontext.UIDOrZero(ctx) != 0 || xcontext.OIDOrZero(ctx) != 0 || xcontext.GateReferer(ctx) != "") {
+		c.sawRequestIdent = true
+	}
+	return c.Handler.Handle(ctx, r)
+}
+
+func (c *managerLogCapture) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &managerLogCapture{Handler: c.Handler.WithAttrs(attrs)}
+}
+
+func (c *managerLogCapture) WithGroup(name string) slog.Handler {
+	return &managerLogCapture{Handler: c.Handler.WithGroup(name)}
+}
+
+func (c *managerLogCapture) raw() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+
+func (c *managerLogCapture) records(t *testing.T) []map[string]any {
+	t.Helper()
+	raw := strings.TrimSpace(c.raw())
+	if raw == "" {
+		return nil
+	}
+	lines := strings.Split(raw, "\n")
+	out := make([]map[string]any, 0, len(lines))
+	for _, line := range lines {
+		var rec map[string]any
+		require.NoError(t, json.Unmarshal([]byte(line), &rec))
+		out = append(out, rec)
+	}
+	return out
+}
+
+func TestStopManagerFailedLogRedaction(t *testing.T) {
+	t.Parallel()
+
+	const (
+		uid        int64 = 987654321
+		uidStr           = "987654321"
+		referer          = "10.0.1.33:9100#987654321"
+		secretMark       = "SYNTHETIC-STOP-MANAGER-SECRET"
+	)
+
+	gateForUID := func(ctx context.Context) context.Context {
+		return xcontext.AppendToServerContext(
+			ctx,
+			xcontext.CtxStatus, "1",
+			xcontext.CtxUID, uidStr,
+			xcontext.CtxOID, uidStr,
+			xcontext.CtxSID, "5",
+			xcontext.CtxGateReferer, referer,
+		)
+	}
+
+	docForUID := func(t *testing.T) *pausedUser {
+		t.Helper()
+		doc := committedPlayer(t)
+		doc["id"] = uid
+		return &pausedUser{doc: doc}
+	}
+
+	cases := []struct {
+		name     string
+		failure  error
+		wantKind string
+	}{
+		{
+			name:     "timeout failure",
+			failure:  fmt.Errorf("%s-timeout: %w", secretMark, context.DeadlineExceeded),
+			wantKind: sli.ErrorTimeout,
+		},
+		{
+			name:     "unavailable failure",
+			failure:  status.Error(codes.Unavailable, secretMark+"-unavailable"),
+			wantKind: sli.ErrorUnavailable,
+		},
+		{
+			name:     "unknown stacked error",
+			failure:  pkgerrors.Errorf("%s-unknown", secretMark),
+			wantKind: sli.ErrorOther,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				logger, capLog := newManagerLogCapture()
+				r := docForUID(t)
+				r.failure = tc.failure
+				m, stop := NewManager(logger, &r.node, domain.NewUserDomain(r))
+
+				s, err := m.Connect(gateForUID(t.Context()), uid, NewResponser(mockSendFunc))
+				require.NoError(t, err)
+				require.NoError(t, s.Call(func(c life.Context, _ *ownership.Window) error {
+					c.Changed()
+					return nil
+				}))
+
+				stop()
+
+				report := m.DrainReport()
+				require.True(t, report.Complete)
+				require.Zero(t, report.Pending)
+				require.ErrorIs(t, report.First, tc.failure)
+
+				require.False(t, capLog.sawRequestIdent)
+				raw := capLog.raw()
+				for _, forbidden := range []string{uidStr, referer, secretMark, "goroutine", "manager_log_test.go", `"uid"`, `"error"`} {
+					require.NotContains(t, raw, forbidden)
+				}
+
+				recs := capLog.records(t)
+				require.Len(t, recs, 2)
+
+				allowed := map[string]struct{}{"time": {}, "level": {}, "msg": {}, "kind": {}}
+				for _, rec := range recs {
+					for k := range rec {
+						_, ok := allowed[k]
+						require.True(t, ok, "unexpected log attribute %q", k)
+					}
+				}
+				require.Equal(t, "WARN", recs[0]["level"])
+				require.Equal(t, "player stopped", recs[0]["msg"])
+				require.Equal(t, tc.wantKind, recs[0]["kind"])
+
+				require.Equal(t, "ERROR", recs[1]["level"])
+				require.Equal(t, "stop manager failed", recs[1]["msg"])
+				require.Equal(t, tc.wantKind, recs[1]["kind"])
+			})
+		})
+	}
+
+	t.Run("normal stop emits no error log", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			logger, capLog := newManagerLogCapture()
+			r := docForUID(t)
+			m, stop := NewManager(logger, &r.node, domain.NewUserDomain(r))
+
+			s, err := m.Connect(gateForUID(t.Context()), uid, NewResponser(mockSendFunc))
+			require.NoError(t, err)
+			require.NoError(t, s.Call(func(c life.Context, _ *ownership.Window) error {
+				c.Changed()
+				return nil
+			}))
+
+			stop()
+
+			report := m.DrainReport()
+			require.True(t, report.Complete)
+			require.Zero(t, report.Pending)
+			require.NoError(t, report.First)
+			require.Empty(t, capLog.records(t))
+		})
+	})
+}

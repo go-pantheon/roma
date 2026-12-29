@@ -6,13 +6,14 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/app/storage/gate/domain/object"
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	"github.com/go-pantheon/roma/gamedata"
+	"github.com/go-pantheon/roma/pkg/sli"
 	"github.com/go-pantheon/roma/pkg/zerrors"
 	"github.com/pkg/errors"
 )
 
 func (do *StorageDomain) Cost(ctx core.Context, toCosts *gamedata.Costs) error {
 	if err := do.Recover(ctx); err != nil {
-		do.log.ErrorContext(ctx, "recover failed before cost", "uid", ctx.UID(), "error", err)
+		do.log.Error("recover failed before cost", "kind", sli.ClassifyError(err))
 		return err
 	}
 

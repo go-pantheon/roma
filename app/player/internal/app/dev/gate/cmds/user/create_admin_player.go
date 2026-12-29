@@ -15,6 +15,7 @@ import (
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
 	climod "github.com/go-pantheon/roma/gen/api/client/module"
 	cliseq "github.com/go-pantheon/roma/gen/api/client/sequence"
+	"github.com/go-pantheon/roma/pkg/sli"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/go-pantheon/roma/pkg/zerrors"
 )
@@ -51,7 +52,7 @@ func (c *CreateAdminPlayerCommander) Func(ctx core.Context, args map[string]stri
 
 	heroes, items, err := prepareAdminPlayer(u)
 	if err != nil {
-		slog.ErrorContext(ctx, "failed to create admin player", "error", err)
+		slog.Error("failed to create admin player", "kind", sli.ClassifyError(err))
 
 		sc.Code = climsg.SCDevExecute_ErrArgFormat
 		sc.Message = life.ErrorMessage(err)

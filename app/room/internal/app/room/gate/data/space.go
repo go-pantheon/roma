@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/sli"
 	"github.com/go-pantheon/roma/pkg/space"
 	"github.com/redis/go-redis/v9"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -162,6 +163,10 @@ func (r *roomMongoRepo) Project(ctx context.Context, t ownership.Token, s space.
 	if s.Version <= 0 || !r.Valid(t) {
 		return
 	}
+	r.projectIndex(ctx, s)
+}
+
+func (r *roomMongoRepo) projectIndex(ctx context.Context, s space.State) {
 	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
 	var err error
@@ -171,7 +176,7 @@ func (r *roomMongoRepo) Project(ctx context.Context, t ownership.Token, s space.
 		err = r.index.ZAddNX(ctx, r.key, redis.Z{Member: member(s.ID)}).Err()
 	}
 	if err != nil {
-		slog.ErrorContext(ctx, "room projection pending", "id", s.ID, "error", err)
+		slog.Error("room projection pending", "kind", sli.ClassifyError(err))
 	}
 }
 

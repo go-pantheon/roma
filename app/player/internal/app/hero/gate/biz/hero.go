@@ -13,6 +13,7 @@ import (
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
 	climod "github.com/go-pantheon/roma/gen/api/client/module"
 	cliseq "github.com/go-pantheon/roma/gen/api/client/sequence"
+	"github.com/go-pantheon/roma/pkg/sli"
 )
 
 func NewHeroUseCase(mgr *core.Manager, logger *slog.Logger,
@@ -66,7 +67,7 @@ func (uc *HeroUseCase) onItemsAdded(ctx core.Context, itemIDs []int64) func() {
 		}
 		hero, notify, err := uc.unlockHero(ctx, d)
 		if err != nil {
-			uc.log.ErrorContext(ctx, "unlock hero failed", "hero", d.ID, "error", err)
+			uc.log.Error("unlock hero failed", "kind", sli.ClassifyError(err))
 			continue
 		}
 		if notify != nil {
@@ -142,7 +143,7 @@ func (uc *HeroUseCase) upgradeHero(ctx core.Context, hero *object.Hero, d *gamed
 	var notify func()
 	if len(levelData.Cost) > 0 {
 		if err := uc.storageDo.Recover(ctx); err != nil {
-			uc.log.ErrorContext(ctx, "recover before hero upgrade failed", "uid", ctx.UID(), "error", err)
+			uc.log.Error("recover before hero upgrade failed", "kind", sli.ClassifyError(err))
 			return sc
 		}
 		var err error

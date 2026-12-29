@@ -1,4 +1,4 @@
-# Go Pantheon R44 · 本地演示与开发服务客户端
+# Go Pantheon R45 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -9,7 +9,7 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r44-darwin-arm64.tar.gz
+tar -xzf roomdemo-r45-darwin-arm64.tar.gz
 ./roomdemo/lares-notice
 ./roomdemo/roma-player --routes
 python3 -B roomdemo/registry/registry_demo.py
@@ -68,6 +68,36 @@ python3 roomdemo/run.py --room 901 --idle
 Roma 的请求日志（`msg="server request"`）与异常恢复日志（`msg="panic recovered"`）仅记录 `kind`、`component`、`operation`（已知注册操作全路径或 `unknown`）、`code` 和 `latency`（秒，Roma 字段）摘要；Janus 与 Lares 的异常恢复日志为固定异常诊断，不承诺这两者均带 `latency`。所有入口均不输出 `args`、`reason`、`error`、`stack`、请求参数、业务身份、原始错误、panic 值或堆栈，也不通过关闭日志或隐藏 stderr 实现。原有响应、错误、状态码、SLI 与拦截顺序、准入及排空行为均保持不变。
 
 边界说明：独立包 `--admin --verbose` 仅在本地单进程内复现 Roma Player 管理 gRPC 的正常查询与 `AddItem` 拒绝日志摘要，不在包内附加其他部署服务；同期收敛的 Roma Player HTTP、Roma Room HTTP 与一元 gRPC、Lares 账号管理 gRPC（HTTP 侧沿用既有过滤）、Janus 独立 Push HTTP 与一元 gRPC，以及各入口的异常恢复路径，均由各自源仓的正式中间件测试单独验证。流式接口、框架监听/发现日志、OTel 追踪与外部部署不在本项变更范围内。
+
+### 玩家业务与房间流式失败日志摘要
+
+R45 在 Roma 内部收敛三条业务失败日志路径：Player gate 业务错误（含开包、英雄、成本等）、Player Worker 事件处理错误与失败退出，以及 Room tunnel 请求失败与同链路相邻失败日志。各路径直接在日志源头输出固定消息与模块/操作区分及有限错误类别（`kind`），不依赖事后过滤，不传入可能携带身份的日志上下文，不输出业务 ID（如 `uid`/`oid`）、请求载荷、原始错误原文或堆栈；继续保留原有日志级别、操作区分、客户端回复、错误链、SLI、脏标、保存与重连行为。本项仅限定业务失败路径，不变更 dev 显式协议调试日志与正常运行日志，也不新增产品模式或演示宿主过滤。
+
+可在空目录解包后，使用 Python 3 标准库在独立临时拷贝中仅修改礼包表（`ResourcePack.json`）与抽奖表（`ResourceRadio.json`）后直接运行 `--inventory` 复现开包失败摘要日志（只改临时拷贝，勿修改原解包目录）：
+
+```sh
+python3 - <<'PY'
+import json, pathlib, shutil, subprocess, sys, tempfile
+
+with tempfile.TemporaryDirectory() as tmp:
+    copy = pathlib.Path(tmp) / "roomdemo"
+    shutil.copytree("roomdemo", copy)
+    pack = copy / "catalog" / "ResourcePack.json"
+    packs = json.loads(pack.read_text(encoding="utf-8"))
+    packs[0].update({"Items": {}, "Radios": {"1": 1}, "GroupItems": [], "GroupRadios": [], "GroupWeight": [1]})
+    pack.write_text(json.dumps(packs), encoding="utf-8")
+    radio = copy / "catalog" / "ResourceRadio.json"
+    radios = json.loads(radio.read_text(encoding="utf-8"))
+    radios[0].update({"GroupItems": [{}, {"3": 101}], "GroupWeights": [1, 1]})
+    radio.write_text(json.dumps(radios), encoding="utf-8")
+    subprocess.run([sys.executable, str(copy / "run.py"), "--inventory"], check=False)
+PY
+python3 roomdemo/run.py --inventory
+```
+
+核对要点：临时拷贝触发开包配置异常时，客户端回复仍为 `ErrUnspecified`（直接执行临时拷贝中的 `roma-player --inventory` 现象一致）；stderr 出现安全错误摘要消息 `use pack failed`，可区分模块与有限类别 `kind`（不承诺 `kind` 的具体枚举值），且不包含 `uid`、底层原始错误文本或堆栈；随后运行未修改的原包 `python3 roomdemo/run.py --inventory` 应正常通过。
+
+边界与回退说明：包内临时拷贝 `--inventory` 用于复现 Player 开包业务失败日志摘要，其余 Player gate（英雄、成本等）、Worker 事件错误与失败退出、Room tunnel 失败及白名单反例由 Roma 源仓 Go 测试覆盖。若需回退服务端该日志改动，须切换对应的 Roma 服务端版本（如 `0cb8683`）；仅在本地演示本身异常时，才另建空目录整体回退至 R44 独立包（`roomdemo-r44-darwin-arm64.tar.gz`），勿混用各版程序。
 
 ### Player HTTP 入口收敛与管理路由核对
 
@@ -400,7 +430,7 @@ python3 "$trial/roomdemo/run.py" --player
 在包含同版 Roma、Janus、Lares 源码、各自固定的三个 Fabrica 子模块及父目录 `deploy/`（含 `layout.py`、`registration.py`、`controller.py`、`registry_demo.py`）的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus`、`lares` 和 `deploy`（可通过 `--janus`、`--lares`、`--deploy` 指定），将 Roma 的 `gen/gamedata/json` 数据表复制到 `roomdemo/catalog/`，并将 `deploy/` 上述四个非 Git 文件按精确快照原样复制到 `roomdemo/registry/`。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r44-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r45-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

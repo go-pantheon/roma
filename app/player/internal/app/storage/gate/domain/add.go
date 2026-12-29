@@ -7,6 +7,7 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	"github.com/go-pantheon/roma/gamedata"
 	adv1 "github.com/go-pantheon/roma/gen/api/server/player/admin/storage/v1"
+	"github.com/go-pantheon/roma/pkg/sli"
 	"github.com/go-pantheon/roma/pkg/zerrors"
 	"github.com/pkg/errors"
 )
@@ -102,7 +103,7 @@ func (do *StorageDomain) Add(ctx core.Context, opts ...WithAddArg) error {
 		return validationErr
 	}
 	if err := do.Recover(ctx); err != nil {
-		do.log.ErrorContext(ctx, "recover failed before add", "uid", ctx.UID(), "error", err)
+		do.log.Error("recover failed before add", "kind", sli.ClassifyError(err))
 		return err
 	}
 	if validationErr != nil {

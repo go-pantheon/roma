@@ -10,6 +10,7 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	"github.com/go-pantheon/roma/gamedata"
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
+	"github.com/go-pantheon/roma/pkg/sli"
 	"github.com/go-pantheon/roma/pkg/zerrors"
 )
 
@@ -64,7 +65,7 @@ func (uc *StorageUseCase) UsePack(ctx core.Context, cs *climsg.CSUsePack) (*clim
 		case errors.Is(err, zerrors.ErrStorageItemCapacity):
 			sc.Code = climsg.SCUsePack_ErrPackLimit
 		default:
-			uc.log.ErrorContext(ctx, "use pack failed", "uid", ctx.UID(), "error", err)
+			uc.log.Error("use pack failed", "kind", sli.ClassifyError(err))
 
 			sc.Code = climsg.SCUsePack_ErrUnspecified
 		}

@@ -10,6 +10,7 @@ import (
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/fabrica-util/xsync"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/sli"
 	"github.com/go-pantheon/roma/pkg/universe/constants"
 )
 
@@ -253,7 +254,7 @@ func (w *Worker) run() {
 	w.stopLocked()
 	w.mu.Unlock()
 	if w.err != nil {
-		w.mgr.log.Warn("player stopped", "uid", w.ID(), "error", w.err)
+		w.mgr.log.Warn("player stopped", "kind", sli.ClassifyError(w.err))
 	}
 	w.mgr.finishLifecycle(w.err, true)
 	w.mgr.workers.removeWorker(w)
@@ -327,7 +328,7 @@ func (w *Worker) execute(j job) error {
 	if j.done != nil {
 		j.done <- err
 	} else if err != nil {
-		w.mgr.log.Warn("player event failed", "uid", w.ID(), "error", err)
+		w.mgr.log.Warn("player event failed", "kind", sli.ClassifyError(err))
 	}
 	return nil
 }

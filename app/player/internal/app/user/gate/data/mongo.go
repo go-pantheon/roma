@@ -12,6 +12,7 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/sli"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 )
@@ -79,7 +80,7 @@ func (s *playerStore) Save(ctx context.Context, id int64, t ownership.Token, ver
 	project, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
 	if err := s.index.Publish(project, id, version+1, p.Name); err != nil {
-		slog.WarnContext(ctx, "player directory update pending", "id", id, "version", version+1)
+		slog.Warn("player directory update pending", "kind", sli.ClassifyError(err))
 	}
 	return nil
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/domain"
 	"github.com/go-pantheon/roma/pkg/actor"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/sli"
 	"github.com/go-pantheon/roma/pkg/space"
 )
 
@@ -25,8 +26,8 @@ type RoomUseCase struct {
 }
 
 func NewRoomUseCase(repo domain.Directory, node ownership.Node) (*RoomUseCase, func()) {
-	runtime := space.NewRuntime(repo, func(id int64, err error) {
-		slog.Error("room activation stopped", "id", id, "error", err)
+	runtime := space.NewRuntime(repo, func(_ int64, err error) {
+		slog.Error("room activation stopped", "kind", sli.ClassifyError(err))
 	})
 	uc := &RoomUseCase{directory: repo, runtime: runtime, node: node, done: make(chan struct{})}
 	watch, cancel := context.WithCancel(context.Background())
@@ -39,7 +40,7 @@ func NewRoomUseCase(repo domain.Directory, node ownership.Node) (*RoomUseCase, f
 		ctx := context.Background()
 		uc.drainErr = runtime.Stop(ctx)
 		if uc.drainErr != nil {
-			slog.ErrorContext(ctx, "room drain incomplete", "error", uc.drainErr)
+			slog.Error("room drain incomplete", "kind", sli.ClassifyError(uc.drainErr))
 		}
 	})
 	return uc, uc.drain
