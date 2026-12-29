@@ -1,4 +1,4 @@
-# Go Pantheon R40 · 本地演示与开发服务客户端
+# Go Pantheon R41 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。八种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -9,7 +9,7 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r40-darwin-arm64.tar.gz
+tar -xzf roomdemo-r41-darwin-arm64.tar.gz
 ./roomdemo/lares-notice
 python3 -B roomdemo/registry/registry_demo.py
 python3 roomdemo/run.py --inventory
@@ -167,10 +167,13 @@ PY
 
 1. 初始未就绪状态下，`/readyz` 返回 503，HTTP 公告查询（`GET /notices/v1/list`）返回 503，gRPC 管理读（`NoticeAdmin`）返回 `Unavailable`，请求不会穿透到内存仓。
 2. 写入健康探测后双入口恢复正常读取；再次模拟探测失败会拒绝两端请求，恢复探测后重新可用。
-3. 模拟业务载荷、请求参数及存储层原始错误后，核对服务端捕获日志非空且不包含任何模拟敏感内容或原始错误文本。
-4. 在 HTTP 与 gRPC 请求均处于在途状态时按本代 ID 触发排空：排空期间 `/readyz` 与两端新请求全部拒绝，延迟或后续健康刷新不能将状态恢复为就绪；放行在途请求并关闭客户端连接后，确认终态为 `drained`。看到 `NOTICE_OK` 且退出码为 0 表示全部核对通过；传入多余参数或任一步骤失败均以非零状态退出。
+3. 通过正式公开 HTTP 接口、实际日志捕获与内存仓依次模拟空表、带合成敏感错误的存储故障和恢复有数据三态：空表与存储失败保持相同兼容响应（HTTP 200、`CODE_SUCCEEDED` 与空列表），并核对每次业务查询仅产生一条准确业务日志（`notice_result=empty` / `store_error` / `available`，故障不误记为正常），通过后输出“公告空表、查询失败与恢复核对通过”。
+4. 模拟业务载荷、请求参数及存储层原始错误后，核对服务端捕获日志非空且不包含任何模拟敏感内容或原始错误文本。
+5. 在 HTTP 与 gRPC 请求均处于在途状态时按本代 ID 触发排空：排空期间 `/readyz` 与两端新请求全部拒绝，延迟或后续健康刷新不能将状态恢复为就绪；放行在途请求并关闭客户端连接后，确认终态为 `drained`。看到 `NOTICE_OK` 且退出码为 0 表示全部核对通过；传入多余参数或任一步骤失败均以非零状态退出。
 
-边界说明：`lares-notice` 仅在单进程内用内存仓和模拟探测复现正式双入口的准入、脱敏与排空行为，不连接真实数据库、Redis 或 etcd，也不覆盖实机多节点租约竞争、跨进程控制套接字切换或生产网络隔离。
+可观测与兼容说明：公开 HTTP `NoticeList` 保持原有兼容协议不变，正常空表与存储失败均返回 HTTP 200、`CODE_SUCCEEDED` 和空列表，不修改协议、也不允许客户端据此推断故障。正式服务复用既有 `slog` 在每次业务查询输出唯一固定字段 `notice_result`（`empty`、`store_error` 或 DTO 转换完成后的 `available`）：存储失败保持 `ERROR` 级别与原消息 `notice list failed`；正常空表与有数据为 `INFO` 级别（若运行环境日志级别高于 `INFO`，正常业务结果将不可见）。准入拒绝与 panic 恢复不伪报业务结果，不透传原始异常、业务正文或客户端标记；既有 R36 传输日志脱敏白名单、准入、排空与管理接口不变，无新增指标或外部依赖。
+
+边界说明：`lares-notice` 仅在单进程内用内存仓和模拟探测复现正式双入口的准入、可观测、脱敏与排空行为，测试宿主不承担生产逻辑，不连接真实数据库、Redis 或 etcd，也不覆盖实机多节点租约竞争、跨进程控制套接字切换或生产网络隔离。
 
 正式部署 Notice 服务时需同步迁移配置模板：服务名固定为 `lares.notice.interface`（不可与账号服务互替），使用独立健康端口 `/readyz` 并为进程准备独占控制目录 `/run/pantheon/control`（排空等待上限 30 秒），公开 HTTP 仅暴露公告查询、管理 HTTP 仅在 `dev` 环境启用，管理 gRPC 需部署在受信集群网络内。
 
@@ -326,7 +329,7 @@ python3 "$trial/roomdemo/run.py" --player
 在包含同版 Roma、Janus、Lares 源码、各自固定的三个 Fabrica 子模块及父目录 `deploy/`（含 `layout.py`、`registration.py`、`controller.py`、`registry_demo.py`）的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus`、`lares` 和 `deploy`（可通过 `--janus`、`--lares`、`--deploy` 指定），将 Roma 的 `gen/gamedata/json` 数据表复制到 `roomdemo/catalog/`，并将 `deploy/` 上述四个非 Git 文件按精确快照原样复制到 `roomdemo/registry/`。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r40-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r41-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

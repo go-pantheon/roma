@@ -31,6 +31,7 @@ def check(package):
         if (notice.returncode or
                 "未就绪时 HTTP 公告查询与 gRPC 管理读均被拒绝" not in notice.stdout or
                 "健康探测恢复后 HTTP 公告查询与 gRPC 管理读均成功" not in notice.stdout or
+                "公告空表、查询失败与恢复核对通过" not in notice.stdout or
                 "日志脱敏核对通过" not in notice.stdout or
                 "关闭连接后状态为 drained" not in notice.stdout or
                 not notice.stdout.endswith("NOTICE_OK\n")):
