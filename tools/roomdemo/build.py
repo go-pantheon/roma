@@ -21,6 +21,7 @@ def build(janus, output):
             (janus, "gate", "roomdemo", "janus-room"),
             (ROMA, "player", "playerdemo", "roma-player"),
             (janus, "gate", "playerdemo", "janus-player"),
+            (ROMA, "broadcaster", "broadcastdemo", "roma-broadcast"),
         ]:
             subprocess.run(
                 ["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false",

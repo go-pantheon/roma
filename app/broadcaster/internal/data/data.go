@@ -8,20 +8,27 @@ import (
 
 func NewRedisClient(c *conf.Data) (rdb redis.UniversalClient, cleanup func(), err error) {
 	if c.Redis.Cluster {
-		return xredis.NewCluster(&redis.ClusterOptions{
+		return withPublishHook(xredis.NewCluster(&redis.ClusterOptions{
 			Addrs:        []string{c.Redis.Addr},
 			Password:     c.Redis.Password,
 			DialTimeout:  c.Redis.DialTimeout.AsDuration(),
 			WriteTimeout: c.Redis.WriteTimeout.AsDuration(),
 			ReadTimeout:  c.Redis.ReadTimeout.AsDuration(),
-		})
+		}))
 	}
 
-	return xredis.NewStandalone(&redis.Options{
+	return withPublishHook(xredis.NewStandalone(&redis.Options{
 		Addr:         c.Redis.Addr,
 		Password:     c.Redis.Password,
 		DialTimeout:  c.Redis.DialTimeout.AsDuration(),
 		WriteTimeout: c.Redis.WriteTimeout.AsDuration(),
 		ReadTimeout:  c.Redis.ReadTimeout.AsDuration(),
-	})
+	}))
+}
+
+func withPublishHook(client redis.UniversalClient, cleanup func(), err error) (redis.UniversalClient, func(), error) {
+	if err == nil {
+		client.AddHook(publishPipelineNoRetryHook{})
+	}
+	return client, cleanup, err
 }

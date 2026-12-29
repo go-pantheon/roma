@@ -1,4 +1,4 @@
-# Go Pantheon R5 · 玩家恢复、重连与双人房间
+# Go Pantheon R6 · 公开多播、玩家恢复与双人房间
 
 在可信的本地电脑上运行。预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本，允许进程使用本机回环端口。解包后无需联网、Go、Git、数据库、证书文件或项目源码。
 
@@ -7,7 +7,8 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r5-darwin-arm64.tar.gz
+tar -xzf roomdemo-r6-darwin-arm64.tar.gz
+python3 roomdemo/run.py --broadcast
 python3 roomdemo/run.py --unlock
 python3 roomdemo/run.py --player
 python3 roomdemo/run.py
@@ -15,6 +16,17 @@ python3 roomdemo/run.py --room 901 --idle
 ```
 
 每次运行都从空数据开始，结束后自动退出。只在本机可信的单用户环境中运行。各模式需使用同一个压缩包中的程序。
+
+### 公开多播
+
+单独运行 `--broadcast`。程序只启动 `roma-broadcast`，在本机临时回环端口模拟 Redis 对端。实际使用 Roma 的多播服务、路由分组、消息编码和 Redis 客户端，无需安装 Redis。
+
+1. 多个用户共享一个地址时，只向该地址发布一份消息。没有地址的用户会跳过。一个消费者暂停读取时，另一端仍能读到自己的消息。同批另一个地址明确拒绝，整次调用返回错误，已收到的消息不会因该错误再发一次。
+2. 对端收到发布命令后只回复一部分就断开连接。发送方只能报告结果未知。程序跨连接核对实际收到的命令，检查客户端是否重发。
+
+这两次故障都是程序主动安排的。看到“完成 · 公开多播 · 部分失败未重发”且退出码为 0 表示观察到了预期行为。任何异常都可结束演示并退回 R5 整包。
+
+这里的消费者是本地模拟接收端。代理收到命令、发出回复和消费者读取是不同的观察点。慢消费者不读取与 Redis 服务器延迟回复是两个场景，后者仍可能拖住整个调用。未连接 Janus 订阅或 Redis 集群，不能推断玩家已读、私密消息授权或端到端可靠送达。
 
 ### 角色解锁和重载
 
@@ -61,7 +73,7 @@ python3 roomdemo/run.py --room 901 --idle
 在包含同版 Roma、Janus 源码和各自固定的三个 Fabrica 子模块的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器会将 Roma 的 `gen/gamedata/json` 数据表复制到发行包中。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r5-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r6-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

@@ -17,6 +17,21 @@ def check(package):
                                   encoding="utf-8", timeout=120)
 
         launcher = [sys.executable, "-I", package / "run.py"]
+        for flags in (("--player",), ("--idle",), ("--room", "72"), ("--unlock",)):
+            result = invoke(*launcher, "--broadcast", *flags)
+            if result.returncode != 2 or result.stdout:
+                raise RuntimeError(f"conflicting broadcast modes accepted: {result}")
+        for _ in range(2):
+            result = invoke(*launcher, "--broadcast")
+            if result.returncode or not result.stdout.endswith("完成 · 公开多播 · 部分失败未重发\n"):
+                raise RuntimeError(f"broadcast failed: {result}")
+        # A launcher by itself must never produce a success marker.
+        alone = shutil.copy(package / "run.py", empty)
+        result = invoke(sys.executable, "-I", alone, "--broadcast")
+        if result.returncode != 1 or "完成" in result.stdout:
+            raise RuntimeError(f"missing broadcaster accepted: {result}")
+        print("broadcast, missing binary and mode conflicts OK")
+
         for flags in (("--player",), ("--idle",), ("--room", "72")):
             result = invoke(*launcher, "--unlock", *flags)
             if result.returncode != 2 or result.stdout:

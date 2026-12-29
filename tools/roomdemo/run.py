@@ -1,4 +1,4 @@
-"""在可信本机运行独立的玩家或房间示例。"""
+"""在可信本机运行房间、玩家和公开多播示例。"""
 import argparse
 from contextlib import contextmanager
 from pathlib import Path
@@ -113,12 +113,16 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--player", action="store_true", help="运行玩家断开与服务重连流程")
     mode.add_argument("--unlock", action="store_true", help="使用材料解锁角色，重载玩家核对结果")
+    mode.add_argument("--broadcast", action="store_true", help="观察公开多播的慢消费者、拒绝和断链")
     args = parser.parse_args()
-    if (args.player or args.unlock) and (args.room is not None or args.idle):
-        parser.error("玩家模式不能与 --room 或 --idle 同用")
+    if (args.player or args.unlock or args.broadcast) and (args.room is not None or args.idle):
+        parser.error("--room 和 --idle 仅限房间模式")
     signal.signal(signal.SIGTERM, interrupt)
     try:
-        if args.unlock:
+        if args.broadcast:
+            run_client([HERE / "roma-broadcast"], "BROADCAST OK", args.verbose, 30)
+            print("完成 · 公开多播 · 部分失败未重发")
+        elif args.unlock:
             run_client([HERE / "roma-player", "--unlock"], "UNLOCKED 17 2", args.verbose, 30)
             print("完成 · 玩家 17 · 角色 2 已解锁 · 重载核对通过")
         elif args.player:
