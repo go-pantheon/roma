@@ -361,19 +361,14 @@ func (snapshotSource) Watch() (config.Watcher, error) {
 	return &noopWatcher{}, nil
 }
 
-// LoadSnapshot loads, scans, and closes Kratos config sources as a one-shot
-// snapshot without starting real background watchers, while silencing both
-// default slog and stdlib log and restoring them before returning.
+// LoadSnapshot loads, scans, and closes Kratos config sources synchronously
+// once without invoking Watch or spawning background watcher goroutines, while
+// silencing both default slog and stdlib log and restoring them before return.
 func LoadSnapshot(sources []config.Source, targets ...any) error {
-	wrapped := make([]config.Source, 0, len(sources))
-	for _, src := range sources {
-		wrapped = append(wrapped, SnapshotSource(src))
-	}
-	c := config.New(config.WithSource(wrapped...))
-	return loadSnapshotConfig(c, targets...)
+	return loadSnapshotConfig(newSnapshotConfig(sources...), targets...)
 }
 
-func loadSnapshotConfig(c config.Config, targets ...any) error {
+func loadSnapshotConfig(c snapshotHandle, targets ...any) error {
 	state := SilenceLogs()
 	defer state.Restore()
 

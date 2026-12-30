@@ -29,6 +29,7 @@ import (
 	"github.com/go-pantheon/roma/gen/app/player/handler"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/settlement"
+	"github.com/go-pantheon/roma/pkg/universe/constants"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -283,6 +284,13 @@ func (s *memoryDeliveryStore) isAcked(order settlement.Delivery) bool {
 	return ok && rec.acked
 }
 
+func (s *memoryDeliveryStore) isPending(order settlement.Delivery) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.index[deliveryKeyOf(order)]
+	return ok && !rec.acked
+}
+
 func (s *memoryDeliveryStore) ackedProof(order settlement.Delivery) *settlement.DeliveryProof {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -346,20 +354,52 @@ const (
 	saveFaultUnknownUncommitted
 )
 
+type deliverySaveStats struct {
+	totalSaves       int
+	deliverySaves    int
+	nonDeliverySaves int
+	receiptChanges   int
+	acquiredAt       time.Time
+	observedAt       time.Time
+}
+
 // deliveryUserRepo wraps memoryUserRepo to inject external storage Save-unknown faults
 // and lease-expiry owner handovers while preserving real BSON CAS semantics.
 type deliveryUserRepo struct {
 	*memoryUserRepo
 
-	faultMu   sync.Mutex
-	saveFault saveFaultMode
-	onSave    func()
+	faultMu          sync.Mutex
+	saveFault        saveFaultMode
+	onSave           func()
+	totalSaves       int
+	deliverySaves    int
+	nonDeliverySaves int
+	receiptChanges   int
+	lastReceipt      bson.M
+	acquiredAt       time.Time
 }
 
 func newDeliveryUserRepo(node *localNode) *deliveryUserRepo {
 	return &deliveryUserRepo{
 		memoryUserRepo: newMemoryUserRepo(node, false),
 	}
+}
+
+func (r *deliveryUserRepo) Acquire(ctx context.Context, id int64, create bson.M) (ownership.Token, bson.Raw, error) {
+	tok, raw, err := r.memoryUserRepo.Acquire(ctx, id, create)
+	if err != nil {
+		return ownership.Token{}, nil, err
+	}
+	var receipt bson.M
+	if doc, docErr := r.Doc(); docErr == nil {
+		_, receipt, _ = deliveryReceiptSnapshot(doc)
+	}
+	r.faultMu.Lock()
+	r.acquiredAt = time.Now()
+	r.nonDeliverySaves = 0
+	r.lastReceipt = receipt
+	r.faultMu.Unlock()
+	return tok, raw, nil
 }
 
 func (r *deliveryUserRepo) setNextSaveFault(mode saveFaultMode) {
@@ -391,10 +431,140 @@ func (r *deliveryUserRepo) Save(ctx context.Context, id int64, t ownership.Token
 		if err := r.memoryUserRepo.Save(ctx, id, t, version, set); err != nil {
 			return err
 		}
+		r.recordCommittedSave(version, set)
 		return ownership.ErrUnknown
 	default:
-		return r.memoryUserRepo.Save(ctx, id, t, version, set)
+		if err := r.memoryUserRepo.Save(ctx, id, t, version, set); err != nil {
+			return err
+		}
+		r.recordCommittedSave(version, set)
+		return nil
 	}
+}
+
+func (r *deliveryUserRepo) recordCommittedSave(version int64, set bson.M) {
+	receiptVer, receipt, hasReceipt := deliveryReceiptSnapshot(set)
+	r.faultMu.Lock()
+	defer r.faultMu.Unlock()
+	r.totalSaves++
+	if !reflect.DeepEqual(receipt, r.lastReceipt) {
+		r.receiptChanges++
+	}
+	r.lastReceipt = receipt
+	if hasReceipt && receiptVer == version+1 {
+		r.deliverySaves++
+	} else if version > 0 {
+		r.nonDeliverySaves++
+	}
+}
+
+func (r *deliveryUserRepo) saveStats() deliverySaveStats {
+	r.faultMu.Lock()
+	defer r.faultMu.Unlock()
+	return deliverySaveStats{
+		totalSaves:       r.totalSaves,
+		deliverySaves:    r.deliverySaves,
+		nonDeliverySaves: r.nonDeliverySaves,
+		receiptChanges:   r.receiptChanges,
+		acquiredAt:       r.acquiredAt,
+		observedAt:       time.Now(),
+	}
+}
+
+func deliveryReceiptSnapshot(doc bson.M) (int64, bson.M, bool) {
+	v, exists := doc[deliveryReceiptBSONKey]
+	if !exists || v == nil {
+		return 0, nil, false
+	}
+	copied, err := cloneBSONDoc(bson.M{deliveryReceiptBSONKey: v})
+	if err != nil {
+		return 0, nil, false
+	}
+	m, ok := copied[deliveryReceiptBSONKey].(bson.M)
+	if !ok {
+		return 0, nil, false
+	}
+	ver, _ := bsonInt64(m["version"])
+	return ver, m, true
+}
+
+func verifyIdleWindowSaves(before, after deliverySaveStats, label string) error {
+	if !before.acquiredAt.Equal(after.acquiredAt) {
+		return fmt.Errorf("%s保存窗口跨激活比较: before=%+v after=%+v", label, before, after)
+	}
+	if after.deliverySaves != before.deliverySaves {
+		return fmt.Errorf("%s触发了立即发货落盘: deliverySaves=%d/%d", label, before.deliverySaves, after.deliverySaves)
+	}
+	if after.receiptChanges != before.receiptChanges {
+		return fmt.Errorf("%s修改了持久化兑现证明: receiptChanges=%d/%d", label, before.receiptChanges, after.receiptChanges)
+	}
+	deltaNonDelivery := after.nonDeliverySaves - before.nonDeliverySaves
+	if deltaNonDelivery < 0 {
+		return fmt.Errorf("%s保存计数异常回退: before=%+v after=%+v", label, before, after)
+	}
+	maxActivationPeriodic := 0
+	if !after.acquiredAt.IsZero() && after.observedAt.After(after.acquiredAt) {
+		maxActivationPeriodic = int(after.observedAt.Sub(after.acquiredAt) / constants.WorkerPersistTickDuration)
+	}
+	windowElapsed := max(after.observedAt.Sub(before.observedAt), 0)
+	maxWindowPeriodic := int(windowElapsed/constants.WorkerPersistTickDuration) + 1
+	if after.nonDeliverySaves > maxActivationPeriodic || deltaNonDelivery > maxWindowPeriodic {
+		return fmt.Errorf(
+			"%s出现超出正常周期落盘频率的额外保存: nonDelivery=%d/%d maxActivation=%d maxWindow=%d",
+			label, before.nonDeliverySaves, after.nonDeliverySaves, maxActivationPeriodic, maxWindowPeriodic,
+		)
+	}
+	return nil
+}
+
+func verifyMemoryDeliveryState(
+	balance uint64,
+	receipt *settlement.DeliveryProof,
+	pending *settlement.Delivery,
+	wantItem uint64,
+	wantProof *settlement.DeliveryProof,
+	label string,
+) error {
+	if balance != wantItem {
+		return fmt.Errorf("%s内存库存余额异常: got=%d want=%d", label, balance, wantItem)
+	}
+	if pending != nil {
+		return fmt.Errorf("%s出现未预期待落盘兑现标记: %+v", label, pending)
+	}
+	if !reflect.DeepEqual(receipt, wantProof) {
+		return fmt.Errorf("%s内存兑现证明异常: got=%+v want=%+v", label, receipt, wantProof)
+	}
+	return nil
+}
+
+func verifyPersistedDeliveryState(repo *deliveryUserRepo, wantItem uint64, wantProof *settlement.DeliveryProof, label string) error {
+	saved, err := savedUser(repo.memoryUserRepo)
+	if err != nil {
+		return err
+	}
+	if got := saved.Modules["storage"].GetStorage().GetItems()[deliveryPrimaryItemID]; got != wantItem {
+		return fmt.Errorf("%s持久化库存余额异常: got=%d want=%d", label, got, wantItem)
+	}
+	doc, err := repo.Doc()
+	if err != nil {
+		return err
+	}
+	ver, receiptDoc, ok := deliveryReceiptSnapshot(doc)
+	if wantProof == nil {
+		if ok {
+			return fmt.Errorf("%s持久化文档不应包含兑现证明", label)
+		}
+		return nil
+	}
+	if !ok || ver != wantProof.Version ||
+		receiptDoc["trans_id"] != wantProof.Order.TransID ||
+		receiptDoc["activation_id"] != wantProof.ActivationID {
+		return fmt.Errorf("%s持久化兑现证明异常: doc=%+v want=%+v", label, receiptDoc, wantProof)
+	}
+	if ep, epOK := bsonInt64(receiptDoc["epoch"]); !epOK || ep != wantProof.Epoch {
+		return fmt.Errorf("%s持久化兑现证明代次异常: doc=%+v want=%+v", label, receiptDoc, wantProof)
+	}
+	return nil
 }
 
 // handover simulates lease expiry after the old node retires so a fresh owner
@@ -539,7 +709,7 @@ func deliveryLoginAndOnline(ctx context.Context, scope string, out io.Writer) er
 		}
 		regularTickMu.Lock()
 		// Regular second-tick callbacks must never observe unsaved Order 2 balance before checkpoint.
-		if order2Queued && bal == deliveryGiftItemAmount+deliveryBigGiftAmount && repo.Snapshot().saves <= savesBeforeOrder2 {
+		if order2Queued && bal == deliveryGiftItemAmount+deliveryBigGiftAmount && repo.saveStats().deliverySaves <= savesBeforeOrder2 {
 			sawOrder2InRegTick = true
 		}
 		regularTickMu.Unlock()
@@ -567,7 +737,7 @@ func deliveryLoginAndOnline(ctx context.Context, scope string, out io.Writer) er
 
 	// Reload in a fresh manager: verify balances, preserved receipt, and zero duplicate grants.
 	reloadRT := newDeliveryRuntime(repo, store, nil)
-	reloadErr := verifyDeliveryReload(ctx, reloadRT, store, firstSnap.saves, proof2)
+	reloadErr := verifyDeliveryReload(ctx, reloadRT, store, proof2)
 	if err := finishPlayer(ctx, reloadRT.mgr, reloadErr); err != nil {
 		return err
 	}
@@ -695,7 +865,7 @@ func verifyOnlineDeliveryStep(
 	tok := s.Token()
 	rt.repo.setOnSave(nil)
 	regularTickMu.Lock()
-	*savesBeforeOrder2 = rt.repo.Snapshot().saves
+	*savesBeforeOrder2 = rt.repo.saveStats().deliverySaves
 	*order2Queued = true
 	regularTickMu.Unlock()
 	order2 := store.enqueue("tx-online-2", demoUID, deliveryProductBigGift, deliveryPriceBigGift, map[int64]uint64{deliveryPrimaryItemID: deliveryBigGiftAmount})
@@ -752,12 +922,13 @@ func verifyOnlineDeliveryStep(
 	return proof2, nil
 }
 
-func verifyDeliveryReload(ctx context.Context, rt *deliveryRuntime, store *memoryDeliveryStore, prevSaves int, wantProof *settlement.DeliveryProof) error {
+func verifyDeliveryReload(ctx context.Context, rt *deliveryRuntime, store *memoryDeliveryStore, wantProof *settlement.DeliveryProof) error {
 	s, err := rt.mgr.Connect(demoGateContext(ctx, "delivery-reload"), demoUID, core.NewResponser(discardSend))
 	if err != nil {
 		return err
 	}
 	defer s.Close()
+	beforeReloadSaves := rt.repo.saveStats()
 	beforeLogin := store.counts()
 	reply, err := callLogin(s, rt.users)
 	if err != nil {
@@ -783,25 +954,29 @@ func verifyDeliveryReload(ctx context.Context, rt *deliveryRuntime, store *memor
 	}); err != nil {
 		return err
 	}
-	return s.Call(func(c life.Context, _ *ownership.Window) error {
+	if err := s.Call(func(c life.Context, _ *ownership.Window) error {
 		afterIdle := store.counts()
 		if afterIdle.probe < afterLogin.probe+2 || afterIdle.get != afterLogin.get ||
 			afterIdle.next != afterLogin.next || afterIdle.ack != afterLogin.ack {
 			return fmt.Errorf("重载后空闲周期仍触发重复重查询: start=%+v end=%+v", afterLogin, afterIdle)
 		}
-		if rt.repo.Snapshot().saves != prevSaves {
-			return errors.New("无新单重载在周期检查中出现了立即落盘")
+		if err := verifyIdleWindowSaves(beforeReloadSaves, rt.repo.saveStats(), "无新单重载空闲周期"); err != nil {
+			return err
 		}
 		u := c.(core.Context).User()
 		got := u.Storage().EncodeClient().Items[deliveryPrimaryItemID]
-		if got != wantTotal {
-			return fmt.Errorf("重载后出现重复发奖: got=%d want=%d", got, wantTotal)
-		}
-		if !reflect.DeepEqual(u.DeliveryReceipt, wantProof) {
-			return errors.New("重载后历史兑现证明丢失或被篡改")
-		}
-		return nil
-	})
+		return verifyMemoryDeliveryState(got, u.DeliveryReceipt, u.DeliveryPending, wantTotal, wantProof, "无新单重载空闲周期")
+	}); err != nil {
+		return err
+	}
+	return verifyPersistedDeliveryState(rt.repo, wantTotal, wantProof, "无新单重载空闲周期")
+}
+
+type idleProbeArrivalState struct {
+	order2 settlement.Delivery
+	proof2 *settlement.DeliveryProof
+	counts deliveryStoreCounts
+	saves  deliverySaveStats
 }
 
 func deliveryIdleProbeArrivalAndConflict(ctx context.Context, scope string, out io.Writer) error {
@@ -815,11 +990,11 @@ func deliveryIdleProbeArrivalAndConflict(ctx context.Context, scope string, out 
 		return finishPlayer(ctx, rt.mgr, err)
 	}
 	runErr := func() error {
-		order2, proof2, afterArrival, err := verifyIdleProbeAndArrival(ctx, rt, s, store)
+		arrival, err := verifyIdleProbeAndArrival(ctx, rt, s, store)
 		if err != nil {
 			return err
 		}
-		return verifyIdleProbeConflictBlocksAdvance(ctx, rt, s, store, order2, proof2, afterArrival)
+		return verifyIdleProbeConflictBlocksAdvance(ctx, rt, s, store, arrival)
 	}()
 	s.Close()
 	if err := finishPlayer(ctx, rt.mgr, runErr); err != nil {
@@ -832,113 +1007,199 @@ func deliveryIdleProbeArrivalAndConflict(ctx context.Context, scope string, out 
 	return err
 }
 
+type idleProbeWindowState struct {
+	proof1 *settlement.DeliveryProof
+	counts deliveryStoreCounts
+	saves  deliverySaveStats
+}
+
 func verifyIdleProbeAndArrival(
 	ctx context.Context,
 	rt *deliveryRuntime,
 	s *life.Session,
 	store *memoryDeliveryStore,
-) (settlement.Delivery, *settlement.DeliveryProof, deliveryStoreCounts, error) {
+) (idleProbeArrivalState, error) {
+	idleState, err := verifyIdleProbeFiveTicks(ctx, rt, s, store)
+	if err != nil {
+		return idleProbeArrivalState{}, err
+	}
+	return verifyIdleProbeErrorAndArrival(ctx, rt, s, store, idleState)
+}
+
+func verifyIdleProbeFiveTicks(
+	ctx context.Context,
+	rt *deliveryRuntime,
+	s *life.Session,
+	store *memoryDeliveryStore,
+) (idleProbeWindowState, error) {
 	order1 := store.enqueue("tx-probe-1", demoUID, deliveryProductGift, deliveryPriceGift, map[int64]uint64{deliveryPrimaryItemID: 100})
 	if _, err := callLogin(s, rt.users); err != nil {
-		return settlement.Delivery{}, nil, deliveryStoreCounts{}, err
+		return idleProbeWindowState{}, err
 	}
 	if err := store.wait(ctx, func() bool { return store.isAcked(order1) }); err != nil {
-		return settlement.Delivery{}, nil, deliveryStoreCounts{}, fmt.Errorf("等待首单确认超时: %w", err)
+		return idleProbeWindowState{}, fmt.Errorf("等待首单确认超时: %w", err)
 	}
 
 	// Synchronize on the single-key worker goroutine so the Ack tick's post-confirm
 	// NextPending has finished before measuring 5 idle probe ticks.
 	var (
-		idleStart   deliveryStoreCounts
-		savesAtIdle int
+		idleStart      deliveryStoreCounts
+		idleStartSaves deliverySaveStats
+		proof1         *settlement.DeliveryProof
 	)
-	if err := s.Call(func(life.Context, *ownership.Window) error {
+	if err := s.Call(func(c life.Context, _ *ownership.Window) error {
+		u := c.(core.Context).User()
 		idleStart = store.counts()
-		savesAtIdle = rt.repo.Snapshot().saves
+		idleStartSaves = rt.repo.saveStats()
+		proof1 = cloneDeliveryProof(u.DeliveryReceipt)
+		if proof1 == nil || proof1.Order.TransID != order1.TransID || u.DeliveryPending != nil {
+			return fmt.Errorf("首单确认后状态异常: proof=%+v pending=%+v", proof1, u.DeliveryPending)
+		}
 		return nil
 	}); err != nil {
-		return settlement.Delivery{}, nil, deliveryStoreCounts{}, err
+		return idleProbeWindowState{}, err
 	}
 
 	if err := store.wait(ctx, func() bool {
 		return store.counts().probe >= idleStart.probe+5
 	}); err != nil {
-		return settlement.Delivery{}, nil, deliveryStoreCounts{}, fmt.Errorf("等待空闲周期 5 次轻探测超时: %w", err)
+		return idleProbeWindowState{}, fmt.Errorf("等待空闲周期 5 次轻探测超时: %w", err)
 	}
 
 	// Synchronize on the worker after the 5th idle probe tick finishes, then inject a
 	// transient probe error and verify recovery without redundant re-queries or session drop.
 	var (
-		idleEnd    deliveryStoreCounts
-		savesAtEnd int
+		idleEnd      deliveryStoreCounts
+		idleEndSaves deliverySaveStats
 	)
-	if err := s.Call(func(life.Context, *ownership.Window) error {
+	if err := s.Call(func(c life.Context, _ *ownership.Window) error {
+		u := c.(core.Context).User()
 		idleEnd = store.counts()
-		savesAtEnd = rt.repo.Snapshot().saves
+		idleEndSaves = rt.repo.saveStats()
+		if err := verifyMemoryDeliveryState(
+			u.Storage().EncodeClient().Items[deliveryPrimaryItemID],
+			u.DeliveryReceipt,
+			u.DeliveryPending,
+			100,
+			proof1,
+			"空闲期 5 次轻探测",
+		); err != nil {
+			return err
+		}
 		store.setNextProbeErr(ownership.ErrUnknown)
 		return nil
 	}); err != nil {
-		return settlement.Delivery{}, nil, deliveryStoreCounts{}, err
+		return idleProbeWindowState{}, err
 	}
 	if idleEnd.probe < idleStart.probe+5 || idleEnd.get != idleStart.get ||
 		idleEnd.next != idleStart.next || idleEnd.ack != idleStart.ack {
-		return settlement.Delivery{}, nil, deliveryStoreCounts{}, fmt.Errorf("空闲期 5 次轻探测出现重复重查询: start=%+v end=%+v", idleStart, idleEnd)
+		return idleProbeWindowState{}, fmt.Errorf("空闲期 5 次轻探测出现重复重查询: start=%+v end=%+v", idleStart, idleEnd)
 	}
-	if savesAtEnd != savesAtIdle {
-		return settlement.Delivery{}, nil, deliveryStoreCounts{}, errors.New("空闲期轻探测触发了额外保存")
+	if err := verifyIdleWindowSaves(idleStartSaves, idleEndSaves, "空闲期 5 次轻探测"); err != nil {
+		return idleProbeWindowState{}, err
 	}
+	if err := verifyPersistedDeliveryState(rt.repo, 100, proof1, "空闲期 5 次轻探测"); err != nil {
+		return idleProbeWindowState{}, err
+	}
+	return idleProbeWindowState{
+		proof1: proof1,
+		counts: idleEnd,
+		saves:  idleEndSaves,
+	}, nil
+}
 
+func verifyIdleProbeErrorAndArrival(
+	ctx context.Context,
+	rt *deliveryRuntime,
+	s *life.Session,
+	store *memoryDeliveryStore,
+	idle idleProbeWindowState,
+) (idleProbeArrivalState, error) {
 	if err := store.wait(ctx, func() bool {
-		return store.counts().probe >= idleEnd.probe+1
+		return store.counts().probe >= idle.counts.probe+1
 	}); err != nil {
-		return settlement.Delivery{}, nil, deliveryStoreCounts{}, fmt.Errorf("等待探针故障注入周期超时: %w", err)
+		return idleProbeArrivalState{}, fmt.Errorf("等待探针故障注入周期超时: %w", err)
 	}
 
 	// Enqueue next order while idle in the same activation: first verify the error-probe
-	// tick triggered no redundant queries, then verify probe detects order2, re-runs Get
-	// on the cached receipt in the same turn, and fetches/acks order2.
+	// tick triggered no redundant queries or delivery saves, then verify probe detects order2,
+	// re-runs Get on the cached receipt in the same turn, and fetches/acks order2.
 	var (
 		afterErrProbe deliveryStoreCounts
+		afterErrSaves deliverySaveStats
 		order2        settlement.Delivery
 	)
-	if err := s.Call(func(life.Context, *ownership.Window) error {
+	if err := s.Call(func(c life.Context, _ *ownership.Window) error {
+		u := c.(core.Context).User()
 		afterErrProbe = store.counts()
+		afterErrSaves = rt.repo.saveStats()
+		if err := verifyMemoryDeliveryState(
+			u.Storage().EncodeClient().Items[deliveryPrimaryItemID],
+			u.DeliveryReceipt,
+			u.DeliveryPending,
+			100,
+			idle.proof1,
+			"探针故障周期",
+		); err != nil {
+			return err
+		}
 		order2 = store.enqueue("tx-probe-2", demoUID, deliveryProductGift, deliveryPriceGift, map[int64]uint64{deliveryPrimaryItemID: 250})
 		return nil
 	}); err != nil {
-		return settlement.Delivery{}, nil, deliveryStoreCounts{}, err
+		return idleProbeArrivalState{}, err
 	}
-	if afterErrProbe.probe < idleEnd.probe+1 || afterErrProbe.get != idleEnd.get ||
-		afterErrProbe.next != idleEnd.next || afterErrProbe.ack != idleEnd.ack {
-		return settlement.Delivery{}, nil, deliveryStoreCounts{}, fmt.Errorf("探针故障周期错误触发了重查询: before=%+v after=%+v", idleEnd, afterErrProbe)
+	if afterErrProbe.probe < idle.counts.probe+1 || afterErrProbe.get != idle.counts.get ||
+		afterErrProbe.next != idle.counts.next || afterErrProbe.ack != idle.counts.ack {
+		return idleProbeArrivalState{}, fmt.Errorf("探针故障周期错误触发了重查询: before=%+v after=%+v", idle.counts, afterErrProbe)
 	}
-	beforeArrival := afterErrProbe
+	if err := verifyIdleWindowSaves(idle.saves, afterErrSaves, "探针故障周期"); err != nil {
+		return idleProbeArrivalState{}, err
+	}
 	if err := store.wait(ctx, func() bool { return store.isAcked(order2) }); err != nil {
-		return settlement.Delivery{}, nil, deliveryStoreCounts{}, fmt.Errorf("空闲期新单到账确认超时: %w", err)
+		return idleProbeArrivalState{}, fmt.Errorf("空闲期新单到账确认超时: %w", err)
 	}
 
 	var (
-		afterArrival deliveryStoreCounts
-		proof2       *settlement.DeliveryProof
-		balance      uint64
+		afterArrival      deliveryStoreCounts
+		afterArrivalSaves deliverySaveStats
+		proof2            *settlement.DeliveryProof
+		balance           uint64
+		pending           *settlement.Delivery
 	)
 	if err := s.Call(func(c life.Context, _ *ownership.Window) error {
 		u := c.(core.Context).User()
 		afterArrival = store.counts()
+		afterArrivalSaves = rt.repo.saveStats()
 		proof2 = cloneDeliveryProof(u.DeliveryReceipt)
 		balance = u.Storage().EncodeClient().Items[deliveryPrimaryItemID]
+		if u.DeliveryPending != nil {
+			cp := cloneDeliveryOrder(*u.DeliveryPending)
+			pending = &cp
+		}
 		return nil
 	}); err != nil {
-		return settlement.Delivery{}, nil, deliveryStoreCounts{}, err
+		return idleProbeArrivalState{}, err
 	}
-	if afterArrival.probe < beforeArrival.probe+1 || afterArrival.get < beforeArrival.get+1 ||
-		afterArrival.next < beforeArrival.next+1 || afterArrival.ack != beforeArrival.ack+1 {
-		return settlement.Delivery{}, nil, deliveryStoreCounts{}, fmt.Errorf("空闲期新单到账未按探测→Get对账→拉单→确认执行: before=%+v after=%+v", beforeArrival, afterArrival)
+	if afterArrival.probe < afterErrProbe.probe+1 || afterArrival.get < afterErrProbe.get+1 ||
+		afterArrival.next < afterErrProbe.next+1 || afterArrival.ack != afterErrProbe.ack+1 {
+		return idleProbeArrivalState{}, fmt.Errorf("空闲期新单到账未按探测→Get对账→拉单→确认执行: before=%+v after=%+v", afterErrProbe, afterArrival)
 	}
-	if balance != 350 || proof2 == nil || proof2.Order.TransID != order2.TransID {
-		return settlement.Delivery{}, nil, deliveryStoreCounts{}, fmt.Errorf("空闲期新单到账后余额或证明异常: balance=%d proof=%+v", balance, proof2)
+	if afterArrivalSaves.deliverySaves != afterErrSaves.deliverySaves+1 ||
+		afterArrivalSaves.receiptChanges != afterErrSaves.receiptChanges+1 {
+		return idleProbeArrivalState{}, fmt.Errorf("空闲期新单到账发货落盘计数异常: before=%+v after=%+v", afterErrSaves, afterArrivalSaves)
 	}
-	return order2, proof2, afterArrival, nil
+	if proof2 == nil || proof2.Order.TransID != order2.TransID || balance != 350 || pending != nil {
+		return idleProbeArrivalState{}, fmt.Errorf("空闲期新单到账后余额或证明异常: balance=%d proof=%+v pending=%+v", balance, proof2, pending)
+	}
+	if err := verifyPersistedDeliveryState(rt.repo, 350, proof2, "空闲期新单到账"); err != nil {
+		return idleProbeArrivalState{}, err
+	}
+	return idleProbeArrivalState{
+		order2: order2,
+		proof2: proof2,
+		counts: afterArrival,
+		saves:  afterArrivalSaves,
+	}, nil
 }
 
 func verifyIdleProbeConflictBlocksAdvance(
@@ -946,13 +1207,11 @@ func verifyIdleProbeConflictBlocksAdvance(
 	rt *deliveryRuntime,
 	s *life.Session,
 	store *memoryDeliveryStore,
-	order2 settlement.Delivery,
-	proof2 *settlement.DeliveryProof,
-	afterArrival deliveryStoreCounts,
+	arrival idleProbeArrivalState,
 ) error {
 	// Wait for one idle probe after order2 confirmation to prove light probing resumed.
 	if err := store.wait(ctx, func() bool {
-		return store.counts().probe >= afterArrival.probe+1
+		return store.counts().probe >= arrival.counts.probe+1
 	}); err != nil {
 		return fmt.Errorf("等待新单确认后恢复空闲轻探测超时: %w", err)
 	}
@@ -962,23 +1221,37 @@ func verifyIdleProbeConflictBlocksAdvance(
 	// HasPending must wake same-turn Get reconciliation, detect conflict, and block NextPending.
 	var (
 		beforeConflict      deliveryStoreCounts
-		savesBeforeConflict int
+		savesBeforeConflict deliverySaveStats
 		order3              settlement.Delivery
 	)
-	if err := s.Call(func(life.Context, *ownership.Window) error {
+	if err := s.Call(func(c life.Context, _ *ownership.Window) error {
+		u := c.(core.Context).User()
 		beforeConflict = store.counts()
-		savesBeforeConflict = rt.repo.Snapshot().saves
-		badProof := *proof2
+		savesBeforeConflict = rt.repo.saveStats()
+		if err := verifyMemoryDeliveryState(
+			u.Storage().EncodeClient().Items[deliveryPrimaryItemID],
+			u.DeliveryReceipt,
+			u.DeliveryPending,
+			350,
+			arrival.proof2,
+			"新单确认后恢复空闲周期",
+		); err != nil {
+			return err
+		}
+		badProof := *arrival.proof2
 		badProof.ActivationID = "foreign-probe-conflict"
-		store.seedConflictingProof(order2, badProof)
+		store.seedConflictingProof(arrival.order2, badProof)
 		order3 = store.enqueue("tx-probe-3", demoUID, deliveryProductGift, deliveryPriceGift, map[int64]uint64{deliveryPrimaryItemID: 400})
 		return nil
 	}); err != nil {
 		return err
 	}
-	if beforeConflict.probe < afterArrival.probe+1 || beforeConflict.get != afterArrival.get ||
-		beforeConflict.next != afterArrival.next || beforeConflict.ack != afterArrival.ack {
-		return fmt.Errorf("新单确认后空闲周期发生重复重查询: after=%+v resumed=%+v", afterArrival, beforeConflict)
+	if beforeConflict.probe < arrival.counts.probe+1 || beforeConflict.get != arrival.counts.get ||
+		beforeConflict.next != arrival.counts.next || beforeConflict.ack != arrival.counts.ack {
+		return fmt.Errorf("新单确认后空闲周期发生重复重查询: after=%+v resumed=%+v", arrival.counts, beforeConflict)
+	}
+	if err := verifyIdleWindowSaves(arrival.saves, savesBeforeConflict, "新单确认后恢复空闲周期"); err != nil {
+		return err
 	}
 	if err := store.wait(ctx, func() bool {
 		return store.counts().get >= beforeConflict.get+2
@@ -988,14 +1261,20 @@ func verifyIdleProbeConflictBlocksAdvance(
 
 	var (
 		afterConflict      deliveryStoreCounts
-		savesAfterConflict int
-		balance            uint64
+		savesAfterConflict deliverySaveStats
 	)
 	if err := s.Call(func(c life.Context, _ *ownership.Window) error {
+		u := c.(core.Context).User()
 		afterConflict = store.counts()
-		savesAfterConflict = rt.repo.Snapshot().saves
-		balance = c.(core.Context).User().Storage().EncodeClient().Items[deliveryPrimaryItemID]
-		return nil
+		savesAfterConflict = rt.repo.saveStats()
+		return verifyMemoryDeliveryState(
+			u.Storage().EncodeClient().Items[deliveryPrimaryItemID],
+			u.DeliveryReceipt,
+			u.DeliveryPending,
+			350,
+			arrival.proof2,
+			"证明冲突阻断窗口",
+		)
 	}); err != nil {
 		return err
 	}
@@ -1003,10 +1282,13 @@ func verifyIdleProbeConflictBlocksAdvance(
 		afterConflict.next != beforeConflict.next || afterConflict.ack != beforeConflict.ack {
 		return fmt.Errorf("空闲探测发现新单后冲突未阻断拉单: before=%+v after=%+v", beforeConflict, afterConflict)
 	}
-	if store.isAcked(order3) || savesAfterConflict != savesBeforeConflict || balance != 350 {
-		return fmt.Errorf("证明冲突期间发生误发或额外落盘: acked=%v saves=%d/%d balance=%d", store.isAcked(order3), savesBeforeConflict, savesAfterConflict, balance)
+	if !store.isPending(order3) || store.isAcked(order3) {
+		return fmt.Errorf("证明冲突期间待发订单状态异常: pending=%v acked=%v", store.isPending(order3), store.isAcked(order3))
 	}
-	return nil
+	if err := verifyIdleWindowSaves(savesBeforeConflict, savesAfterConflict, "证明冲突阻断窗口"); err != nil {
+		return err
+	}
+	return verifyPersistedDeliveryState(rt.repo, 350, arrival.proof2, "证明冲突阻断窗口")
 }
 
 func deliveryFullInventoryRetention(ctx context.Context, scope string, out io.Writer) error {

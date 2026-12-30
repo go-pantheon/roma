@@ -181,12 +181,72 @@ func TestLoadSnapshotSilencesSecretsOnLoadAndScanFailure(t *testing.T) {
 
 //nolint:paralleltest // mutates default slog and stdlib log.
 func TestLoadSnapshotClassifiesCloseFailure(t *testing.T) {
+	var slogBuf, stdBuf bytes.Buffer
+	prevSlog := slog.Default()
+	prevOut := log.Writer()
+	prevFlags := log.Flags()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&slogBuf, nil)))
+	log.SetFlags(log.LUTC)
+	log.SetOutput(&stdBuf)
+	t.Cleanup(func() {
+		slog.SetDefault(prevSlog)
+		log.SetFlags(prevFlags)
+		log.SetOutput(prevOut)
+	})
+
 	err := loadSnapshotConfig(&closeFailConfig{closeErr: errors.New("secret-close-detail")})
 	require.Error(t, err)
 	stage, ok := StageOf(err)
 	require.True(t, ok)
 	require.Equal(t, StageConfigClose, stage)
 	require.NotContains(t, err.Error(), "secret-close-detail")
+	require.Empty(t, slogBuf.String())
+	require.Empty(t, stdBuf.String())
+	require.Equal(t, log.LUTC, log.Flags())
+	require.Equal(t, &stdBuf, log.Writer())
+	slog.Info("after-close-fail-slog")
+	log.Print("after-close-fail-std")
+	require.Contains(t, slogBuf.String(), "after-close-fail-slog")
+	require.Contains(t, stdBuf.String(), "after-close-fail-std")
+}
+
+//nolint:paralleltest // mutates default slog and stdlib log to verify restoration after panic recovery.
+func TestRecoverRestoresLogsAndHidesSecrets(t *testing.T) {
+	var slogBuf, stdBuf bytes.Buffer
+	prevSlog := slog.Default()
+	prevOut := log.Writer()
+	prevFlags := log.Flags()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&slogBuf, nil)))
+	log.SetFlags(log.LUTC | log.Lshortfile)
+	log.SetOutput(&stdBuf)
+	t.Cleanup(func() {
+		slog.SetDefault(prevSlog)
+		log.SetFlags(prevFlags)
+		log.SetOutput(prevOut)
+	})
+
+	runSilencedPanic := func() (err error) {
+		defer Recover(&err)
+		state := SilenceLogs()
+		defer state.Restore()
+		slog.Error("silenced-before-panic", "dsn", "secret-panic-dsn")
+		panic("postgresql://user:secret-panic-pass@127.0.0.1:5432/pantheon")
+	}
+
+	err := runSilencedPanic()
+	require.Error(t, err)
+	stage, ok := StageOf(err)
+	require.True(t, ok)
+	require.Equal(t, StageStartupPanic, stage)
+	require.NotContains(t, err.Error(), "secret-panic-pass")
+	require.Empty(t, slogBuf.String())
+	require.Empty(t, stdBuf.String())
+	require.Equal(t, log.LUTC|log.Lshortfile, log.Flags())
+	require.Equal(t, &stdBuf, log.Writer())
+	slog.Info("after-panic-slog")
+	log.Print("after-panic-std")
+	require.Contains(t, slogBuf.String(), "after-panic-slog")
+	require.Contains(t, stdBuf.String(), "after-panic-std")
 }
 
 func TestRecoverAndWriteFailureHideSecrets(t *testing.T) {

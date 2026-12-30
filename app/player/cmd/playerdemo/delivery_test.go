@@ -14,7 +14,9 @@ import (
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/settlement"
+	"github.com/go-pantheon/roma/pkg/universe/constants"
 	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const deliveryEntryEnv = "ROMA_TEST_DELIVERY_ENTRY"
@@ -230,6 +232,106 @@ func TestMemoryDeliveryStoreWaitCancellable(t *testing.T) {
 	defer cancel()
 	err = store.wait(ctx, func() bool { return store.isAcked(order) })
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestVerifyIdleWindowSavesClassification(t *testing.T) {
+	t.Parallel()
+	base := time.Now()
+	acquired := base.Add(-10*time.Second - 200*time.Millisecond)
+
+	// Zero saves in idle window passes.
+	before := deliverySaveStats{
+		totalSaves:    3,
+		deliverySaves: 2,
+		acquiredAt:    acquired,
+		observedAt:    base,
+	}
+	afterNoSave := before
+	afterNoSave.observedAt = base.Add(2 * time.Second)
+	require.NoError(t, verifyIdleWindowSaves(before, afterNoSave, "idle"))
+
+	// Single normal periodic status checkpoint at >= 10s uptime passes.
+	afterPeriodic := afterNoSave
+	afterPeriodic.totalSaves = 4
+	afterPeriodic.nonDeliverySaves = 1
+	require.NoError(t, verifyIdleWindowSaves(before, afterPeriodic, "conflict"))
+
+	// Delivery save during idle/conflict window must fail.
+	afterDelivery := afterNoSave
+	afterDelivery.totalSaves = 4
+	afterDelivery.deliverySaves = 3
+	require.Error(t, verifyIdleWindowSaves(before, afterDelivery, "conflict"))
+
+	// Receipt mutation during idle/conflict window must fail.
+	afterReceiptChange := afterNoSave
+	afterReceiptChange.totalSaves = 4
+	afterReceiptChange.receiptChanges = 1
+	require.Error(t, verifyIdleWindowSaves(before, afterReceiptChange, "conflict"))
+
+	// Spurious non-delivery immediate save before first 10s periodic tick must fail.
+	earlyStart := deliverySaveStats{
+		totalSaves:    2,
+		deliverySaves: 1,
+		acquiredAt:    base,
+		observedAt:    base.Add(time.Second),
+	}
+	earlySave := earlyStart
+	earlySave.totalSaves = 3
+	earlySave.nonDeliverySaves = 1
+	earlySave.observedAt = base.Add(6 * time.Second)
+	require.Error(t, verifyIdleWindowSaves(earlyStart, earlySave, "idle-5"))
+
+	// Multiple non-delivery saves within a single <10s window must fail.
+	afterRepeated := afterPeriodic
+	afterRepeated.totalSaves = 5
+	afterRepeated.nonDeliverySaves = 2
+	afterRepeated.observedAt = base.Add(constants.WorkerPersistTickDuration - time.Second)
+	require.Error(t, verifyIdleWindowSaves(before, afterRepeated, "conflict"))
+}
+
+func TestDeliveryUserRepoSaveClassification(t *testing.T) {
+	t.Parallel()
+	node := newLocalNode("save-class-boot")
+	repo := newDeliveryUserRepo(node)
+
+	tok, _, err := repo.Acquire(t.Context(), demoUID, bson.M{"version": int64(0), "initializing": true})
+	require.NoError(t, err)
+
+	// Newborn init save (version 0 -> 1) counts as neither delivery save nor periodic save.
+	require.NoError(t, repo.Save(t.Context(), demoUID, tok, 0, bson.M{"initializing": false}))
+	st := repo.saveStats()
+	require.Equal(t, 1, st.totalSaves)
+	require.Equal(t, 0, st.deliverySaves)
+	require.Equal(t, 0, st.nonDeliverySaves)
+	require.Equal(t, 0, st.receiptChanges)
+
+	// Delivery save (version 1 -> 2 with receipt.version == 2) counts as deliverySave + receiptChange.
+	receiptV2 := bson.D{
+		{Key: "trans_id", Value: "tx-1"},
+		{Key: "version", Value: int64(2)},
+		{Key: "epoch", Value: int64(1)},
+		{Key: "activation_id", Value: tok.ActivationID},
+	}
+	require.NoError(t, repo.Save(t.Context(), demoUID, tok, 1, bson.M{
+		"initializing":         false,
+		deliveryReceiptBSONKey: receiptV2,
+	}))
+	st = repo.saveStats()
+	require.Equal(t, 2, st.totalSaves)
+	require.Equal(t, 1, st.deliverySaves)
+	require.Equal(t, 0, st.nonDeliverySaves)
+	require.Equal(t, 1, st.receiptChanges)
+
+	// Normal periodic checkpoint (version 2 -> 3 with unchanged receipt.version == 2) counts as nonDeliverySave only.
+	require.NoError(t, repo.Save(t.Context(), demoUID, tok, 2, bson.M{
+		"initializing":         false,
+		deliveryReceiptBSONKey: receiptV2,
+	}))
+	st = repo.saveStats()
+	require.Equal(t, 3, st.totalSaves)
+	require.Equal(t, 1, st.deliverySaves)
+	require.Equal(t, 1, st.nonDeliverySaves)
+	require.Equal(t, 1, st.receiptChanges)
 }
 
 func countLines(lines []string, target string) int {
