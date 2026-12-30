@@ -378,9 +378,6 @@ func (w *Worker) nextPacket(ctx context.Context) (*clipkt.Packet, bool, error) {
 	case <-ctx.Done():
 		return nil, false, ctx.Err()
 	case raw, ok := <-w.dialog.Receive():
-		if err := w.checkWaitActive(ctx); err != nil {
-			return nil, false, err
-		}
 		if !ok {
 			return nil, true, errors.Errorf("tcp client disconnected")
 		}
@@ -542,9 +539,12 @@ func (w *Worker) sendContext(ctx context.Context, t task.Taskable) (*clipkt.Pack
 		return nil, err
 	}
 
-	w.SentMsgCount.Add(1)
 	task.LogCS(w.log, w.UID(), pkt)
+	if err := w.checkWaitActive(ctx); err != nil {
+		return nil, err
+	}
 
+	w.SentMsgCount.Add(1)
 	if err := w.dialog.Send(in); err != nil {
 		return nil, w.markDesynced(err)
 	}
@@ -619,6 +619,9 @@ func (w *Worker) receive(ctx context.Context, t task.Taskable, req *clipkt.Packe
 	w.RecvMsgCount.Add(1)
 	task.LogSC(w.log, w.UID(), resp)
 	if err := validateResponseCorrelation(req, resp); err != nil {
+		return false, err
+	}
+	if err := w.checkWaitActive(ctx); err != nil {
 		return false, err
 	}
 

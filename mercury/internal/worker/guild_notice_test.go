@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"log/slog"
 	"math"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/go-pantheon/fabrica-net/xnet"
 	"github.com/go-pantheon/fabrica-util/compress"
+	"github.com/go-pantheon/fabrica-util/xsync"
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
 	climod "github.com/go-pantheon/roma/gen/api/client/module"
 	clipkt "github.com/go-pantheon/roma/gen/api/client/packet"
@@ -554,4 +557,340 @@ func TestDesyncRetainsFirstErrorAndBlocksWorkerReuse(t *testing.T) {
 
 	require.Len(t, dlg.sent, 1)
 	require.Len(t, dlg.recv, 1)
+}
+
+type hookLogHandler struct {
+	onRecord func(msg string)
+}
+
+func (h *hookLogHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *hookLogHandler) Handle(_ context.Context, r slog.Record) error {
+	if h.onRecord != nil {
+		h.onRecord(r.Message)
+	}
+	return nil
+}
+func (h *hookLogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *hookLogHandler) WithGroup(string) slog.Handler      { return h }
+
+type raceReceiveDialog struct {
+	xnet.ClientDialog
+	recv      chan xnet.Pack
+	onReceive func()
+	sentCount atomic.Int32
+}
+
+func (d *raceReceiveDialog) Send(_ xnet.Pack) error {
+	d.sentCount.Add(1)
+	return nil
+}
+
+func (d *raceReceiveDialog) Receive() <-chan xnet.Pack {
+	if d.onReceive != nil {
+		d.onReceive()
+	}
+	return d.recv
+}
+
+func TestCancelOrStopInRequestLogAbortsBeforeCountAndSend(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cancel_in_requ_log_does_not_send_or_desync", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		var requLogs atomic.Int32
+		logger := slog.New(&hookLogHandler{
+			onRecord: func(msg string) {
+				if msg == "[REQU]" && requLogs.Add(1) == 1 {
+					cancel()
+				}
+			},
+		})
+		dlg := newScriptedDialog(2, func(req *clipkt.Packet, recv chan<- xnet.Pack) error {
+			recv <- mustMarshalPacket(t, &clipkt.Packet{
+				Mod:     req.Mod,
+				Seq:     req.Seq,
+				Index:   req.Index,
+				RouteId: req.RouteId,
+				Obj:     req.RouteId,
+				Data:    encodeGuildOK(1, clientwire.GuildRoleLeader, []clientwire.GuildParticipant{{UID: 17, SID: 1}}, nil),
+			})
+			return nil
+		})
+		w, err := NewDialogWorker(17, logger, xnet.DefaultSession(), dlg)
+		require.NoError(t, err)
+
+		err = w.Exchange(ctx, guildtask.NewCreateTask(72, nil))
+		require.ErrorIs(t, err, context.Canceled)
+		require.NotErrorIs(t, err, ErrDesynced)
+		require.Equal(t, int32(1), requLogs.Load())
+		require.Empty(t, dlg.sent)
+		require.Zero(t, w.SentMsgCount.Load())
+
+		// Worker remains reusable after pre-send cancellation in [REQU] log.
+		gt := guildtask.NewCreateTask(72, nil)
+		require.NoError(t, w.Exchange(t.Context(), gt))
+		reply, ok := gt.Reply()
+		require.True(t, ok)
+		require.Equal(t, clientwire.GuildCodeOK, reply.Code)
+		require.EqualValues(t, 1, reply.Version)
+		require.Len(t, dlg.sent, 1)
+		require.Equal(t, uint32(1), w.SentMsgCount.Load())
+	})
+
+	t.Run("stop_in_requ_log_does_not_send_or_desync", func(t *testing.T) {
+		t.Parallel()
+
+		var w *Worker
+		var requLogs atomic.Int32
+		logger := slog.New(&hookLogHandler{
+			onRecord: func(msg string) {
+				if msg == "[REQU]" && requLogs.Add(1) == 1 {
+					_ = w.Stop(context.Background())
+				}
+			},
+		})
+		dlg := newScriptedDialog(2, nil)
+		var err error
+		w, err = NewDialogWorker(17, logger, xnet.DefaultSession(), dlg)
+		require.NoError(t, err)
+
+		err = w.Exchange(t.Context(), guildtask.NewCreateTask(72, nil))
+		require.ErrorIs(t, err, xsync.ErrStopByTrigger)
+		require.NotErrorIs(t, err, ErrDesynced)
+		require.Equal(t, int32(1), requLogs.Load())
+		require.Empty(t, dlg.sent)
+		require.Zero(t, w.SentMsgCount.Load())
+	})
+}
+
+func TestCancelOrStopInResponseLogDesyncsInsteadOfSucceeding(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cancel_in_resp_log_desyncs_and_does_not_commit_reply", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		var respLogs atomic.Int32
+		logger := slog.New(&hookLogHandler{
+			onRecord: func(msg string) {
+				if msg == "[RESP]" && respLogs.Add(1) == 1 {
+					cancel()
+				}
+			},
+		})
+		dlg := newScriptedDialog(4, func(req *clipkt.Packet, recv chan<- xnet.Pack) error {
+			recv <- mustMarshalPacket(t, &clipkt.Packet{
+				Mod:     req.Mod,
+				Seq:     req.Seq,
+				Index:   req.Index,
+				RouteId: req.RouteId,
+				Obj:     req.RouteId,
+				Data:    encodeGuildOK(1, clientwire.GuildRoleLeader, []clientwire.GuildParticipant{{UID: 17, SID: 1}}, nil),
+			})
+			return nil
+		})
+		w, err := NewDialogWorker(17, logger, xnet.DefaultSession(), dlg)
+		require.NoError(t, err)
+
+		gt := guildtask.NewCreateTask(72, nil)
+		err = w.Exchange(ctx, gt)
+		require.ErrorIs(t, err, ErrDesynced)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, int32(1), respLogs.Load())
+		_, ok := gt.Reply()
+		require.False(t, ok, "reply must not be committed after cancel before match confirmation")
+
+		// Subsequent operations must be blocked without touching transport.
+		dlg.recv <- mustMarshalPacket(t, &clipkt.Packet{Mod: clientwire.AnnouncementMod, Seq: clientwire.AnnouncementSeq, Data: []byte("滞留公告")})
+		err2 := w.Exchange(t.Context(), guildtask.NewDetailTask(72, nil))
+		require.ErrorIs(t, err2, ErrDesynced)
+		require.ErrorIs(t, err2, context.Canceled)
+		_, err3 := w.ReceiveNotice(t.Context())
+		require.ErrorIs(t, err3, ErrDesynced)
+		require.ErrorIs(t, err3, context.Canceled)
+		require.Len(t, dlg.sent, 1)
+		require.Len(t, dlg.recv, 1)
+	})
+
+	t.Run("stop_in_resp_log_desyncs_and_does_not_commit_reply", func(t *testing.T) {
+		t.Parallel()
+
+		var w *Worker
+		var respLogs atomic.Int32
+		logger := slog.New(&hookLogHandler{
+			onRecord: func(msg string) {
+				if msg == "[RESP]" && respLogs.Add(1) == 1 {
+					_ = w.Stop(context.Background())
+				}
+			},
+		})
+		dlg := newScriptedDialog(2, func(req *clipkt.Packet, recv chan<- xnet.Pack) error {
+			recv <- mustMarshalPacket(t, &clipkt.Packet{
+				Mod:     req.Mod,
+				Seq:     req.Seq,
+				Index:   req.Index,
+				RouteId: req.RouteId,
+				Obj:     req.RouteId,
+				Data:    encodeGuildOK(1, clientwire.GuildRoleLeader, []clientwire.GuildParticipant{{UID: 17, SID: 1}}, nil),
+			})
+			return nil
+		})
+		var err error
+		w, err = NewDialogWorker(17, logger, xnet.DefaultSession(), dlg)
+		require.NoError(t, err)
+
+		gt := guildtask.NewCreateTask(72, nil)
+		err = w.Exchange(t.Context(), gt)
+		require.ErrorIs(t, err, ErrDesynced)
+		require.ErrorIs(t, err, xsync.ErrStopByTrigger)
+		_, ok := gt.Reply()
+		require.False(t, ok)
+	})
+
+	t.Run("mismatch_reply_with_cancel_in_resp_log_keeps_protocol_error", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		logger := slog.New(&hookLogHandler{
+			onRecord: func(msg string) {
+				if msg == "[RESP]" {
+					cancel()
+				}
+			},
+		})
+		dlg := newScriptedDialog(2, func(req *clipkt.Packet, recv chan<- xnet.Pack) error {
+			recv <- mustMarshalPacket(t, &clipkt.Packet{
+				Mod:     req.Mod,
+				Seq:     req.Seq,
+				Index:   req.Index + 1,
+				RouteId: req.RouteId,
+				Obj:     req.RouteId,
+				Data:    encodeGuildOK(1, clientwire.GuildRoleLeader, []clientwire.GuildParticipant{{UID: 17, SID: 1}}, nil),
+			})
+			return nil
+		})
+		w, err := NewDialogWorker(17, logger, xnet.DefaultSession(), dlg)
+		require.NoError(t, err)
+
+		gt := guildtask.NewCreateTask(72, nil)
+		err = w.Exchange(ctx, gt)
+		require.ErrorIs(t, err, ErrDesynced)
+		require.ErrorContains(t, err, "index mismatch")
+		_, ok := gt.Reply()
+		require.False(t, ok)
+	})
+}
+
+func TestIdleReceiveCancelRaceNeverDropsProtocolErrors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("corrupt_frame_race", func(t *testing.T) {
+		t.Parallel()
+
+		const iterations = 128
+		consumed := 0
+		for range iterations {
+			ctx, cancel := context.WithCancel(t.Context())
+			dlg := &raceReceiveDialog{
+				recv:      make(chan xnet.Pack, 1),
+				onReceive: cancel,
+			}
+			dlg.recv <- xnet.Pack{0xff, 0xff, 0xff}
+
+			w, err := NewDialogWorker(17, slog.New(slog.DiscardHandler), xnet.DefaultSession(), dlg,
+				WithExchangeTimeout(time.Second),
+			)
+			require.NoError(t, err)
+
+			_, recvErr := w.ReceiveNotice(ctx)
+			if len(dlg.recv) == 0 {
+				consumed++
+				require.ErrorIs(t, recvErr, ErrDesynced, "consumed corrupt frame must latch desync")
+				sendErr := w.Exchange(t.Context(), guildtask.NewDetailTask(72, nil))
+				require.ErrorIs(t, sendErr, ErrDesynced)
+				require.Zero(t, dlg.sentCount.Load())
+			} else {
+				require.ErrorIs(t, recvErr, context.Canceled)
+				require.NotErrorIs(t, recvErr, ErrDesynced)
+			}
+		}
+		require.Positive(t, consumed, "race must exercise consumed-frame branch")
+	})
+
+	t.Run("unexpected_non_notice_packet_race", func(t *testing.T) {
+		t.Parallel()
+
+		const iterations = 128
+		unexpected := mustMarshalPacket(t, &clipkt.Packet{
+			Mod:     clientwire.GuildMod,
+			Seq:     clientwire.GuildSeqDetail,
+			Index:   1,
+			RouteId: 72,
+			Obj:     72,
+			Data:    clientwire.EncodeGuildErrorReply(clientwire.GuildCodeNotFound),
+		})
+		consumed := 0
+		for range iterations {
+			ctx, cancel := context.WithCancel(t.Context())
+			dlg := &raceReceiveDialog{
+				recv:      make(chan xnet.Pack, 1),
+				onReceive: cancel,
+			}
+			dlg.recv <- unexpected
+
+			w, err := NewDialogWorker(17, slog.New(slog.DiscardHandler), xnet.DefaultSession(), dlg,
+				WithExchangeTimeout(time.Second),
+			)
+			require.NoError(t, err)
+
+			_, recvErr := w.ReceiveNotice(ctx)
+			if len(dlg.recv) == 0 {
+				consumed++
+				require.ErrorIs(t, recvErr, ErrDesynced, "consumed unexpected packet must latch desync")
+				sendErr := w.Exchange(t.Context(), guildtask.NewDetailTask(72, nil))
+				require.ErrorIs(t, sendErr, ErrDesynced)
+				require.Zero(t, dlg.sentCount.Load())
+			} else {
+				require.ErrorIs(t, recvErr, context.Canceled)
+				require.NotErrorIs(t, recvErr, ErrDesynced)
+			}
+		}
+		require.Positive(t, consumed, "race must exercise consumed-frame branch")
+	})
+
+	t.Run("closed_stream_race", func(t *testing.T) {
+		t.Parallel()
+
+		const iterations = 128
+		desynced := 0
+		for range iterations {
+			ctx, cancel := context.WithCancel(t.Context())
+			dlg := &raceReceiveDialog{
+				recv:      make(chan xnet.Pack),
+				onReceive: cancel,
+			}
+			close(dlg.recv)
+
+			w, err := NewDialogWorker(17, slog.New(slog.DiscardHandler), xnet.DefaultSession(), dlg,
+				WithExchangeTimeout(time.Second),
+			)
+			require.NoError(t, err)
+
+			_, recvErr := w.ReceiveNotice(ctx)
+			if recvErr != nil && !errors.Is(recvErr, context.Canceled) {
+				desynced++
+				require.ErrorIs(t, recvErr, ErrDesynced)
+				require.ErrorContains(t, recvErr, "disconnected")
+				sendErr := w.Exchange(t.Context(), guildtask.NewDetailTask(72, nil))
+				require.ErrorIs(t, sendErr, ErrDesynced)
+				require.Zero(t, dlg.sentCount.Load())
+			} else {
+				require.ErrorIs(t, recvErr, context.Canceled)
+				require.NotErrorIs(t, recvErr, ErrDesynced)
+			}
+		}
+		require.Positive(t, desynced, "race must exercise closed-stream branch")
+	})
 }
