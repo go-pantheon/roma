@@ -144,7 +144,8 @@ R52 仅扩展全服公开 `Broadcast` 下行通道，使 Broadcaster 在受信�
 - **双端开关与受信隔离网**：
   - Broadcaster 通过环境变量 `PANTHEON_BROADCAST_GATES` 启用（逗号分隔的 1–16 个互不重复的受信静态 `IPv4:port`）；显式空白或格式错误拒绝启动。启用期间，仅 Broadcaster 原授权 gRPC `Broadcast` 走直连模式（按配置顺序逐网关单次有界调用，禁用 gRPC 自动重试与代理，无业务重试，不回落 Redis）；HTTP `Broadcast` 在启用期间明确返回 501 拒绝，避免丢失按网关尾部回执。
   - Janus 通过环境变量 `PANTHEON_GATE_BROADCAST_CALLERS` 配置允许调用 gRPC `PushService.Push` 的精确直连 IPv4 白名单（逗号分隔、无空白、互不重复）；默认禁用，显式空白或格式错误拒绝启动。校验仅采信实际网络对端 IPv4，不信任任何代理转发头；Janus HTTP Push 永久禁用。两端均运行于受信隔离内网，由上游完成业务鉴权。
-- **冻结公开公告 Packet 与匹配语义（无 proto/gitlink 变更）**：
+- **冻结公开公告 Packet 与匹配语义（R52 首次冻结，R58 正式登记；既有线格式与 gitlink 冻结）**：
+  - R52 最初冻结该公开公告单帧契约，R58 已在顶层 `api/api-client`（`d96efe8`）与随包 `roomdemo/contract/`（`packet/packet.proto`、`module/modules.proto`、`sequence/announcement.proto`、`docs/client-frames.{json,md}`）正式登记 `ModuleID.Announcement=7` 与 `AnnouncementSeq.PublicNotice=1`；既有 `Packet` 线格式、模块 `1..6` 及三仓全部 16 个子模块 gitlink 保持冻结不变。
   - 两侧严格校验单条公开公告专用 `Packet`：`mod=7`（不占用客户端既有 `1..6` 或握手）、`seq=1`、`obj=0`、`data_version=0`、`data` 为 `1..1024` 字节合法 UTF-8 纯文本且不含控制字符，其他均拒绝（含私信、多条 `bodies`、非法模块/操作号或控制字符）。
   - `PushRequest.body` 直接投影，gRPC metadata 必须携带单值 `x-pantheon-color`（匹配 `[a-z][a-z0-9-]{0,31}`）与 `x-pantheon-sid`（规范正 `int64`）。公开公告中的 `sid` 仅用于选服匹配，不作为授权身份（Lares 签发 `ServerId=0`）。
   - Janus 仅挂接 TCP 会话（不涉及 KCP/WS），经 `afterConnect`/`afterDisconnect` 按连接引用安全维护登记，核验 `svc.routes.CheckSession` 并通过既有 `PushGuarded`（在 `BeforeWrite` 再次确认仍为当前活动会话）限时入队到原单写队列，不在 `Routes.mu` 或 `Gate.mu` 持锁阻塞；换代后绝不写入旧连接，不撤回已入队在途消息，排空期间、限时超时或队列满均不得伪报成功。
@@ -157,7 +158,7 @@ R52 仅扩展全服公开 `Broadcast` 下行通道，使 Broadcaster 在受信�
 
 ### 公会独立域与 Room 同宿部署配置
 
-R53 在 Room 服务内新增独立公会域（`app/room/internal/guild`），沿用既有 Room gRPC Tunnel、真实会话、`base.Link`、boot 选择/重定向、guard、容量与联合准入排空机制，与房间（`spaces`）保持同号完全隔离。不修改 `deploy/` 共用控制器，不改动 proto 或 gitlink。
+R53 在 Room 服务内新增独立公会域（`app/room/internal/guild`），沿用既有 Room gRPC Tunnel、真实会话、`base.Link`、boot 选择/重定向、guard、容量与联合准入排空机制，与房间（`spaces`）保持同号完全隔离。不修改 `deploy/` 共用控制器；R53 最初冻结该单帧契约，R58 已在顶层 `api/api-client`（`d96efe8`）与随包 `roomdemo/contract/`（`packet/packet.proto`、`module/modules.proto`、`sequence/guild.proto`、`docs/client-frames.{json,md}`）正式登记 `ModuleID.Guild=8` 与 `GuildSeq`（`GuildCreate=101`、`GuildApply=102`、`GuildApprove=103`、`GuildDetail=104`），同时既有 `Packet` 线格式、模块 `1..6` 与三仓全部 16 个子模块 gitlink 保持冻结不变。
 
 - **双端开关与作用域边界**：
   - 仅限同一 `profile`/`color` 与全局唯一 `UID`；`SID` 为经认证会话选择的正数服号（非权限凭据），跨服指同色不同 `SID` 玩家间的建会、申请、审批与查看。
@@ -318,3 +319,9 @@ printf '%s\n' '{"uid":42,"store":"GooglePlay","transaction":"<original-transacti
   - 步骤 3 确认 `payment_intents.state`（`pending`/`settled`/`cancelled`/`arbitration`）；**仅 `settled` 才执行步骤 4** `entitlement`，核对返回的 JSON `product_id`/`cents`/`prize` 并与可信外部订单源对照（`pending`/`cancelled`/`arbitration` 或 `not found` 时不得以 `entitlement` 推定权益）。
   - 停手条件：命中 `corrupt_row`、`proof_conflict`、`blocked_prize`、`arbitration`、`catalog_checked=false` 或未知写入结果时立即停手并留存只读记录；纯只读核对本身不执行停写或排空，如需停写、排空或隔离处置，另走运维审批；严禁跳单、`Ack`、盲重试或改库。
 - **回退说明**：源码回退至 Roma `b8aea27`，独立包异常时另建空目录整体回退至 R61 独立包（`roomdemo-r61-darwin-arm64.tar.gz`），勿混用各版程序。
+
+### 活跃文档协议口径对齐（R63）
+
+- **纯文档口径修正**：统一区分 R52/R53 历史冻结背景与 R58 顶层 `api/api-client`（`d96efe8`）已冻结的正式协议定义——`ModuleID.Announcement=7`、`ModuleID.Guild=8`、`sequence/announcement.proto`（`AnnouncementSeq.PublicNotice=1`）与 `sequence/guild.proto`（`GuildSeq.GuildCreate=101`/`GuildApply=102`/`GuildApprove=103`/`GuildDetail=104`），并明确指向随包 `roomdemo/contract/` 正式契约文件（`packet/packet.proto`、`module/modules.proto`、`sequence/announcement.proto`、`sequence/guild.proto`、`docs/client-frames.{json,md}` 与 `SHA256SUMS`）。不新增协议定义、不改动代码或生成产物，既有 `Packet` 线格式、模块 `1..6` 与三仓全部 16 个子模块 gitlink 保持冻结不变。
+- **空目录离线核验边界**：独立包解包至空目录后，权威契约校验（`(cd roomdemo/contract && shasum -a 256 -c SHA256SUMS)`）与 `python3 -B roomdemo/run.py --mercury`、`./roomdemo/janus-room --downlink`、`python3 -B roomdemo/run.py --guild` 均无需任何外置配置即可离线直接运行；仅 R62 `settle` 针对外部 PostgreSQL 的纯只读人工核对须另备包外受控最小只读配置文件 `$conf/config.yaml`。
+- **回退说明**：源码回退至 Roma `910afc0`，独立包异常时另建空目录整体回退至 R62 独立包（`roomdemo-r62-darwin-arm64.tar.gz`），勿混用各版程序。

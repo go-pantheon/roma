@@ -1,4 +1,4 @@
-# Go Pantheon R62 · 本地演示与开发服务客户端
+# Go Pantheon R63 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。九种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -9,7 +9,7 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r62-darwin-arm64.tar.gz
+tar -xzf roomdemo-r63-darwin-arm64.tar.gz
 ./roomdemo/lares-notice
 ./roomdemo/roma-registry
 ./roomdemo/lares-registry
@@ -615,7 +615,7 @@ python3 -B roomdemo/registry/config_check.py
 新旧入口与协议约束：
 
 - **仅扩展全服公开 `Broadcast`**：默认未设置 `PANTHEON_BROADCAST_GATES` 时，Broadcaster 沿原 Redis `gate.broadcast.message` 发布，HTTP 与 gRPC 行为保持不变。启用 `PANTHEON_BROADCAST_GATES`（1–16 个唯一受信静态 `IPv4:port`）后，仅 Broadcaster 原授权 gRPC `Broadcast` 改为逐网关一次有界直连 Janus gRPC `PushService.Push`（无业务重试，不回落 Redis），HTTP `Broadcast` 启用期明确返回 501 拒绝（避免丢失按网关回执），单推 `Push` 与多播 `Multicast` 不变。
-- **冻结公开公告下行契约（无 proto/gitlink 变更）**：两侧严格校验单条公开公告专用 `Packet`：`mod=7`（不占用客户端既有 `1..6` 或握手）、`seq=1`、`obj=0`、`data_version=0`、`data` 为 `1..1024` 字节合法 UTF-8 纯文本且不含控制字符，私信及一切其他载荷均拒绝。`PushRequest.body` 直接投影，通过单值 gRPC metadata `x-pantheon-color`（`[a-z][a-z0-9-]{0,31}`）与 `x-pantheon-sid`（规范正 `int64`）精确匹配已认证存活 TCP 会话（Lares `ServerId=0`，公开公告的 SID 为选服范围而非授权身份）。
+- **冻结公开公告下行契约（R52 首次冻结，R58 正式登记；既有线格式与 gitlink 冻结）**：R52 最初冻结该公开公告下行契约，R58 已在顶层 `api/api-client`（`d96efe8`）与随包 `roomdemo/contract/`（`packet/packet.proto`、`module/modules.proto`、`sequence/announcement.proto`、`docs/client-frames.{json,md}`）正式登记 `ModuleID.Announcement=7` 与 `AnnouncementSeq.PublicNotice=1`；既有 `Packet` 线格式、模块 `1..6` 及三仓全部 16 个子模块 gitlink 保持冻结不变。两侧严格校验单条公开公告专用 `Packet`：`mod=7`（不占用客户端既有 `1..6` 或握手）、`seq=1`、`obj=0`、`data_version=0`、`data` 为 `1..1024` 字节合法 UTF-8 纯文本且不含控制字符，私信及一切其他载荷均拒绝。`PushRequest.body` 直接投影，通过单值 gRPC metadata `x-pantheon-color`（`[a-z][a-z0-9-]{0,31}`）与 `x-pantheon-sid`（规范正 `int64`）精确匹配已认证存活 TCP 会话（Lares `ServerId=0`，公开公告的 SID 为选服范围而非授权身份）。
 - **信任网前提与边界**：两端均仅限受信隔离内网，由上游完成业务鉴权。Broadcaster 绑定静态受信网关清单，Janus 以 `PANTHEON_GATE_BROADCAST_CALLERS` 校验精确直连 IPv4 白名单（默认禁用、不信任转发头、HTTP Push 永久禁用）。入队计数与状态仅代表写入网关单写队列的结果，不承诺玩家端实收，也不自动重发或补发；换代并发、队列满、排空、非法来源与失回执等细粒度场景由 Roma 与 Janus 源仓测试覆盖。
 - **回退顺序**：正式环境切回默认 Redis 发布时，必须**先停 Broadcaster 直发（移除 `PANTHEON_BROADCAST_GATES`），再停 Janus 接收（移除 `PANTHEON_GATE_BROADCAST_CALLERS`）**；确需回退服务端代码时切换至 Roma `166dba3` 与 Janus `9a19fc8`；若仅本地演示包本身异常，另建空目录整体回退至 R51 独立包（`roomdemo-r51-darwin-arm64.tar.gz`），勿混用各版程序。详细部署与尾部回执字段见 [全服公开广播直连网关下行配置](SERVICES.md#全服公开广播直连网关下行配置)。
 
@@ -750,7 +750,7 @@ Python 启动器仅负责编排子进程启停、回环地址核验、阶段顺�
 3. 关闭 `roma-room` 标准输入（EOF）触发正常联合排空，等待 `roma-room` 核验释放与持久化不变量并输出 `GUILD_SAVED 4` 后以退出码 `0` 结束。
 4. 全部步骤通过后，`run.py --guild` 输出摘要并以末行独立 `GUILD_OK` 和退出码 `0` 结束；任一阶段失败、超时或参数错误都会清理子进程并以非零状态退出，绝不输出 `GUILD_OK`。
 
-核心协议与行为契约（无 proto/gitlink 变更，完整部署参数与字段表见 [公会独立域与 Room 同宿部署配置](SERVICES.md#公会独立域与-room-同宿部署配置)）：
+核心协议与行为契约（R53 首次冻结，R58 已在顶层 `api/api-client` `d96efe8` 与随包 `roomdemo/contract/` 正式登记 `ModuleID.Guild=8` 与 `sequence/guild.proto` `101..104` 及 `docs/client-frames.{json,md}`；既有 `Packet` 线格式、模块 `1..6` 与三仓全部 16 个子模块 gitlink 保持冻结不变；完整部署参数与字段表见 [公会独立域与 Room 同宿部署配置](SERVICES.md#公会独立域与-room-同宿部署配置)）：
 
 - **域规则与隔离**：公会作为独立业务域与 Room 同宿，仅限同一 `profile`/`color` 与全局唯一 `UID`；`SID` 为经认证会话选择的正数服号（非权限凭据），支持同色跨服操作与玩家加入多公会。每会 `UID` 唯一，上限 2 名成员（含会长）与 32 条待审申请，先提交批准者取得最后席位；满员后保留原待审申请但不可批准，新申请返回满员；支持离线审批，无离开、解散、改职或推送通知；未批准申请仅会长可见，普通成员仅见成员列表，访客与申请人仅见自身角色状态。
 - **独立单帧二进制契约**：使用独立 Packet `mod=8`（`seq`：`101` 创建、`102` 申请、`103` 批准、`104` 详情），固定正数 `route_id` 为公会 ID，`Obj` 仅由 Janus 归一化，`data_version=0`，禁止分片与压缩，`isPush` 恒为 `false`，操作人 `UID`/`SID` 严格取自已认证会话。请求 `Data`：`101`/`102`/`104` 严格 1 字节 `[0x01]`，`103` 严格 9 字节 `[0x01]` + `target_uid`（8 字节大端正 `int64`）。响应 `Data`：前 2 字节为 `[0x01, code]`（`0` 成功、`1` 禁止、`2` 冲突、`3` 已满、`4` 不存在、`5` 不可用、`6` 无效）；非零 `code` 严格仅 2 字节；`code=0` 续接 `snapshot_version`（8 字节大端正 `int64`）、`self_role`（1 字节：`0` 访客、`1` 会长、`2` 成员、`3` 申请中）、`member_count`（1 字节 + 若干 16 字节 `uid`/`sid` 条目，会长固定首位）与 `applicant_count`（1 字节 + 若干 16 字节 `uid`/`sid` 条目）。版本 `0` 仅为不可见保留，创建握手断连不建会；非创建访问不存在或未提交 `v0` 记录时由 Roma 返回 `NotFound "guild missing"`，Janus 本地回复 `code=4`（绝不将未知系统错误伪装为不存在）。
@@ -766,20 +766,23 @@ Python 启动器仅负责编排子进程启停、回环地址核验、阶段顺�
 
 在包含同版 Roma、Janus、Lares、顶层 `api/api-client` 源码、各自固定的三个 Fabrica 子模块及父目录 `deploy/`（含 `layout.py`、`registration.py`、`controller.py`、`registry_demo.py`、`network.py`、`inventory.py`、`startup_targets.py`、`startup.py`、`apps.py`、`config_check.py`、`config_bundle.py`）的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus`、`lares`、`deploy` 和 `api/api-client`（可通过 `--janus`、`--lares`、`--deploy`、`--api-client` 指定），将 Roma 的 `gen/gamedata/json` 数据表复制到 `roomdemo/catalog/`，将 `deploy/` 上述十一个非 Git 文件按精确快照原样复制到 `roomdemo/registry/`，从 `lares` 仅验证并复制受 Git 跟踪的 `app/account/README.md` 与 `app/account/configs.tmpl/{config.yaml,registry.yaml,secret.yaml}` 到 `roomdemo/account/`（严禁打包未跟踪文件、`app/account/configs/` 或任何真实密钥），将七个正式服务二进制（`player`、`room`、`settle`、`broadcaster`、`gate`、`account`、`notice`）及离线启动配置检查脚本 `check.py` 打包至 `roomdemo/startup/`，并将顶层权威四份 `.proto`（`packet/packet.proto`、`module/modules.proto`、`sequence/announcement.proto`、`sequence/guild.proto`）、`docs/client-frames.{json,md}` 与 `SHA256SUMS` 复制至 `roomdemo/contract/`。首次从源码构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
-解包后除既有模式外，可运行离线权威报文与正式 Mercury 客户端校验（详见 [SERVICES.md](SERVICES.md#公告公会正式协议与-mercury-客户端验证r58)）、通过 `./roomdemo/roma-player --delivery` 与 `roomdemo/startup/settle delivery-status` 执行只读支付异常订单诊断（详见 [SERVICES.md](SERVICES.md#支付异常订单只读诊断与奖励静态预检r59)）、通过 `python3 -B roomdemo/startup/check.py` 完成七服务启动分类及 Room 解除全量 `gamedata` 依赖的双证离线核验（详见 [SERVICES.md](SERVICES.md#room-解除全量配置表依赖与双证自检r60)）、通过 `./roomdemo/roma-player --check-progression` 与 `--admin` 验证 `RechargeProduct` 的 `Price`/`ProductID`（`1..MaxInt64`）启动范围拦截（详见 [SERVICES.md](SERVICES.md#商品价格与-sku-启动范围校验r61)），以及查阅 `settle purchase` 坏表 `stage=catalog_load` 分类与异常订单纯只读人工核对步骤（详见 [SERVICES.md](SERVICES.md#settle-purchase-坏表分类与异常订单纯只读人工核对r62)）：
+解包后除既有模式外，可在空目录无需外置配置直接执行离线权威契约核验与回放（详见 [SERVICES.md](SERVICES.md#公告公会正式协议与-mercury-客户端验证r58) 与 [SERVICES.md](SERVICES.md#活跃文档协议口径对齐r63)）、通过 `./roomdemo/roma-player --delivery` 与 `roomdemo/startup/settle delivery-status` 执行只读支付异常订单诊断（详见 [SERVICES.md](SERVICES.md#支付异常订单只读诊断与奖励静态预检r59)）、通过 `python3 -B roomdemo/startup/check.py` 完成七服务启动分类及 Room 解除全量 `gamedata` 依赖的双证离线核验（详见 [SERVICES.md](SERVICES.md#room-解除全量配置表依赖与双证自检r60)）、通过 `./roomdemo/roma-player --check-progression` 与 `--admin` 验证 `RechargeProduct` 的 `Price`/`ProductID`（`1..MaxInt64`）启动范围拦截（详见 [SERVICES.md](SERVICES.md#商品价格与-sku-启动范围校验r61)），以及查阅 `settle purchase` 坏表 `stage=catalog_load` 分类与异常订单纯只读人工核对步骤（需另备包外最小只读配置 `$conf/config.yaml`，详见 [SERVICES.md](SERVICES.md#settle-purchase-坏表分类与异常订单纯只读核对r62)）：
 
 ```sh
+(cd roomdemo/contract && shasum -a 256 -c SHA256SUMS)
 python3 -B roomdemo/startup/check.py
 python3 -B roomdemo/run.py --mercury
+./roomdemo/janus-room --downlink
+python3 -B roomdemo/run.py --guild
 ./roomdemo/roma-player --check-progression
 ./roomdemo/roma-player --delivery
 ./roomdemo/startup/settle --help
 ```
 
-回退说明：R62 为 `settle purchase` 坏配置表新增专用 `stage=catalog_load` 错误分类并补齐异常订单纯只读人工核对步骤（不改动 `delivery-status` 降级、历史冻结权益、升级与 20 抽语义、R60 Room 解耦、R61 商品范围校验、既有 `Packet` 或各仓 `api/client` gitlink）；确需回退 Roma 源码须切回 `b8aea27`，若仅本地演示包异常，另建空目录整体回退至 R61 独立包（`roomdemo-r61-darwin-arm64.tar.gz`），勿混用各版程序。
+回退说明：R63 仅做纯文档协议口径对齐，修正 `docs/spaces.md`、`tools/roomdemo/README.md` 与 `tools/roomdemo/SERVICES.md` 中与 R58 冲突的旧协议表述并指向顶层 `api/api-client@d96efe8` 与随包 `roomdemo/contract/` 正式契约（不改代码、不新增协议定义或重生成产物，既有 `Packet` 线格式、模块 `1..6` 与三仓全部 16 个子模块 gitlink 保持冻结不变）；确需回退 Roma 源码须切回 `910afc0`，若仅本地演示包异常，另建空目录整体回退至 R62 独立包（`roomdemo-r62-darwin-arm64.tar.gz`），勿混用各版程序。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r62-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r63-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。
