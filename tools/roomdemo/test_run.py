@@ -276,5 +276,172 @@ time.sleep(30)
                     self.assertEqual(bad.stdout, "")
 
 
+class RunGuildHealthOrchestrationTests(unittest.TestCase):
+    def _make_package(self, tmp, roma_body, janus_body):
+        pkg = Path(tmp)
+        shutil.copy(ROOMDEMO_DIR / "run.py", pkg / "run.py")
+        _write_executable(pkg / "roma-room", f"#!{sys.executable}\n{roma_body}")
+        _write_executable(pkg / "janus-room", f"#!{sys.executable}\n{janus_body}")
+        return pkg
+
+    def _run_cli(self, pkg, *extra_args, timeout=15):
+        return subprocess.run(
+            [sys.executable, "-I", str(pkg / "run.py"), *extra_args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=timeout,
+        )
+
+    def test_happy_path_relays_controls_verbatim_and_verifies_ordering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace_file = Path(tmp) / "trace.log"
+            roma_body = f"""
+import pathlib, sys
+assert sys.argv[1:] == ["--guild-health"], sys.argv
+trace = pathlib.Path({str(trace_file)!r})
+def log(msg):
+    with trace.open("a", encoding="utf-8") as f:
+        f.write(msg + "\\n")
+log("roma:ready")
+sys.stdout.write("READY 127.0.0.1:43220 boot-gh-72\\n")
+sys.stdout.flush()
+line1 = sys.stdin.readline()
+assert line1 == "PROBE_DOWN\\n", repr(line1)
+log("roma:got_down")
+sys.stdout.write("DEGRADED\\n")
+sys.stdout.flush()
+line2 = sys.stdin.readline()
+assert line2 == "PROBE_UP\\n", repr(line2)
+log("roma:got_up")
+sys.stdout.write("RECOVERED\\n")
+sys.stdout.flush()
+rest = sys.stdin.read()
+assert rest == "", repr(rest)
+log("roma:eof")
+sys.stdout.write("GUILD_ROOM_OK\\n")
+sys.stdout.flush()
+"""
+            janus_body = f"""
+import pathlib, sys
+args = sys.argv[1:]
+assert args == ["--guild-health", "--addr", "127.0.0.1:43220", "--boot", "boot-gh-72"], args
+trace = pathlib.Path({str(trace_file)!r})
+def log(msg):
+    with trace.open("a", encoding="utf-8") as f:
+        f.write(msg + "\\n")
+log("janus:setup")
+sys.stdout.write("setup ok\\nPROBE_DOWN\\n")
+sys.stdout.flush()
+ack1 = sys.stdin.readline()
+assert ack1 == "DEGRADED\\n", repr(ack1)
+log("janus:degraded_checked")
+sys.stdout.write("degraded ok\\nPROBE_UP\\n")
+sys.stdout.flush()
+ack2 = sys.stdin.readline()
+assert ack2 == "RECOVERED\\n", repr(ack2)
+log("janus:recovered_checked")
+sys.stdout.write("recovered ok\\nGUILD_GATE_OK\\n")
+sys.stdout.flush()
+"""
+            pkg = self._make_package(tmp, roma_body, janus_body)
+            res = self._run_cli(pkg, "--guild-health")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stderr, "")
+            lines = res.stdout.splitlines()
+            self.assertEqual(lines[-1], "GUILD_HEALTH_OK")
+            self.assertEqual(lines.count("GUILD_HEALTH_OK"), 1)
+            self.assertIn("setup ok", lines)
+            self.assertIn("degraded ok", lines)
+            self.assertIn("recovered ok", lines)
+            self.assertEqual(
+                trace_file.read_text(encoding="utf-8").splitlines(),
+                [
+                    "roma:ready",
+                    "janus:setup",
+                    "roma:got_down",
+                    "janus:degraded_checked",
+                    "roma:got_up",
+                    "janus:recovered_checked",
+                    "roma:eof",
+                ],
+            )
+
+    def test_rejects_bad_order_missing_markers_and_panics(self):
+        roma_ok = """
+import sys
+sys.stdout.write("READY 127.0.0.1:43221 boot-1\\n")
+sys.stdout.flush()
+if sys.stdin.readline() == "PROBE_DOWN\\n":
+    sys.stdout.write("DEGRADED\\n")
+    sys.stdout.flush()
+if sys.stdin.readline() == "PROBE_UP\\n":
+    sys.stdout.write("RECOVERED\\n")
+    sys.stdout.flush()
+sys.stdin.read()
+sys.stdout.write("GUILD_ROOM_OK\\n")
+sys.stdout.flush()
+"""
+        janus_ok = """
+import sys
+sys.stdout.write("PROBE_DOWN\\n")
+sys.stdout.flush()
+assert sys.stdin.readline() == "DEGRADED\\n"
+sys.stdout.write("PROBE_UP\\n")
+sys.stdout.flush()
+assert sys.stdin.readline() == "RECOVERED\\n"
+sys.stdout.write("GUILD_GATE_OK\\n")
+sys.stdout.flush()
+"""
+        cases = (
+            ("non_loopback_ready", "import sys\nsys.stdout.write('READY 192.0.2.1:9100 b\\n')\nsys.stdout.flush()\nsys.stdin.read()\n", janus_ok),
+            ("janus_probe_up_first", roma_ok, "import sys\nsys.stdout.write('PROBE_UP\\n')\n"),
+            ("roma_wrong_degraded", "import sys\nsys.stdout.write('READY 127.0.0.1:43221 b\\n')\nsys.stdout.flush()\nsys.stdin.readline()\nsys.stdout.write('RECOVERED\\n')\nsys.stdout.flush()\nsys.stdin.read()\n", janus_ok),
+            ("janus_missing_gate_ok", roma_ok, "import sys\nsys.stdout.write('PROBE_DOWN\\n')\nsys.stdout.flush()\nsys.stdin.readline()\nsys.stdout.write('PROBE_UP\\n')\nsys.stdout.flush()\nsys.stdin.readline()\nsys.stdout.write('done\\n')\n"),
+            ("janus_panic_stderr", roma_ok, "import sys\nsys.stderr.write('panic: boom\\n')\n" + janus_ok),
+            ("roma_missing_room_ok", roma_ok.replace("GUILD_ROOM_OK", "OTHER"), janus_ok),
+            ("roma_nonzero_exit", roma_ok + "sys.exit(1)\n", janus_ok),
+        )
+        for name, rb, jb in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                pkg = self._make_package(tmp, rb, jb)
+                res = self._run_cli(pkg, "--guild-health")
+                self.assertNotEqual(res.returncode, 0, name)
+                self.assertNotIn("GUILD_HEALTH_OK", res.stdout, name)
+
+    def test_timeout_cleans_up_children_and_rejects_mode_conflicts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "roma.pid"
+            roma_body = f"""
+import os, pathlib, time
+pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+time.sleep(30)
+"""
+            pkg = self._make_package(tmp, roma_body, "import sys\nsys.exit(0)\n")
+            buf = io.StringIO()
+            with redirect_stdout(buf), self.assertRaises(TimeoutError):
+                run.run_guild_health(False, root=pkg, ready_timeout=0.3)
+            self.assertNotIn("GUILD_HEALTH_OK", buf.getvalue())
+            if pid_file.exists():
+                pid = int(pid_file.read_text(encoding="utf-8"))
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+
+            for conflict in (
+                ("--guild",),
+                ("--room", "72"),
+                ("--idle",),
+                ("--player",),
+                ("--broadcast",),
+                ("--service", "service.json"),
+                ("--inspect", "service.json"),
+                ("extra",),
+            ):
+                with self.subTest(conflict=conflict):
+                    bad = self._run_cli(pkg, "--guild-health", *conflict)
+                    self.assertEqual(bad.returncode, 2)
+                    self.assertEqual(bad.stdout, "")
+
+
 if __name__ == "__main__":
     unittest.main()

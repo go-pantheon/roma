@@ -36,6 +36,12 @@ const (
 	disconnectTimeout   = 3 * time.Second
 )
 
+var (
+	errAuthFailed       = errors.New("guild MongoDB identity or privileges unconfirmed")
+	errCollectionFailed = errors.New("guild MongoDB collection inspection failed")
+	errIndexFailed      = errors.New("incompatible MongoDB indexes on guilds")
+)
+
 // Enabled reports whether PANTHEON_GUILD explicitly activates the guild domain.
 // Only unset, "0", and "1" are valid; any other value (including empty string)
 // is rejected to prevent silent misconfiguration.
@@ -234,6 +240,20 @@ func openProduction(
 	node ownership.Node,
 	configure func(*options.ClientOptions) error,
 ) (*Runtime, func(), error) {
+	return openProductionWithHealth(db, node, configure, HealthOptions{
+		Interval:  defaultProbeInterval,
+		Timeout:   defaultProbeTimeout,
+		Freshness: defaultProbeFreshness,
+		InitialOK: true,
+	})
+}
+
+func openProductionWithHealth(
+	db *mongo.Database,
+	node ownership.Node,
+	configure func(*options.ClientOptions) error,
+	healthOpts HealthOptions,
+) (*Runtime, func(), error) {
 	enabled, err := Enabled()
 	if err != nil {
 		return nil, nil, err
@@ -267,17 +287,16 @@ func openProduction(
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), schemaVerifyTimeout)
 	defer cancel()
-	if !authorizedGuild(ctx, client) {
-		disconnectClient(client)
-		return nil, nil, errors.New("guild MongoDB identity or privileges unconfirmed")
-	}
-	guildDB := client.Database(DatabaseName)
-	if err := verifyCollection(ctx, guildDB, wantUUID); err != nil {
+	if err := verifyDependency(ctx, client, wantUUID); err != nil {
 		disconnectClient(client)
 		return nil, nil, err
 	}
+	guildDB := client.Database(DatabaseName)
 	store := ownership.NewStore(guildDB.Collection(CollectionName), "_id", node)
-	rt := New(store, node)
+	probe := func(pctx context.Context) error {
+		return verifyDependency(pctx, client, wantUUID)
+	}
+	rt := NewWithProbe(store, node, probe, healthOpts)
 	cleanup := sync.OnceFunc(func() {
 		rt.Drain()
 		disconnectClient(client)
@@ -285,43 +304,50 @@ func openProduction(
 	return rt, cleanup, nil
 }
 
+func verifyDependency(ctx context.Context, client *mongo.Client, wantUUID [16]byte) error {
+	if !authorizedGuild(ctx, client) {
+		return errAuthFailed
+	}
+	return verifyCollection(ctx, client.Database(DatabaseName), wantUUID)
+}
+
 func verifyCollection(ctx context.Context, db *mongo.Database, wantUUID [16]byte) error {
 	before, err := db.ListCollectionSpecifications(ctx, bson.D{})
 	if err != nil {
-		return errors.New("guild MongoDB collection inspection failed")
+		return errCollectionFailed
 	}
 	if err := verifySpecs(before, wantUUID); err != nil {
 		return err
 	}
 	cursor, err := db.Collection(CollectionName).Indexes().List(ctx)
 	if err != nil {
-		return errors.New("guild MongoDB index inspection failed")
+		return errIndexFailed
 	}
 	var indexes []bson.Raw
 	if err := cursor.All(ctx, &indexes); err != nil || !validGuildIndexes(indexes) {
-		return errors.New("incompatible MongoDB indexes on guilds")
+		return errIndexFailed
 	}
 	after, err := db.ListCollectionSpecifications(ctx, bson.D{})
 	if err != nil {
-		return errors.New("guild MongoDB collection inspection failed")
+		return errCollectionFailed
 	}
 	if err := verifySpecs(after, wantUUID); err != nil {
-		return errors.New("guild MongoDB collection identity changed or unconfirmed")
+		return errCollectionFailed
 	}
 	return nil
 }
 
 func verifySpecs(specs []mongo.CollectionSpecification, wantUUID [16]byte) error {
 	if len(specs) != 1 {
-		return errors.New("unexpected guild MongoDB collections")
+		return errCollectionFailed
 	}
 	opts, err := specs[0].Options.Elements()
 	if err != nil || len(opts) != 0 {
-		return errors.New("unexpected guild MongoDB collection options")
+		return errCollectionFailed
 	}
 	got, err := mongoschema.CollectionUUID(specs, CollectionName)
 	if err != nil || got != wantUUID {
-		return errors.New("guild MongoDB collection UUID mismatch")
+		return errCollectionFailed
 	}
 	return nil
 }

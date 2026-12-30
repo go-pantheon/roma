@@ -163,7 +163,18 @@ func checkShutdown(t *testing.T, wantRoom, wantGuild error, withGuild, retire bo
 		require.Equal(t, want, w.Code)
 		require.Empty(t, w.Body.String())
 	}
+	checkGuildReady := func(want int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		healthServer.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), "GET", "/guild-readyz", nil))
+		require.Equal(t, want, w.Code)
+	}
 	checkReady(503)
+	if withGuild {
+		checkGuildReady(200)
+	} else {
+		checkGuildReady(404)
+	}
 	result := make(chan error, 1)
 	go func() { result <- app.Run() }()
 	select {
@@ -219,4 +230,61 @@ func checkShutdown(t *testing.T, wantRoom, wantGuild error, withGuild, retire bo
 	case <-time.After(6 * time.Second):
 		t.Fatal("shutdown timed out")
 	}
+}
+
+//nolint:paralleltest // newApp updates global profile.SetGRPCEndpoint.
+func TestGuildReadyzIndependentFromRoomReadyz(t *testing.T) {
+	node := new(shutdownNode)
+	store := &shutdownRooms{}
+	rooms, cleanup := biz.NewRoomUseCase(store, node)
+	defer cleanup()
+
+	var probeOK atomic.Bool
+	probeOK.Store(true)
+	guilds := guild.NewWithProbe(&shutdownGuilds{}, node, func(context.Context) error {
+		if !probeOK.Load() {
+			return errors.New("simulated outage")
+		}
+		return nil
+	}, guild.HealthOptions{
+		Interval:  10 * time.Millisecond,
+		Timeout:   100 * time.Millisecond,
+		Freshness: 500 * time.Millisecond,
+		InitialOK: true,
+	})
+	defer func() { _ = guilds.DrainResult() }()
+
+	web := func() *http.Server {
+		return http.NewServer(http.Listener(bufconn.Listen(1024)), http.Endpoint(&url.URL{Scheme: "http", Host: "localhost"}))
+	}
+	rpc := grpc.NewServer(grpc.Listener(bufconn.Listen(1024)), grpc.Endpoint(&url.URL{Scheme: "grpc", Host: "localhost"}))
+	gate := admission.New(node)
+	gate.Refresh(t.Context(), func(context.Context) error { return nil })
+	healthServer := &health.Server{Server: web()}
+	_, err := newApp(web(), rpc, healthServer, &conf.Label{Service: "room"}, &shutdownRegistry{ready: make(chan struct{}), drains: &store.releases}, placement.Shard{Count: 1}, node, rooms, guilds, gate)
+	require.NoError(t, err)
+
+	statusOf := func(path string) int {
+		w := httptest.NewRecorder()
+		healthServer.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), "GET", path, nil))
+		return w.Code
+	}
+	require.Equal(t, 200, statusOf("/readyz"))
+	require.Equal(t, 200, statusOf("/guild-readyz"))
+
+	// Degrade guild dependency: /guild-readyz -> 503, /readyz remains 200, node remains valid.
+	probeOK.Store(false)
+	require.Eventually(t, func() bool { return statusOf("/guild-readyz") == 503 }, 2*time.Second, 5*time.Millisecond)
+	require.Equal(t, 200, statusOf("/readyz"))
+	require.True(t, node.Valid())
+
+	// Recover guild dependency: /guild-readyz -> 200 again.
+	probeOK.Store(true)
+	require.Eventually(t, func() bool { return statusOf("/guild-readyz") == 200 }, 2*time.Second, 5*time.Millisecond)
+	require.Equal(t, 200, statusOf("/readyz"))
+
+	// Global loss of authority: both /readyz and /guild-readyz -> 503 and stay 503.
+	node.Retire()
+	require.Equal(t, 503, statusOf("/readyz"))
+	require.Equal(t, 503, statusOf("/guild-readyz"))
 }

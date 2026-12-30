@@ -702,3 +702,137 @@ func TestGuildTunnelBindingLostAndSanitizedLogging(t *testing.T) {
 		require.Equal(t, uint64(roomCounterVal(t, reg, "pantheon_service_requests_total", nil)), roomDurationCount(t, reg))
 	})
 }
+
+func TestGuildTunnelDependencyDegradationRecoveryAndIsolation(t *testing.T) {
+	t.Parallel()
+	node := &fencableNode{}
+	node.valid.Store(true)
+	store := newMemGuildStore(node)
+
+	var probeOK atomic.Bool
+	probeOK.Store(true)
+	uc, drainRooms := biz.NewRoomUseCase(frameRepo{}, node)
+	t.Cleanup(drainRooms)
+	gr := guild.NewWithProbe(store, node, func(context.Context) error {
+		if !probeOK.Load() {
+			return errors.New("simulated outage")
+		}
+		return nil
+	}, guild.HealthOptions{
+		Interval:  10 * time.Millisecond,
+		Timeout:   100 * time.Millisecond,
+		Freshness: 500 * time.Millisecond,
+		InitialOK: true,
+	})
+	t.Cleanup(func() { _ = gr.DrainResult() })
+
+	svc := NewGuildTunnelService(
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		services.NewRoomServices(detailServer{}),
+		uc,
+		gr,
+	).(*TunnelService)
+
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer()
+	intra.RegisterTunnelServiceServer(srv, svc)
+	go func() {
+		if err := srv.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			t.Error(err)
+		}
+	}()
+	t.Cleanup(srv.Stop)
+
+	cc, err := grpc.NewClient(
+		"passthrough:///guild-health-e2e",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cc.Close()) })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	client := intra.NewTunnelServiceClient(cc)
+
+	// Open Room 72 stream and Guild 72 stream on the SAME gRPC connection.
+	roomStream, err := client.Tunnel(metadata.NewOutgoingContext(ctx, gateMetadata("72")))
+	require.NoError(t, err)
+	require.NoError(t, roomStream.Send(hello(72)))
+	roomAck, err := roomStream.Recv()
+	require.NoError(t, err)
+
+	guildStream, err := client.Tunnel(metadata.NewOutgoingContext(ctx, guildMetadata("17", "72", "1")))
+	require.NoError(t, err)
+	require.NoError(t, guildStream.Send(guildHello(17, 72, guildSeqCreate)))
+	guildAck, err := guildStream.Recv()
+	require.NoError(t, err)
+
+	createReq := &intra.TunnelRequest{Mod: guildMod, Seq: guildSeqCreate, Obj: 72, Index: 1, ConnId: 1, Data: []byte{1}}
+	signFrame(t, createReq, guildAck.Envelope)
+	require.NoError(t, guildStream.Send(createReq))
+	createResp, err := guildStream.Recv()
+	require.NoError(t, err)
+	require.Equal(t, byte(0), createResp.Data[1])
+
+	// Degrade guild dependency.
+	probeOK.Store(false)
+	require.Eventually(t, func() bool { return !gr.Ready() }, 2*time.Second, 5*time.Millisecond)
+
+	// 1. New Bind (create guild 73 and new bind guild 72) returns exact FailedPrecondition "guild dependency unavailable".
+	acquiresBefore := store.acquires.Load()
+	for _, tc := range []struct {
+		oid int64
+		seq int32
+	}{{73, guildSeqCreate}, {72, guildSeqDetail}} {
+		s, openErr := client.Tunnel(metadata.NewOutgoingContext(ctx, guildMetadata("18", fmt.Sprintf("%d", tc.oid), "2")))
+		require.NoError(t, openErr)
+		require.NoError(t, s.Send(guildHello(18, tc.oid, tc.seq)))
+		_, recvErr := s.Recv()
+		require.Equal(t, codes.FailedPrecondition, status.Code(recvErr))
+		require.Equal(t, "guild dependency unavailable", status.Convert(recvErr).Message())
+	}
+	require.Equal(t, acquiresBefore, store.acquires.Load())
+
+	// 2. Existing Guild 72 stream gets 2-byte code=5 and stays alive.
+	degradedDetail := &intra.TunnelRequest{Mod: guildMod, Seq: guildSeqDetail, Obj: 72, Index: 2, ConnId: 1, Data: []byte{1}}
+	signFrame(t, degradedDetail, guildAck.Envelope)
+	require.NoError(t, guildStream.Send(degradedDetail))
+	degradedResp, err := guildStream.Recv()
+	require.NoError(t, err)
+	require.Equal(t, []byte{guild.WireVersion, guild.CodeUnavailable}, degradedResp.Data)
+
+	// 3. Same gRPC connection Room 72 stream continues succeeding while guild is degraded.
+	detailReqData, err := proto.Marshal(&msg.CSRoomDetail{RoomId: 72})
+	require.NoError(t, err)
+	roomReq := &intra.TunnelRequest{Mod: int32(mod.ModuleID_Room), Seq: int32(seq.RoomSeq_RoomDetail), Obj: 72, Index: 3, ConnId: 1, Data: detailReqData}
+	signFrame(t, roomReq, roomAck.Envelope)
+	require.NoError(t, roomStream.Send(roomReq))
+	roomResp, err := roomStream.Recv()
+	require.NoError(t, err)
+	require.Equal(t, int32(mod.ModuleID_Room), roomResp.Mod)
+
+	// 4. Recover guild dependency: existing Guild 72 stream succeeds with code=0.
+	probeOK.Store(true)
+	require.Eventually(t, gr.Ready, 2*time.Second, 5*time.Millisecond)
+
+	recoveredDetail := &intra.TunnelRequest{Mod: guildMod, Seq: guildSeqDetail, Obj: 72, Index: 4, ConnId: 1, Data: []byte{1}}
+	signFrame(t, recoveredDetail, guildAck.Envelope)
+	require.NoError(t, guildStream.Send(recoveredDetail))
+	recoveredResp, err := guildStream.Recv()
+	require.NoError(t, err)
+	require.Equal(t, byte(0), recoveredResp.Data[1])
+
+	// 5. Window deduplication still enforced (replaying recoveredDetail returns AlreadyExists).
+	require.NoError(t, guildStream.Send(proto.CloneOf(recoveredDetail)))
+	_, err = guildStream.Recv()
+	require.Equal(t, codes.AlreadyExists, status.Code(err))
+
+	// 6. Global node loss is never masked as FailedPrecondition even when probe is healthy.
+	node.valid.Store(false)
+	fencedStream, err := client.Tunnel(metadata.NewOutgoingContext(ctx, guildMetadata("19", "74", "3")))
+	require.NoError(t, err)
+	require.NoError(t, fencedStream.Send(guildHello(19, 74, guildSeqCreate)))
+	_, err = fencedStream.Recv()
+	require.Equal(t, codes.Unavailable, status.Code(err))
+}

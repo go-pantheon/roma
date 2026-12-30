@@ -46,6 +46,9 @@ func init() {
 
 func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, shard placement.Shard, node ownership.Node, rooms *biz.RoomUseCase, guilds *guild.Runtime, gate *admission.Gate) (*kratos.App, error) {
 	health.HandleFunc("/readyz", gate.ReadyHTTP)
+	if guilds != nil {
+		health.HandleFunc("/guild-readyz", guilds.ReadyHTTP)
+	}
 	md := map[string]string{
 		profile.ServiceKey: label.Service,
 		profile.ProfileKey: label.Profile,

@@ -56,9 +56,10 @@ func main() {
 }
 
 type options struct {
-	roomID int64
-	idle   bool
-	guild  bool
+	roomID      int64
+	idle        bool
+	guild       bool
+	guildHealth bool
 }
 
 func parseOptions(args []string, stderr io.Writer) (options, error) {
@@ -67,10 +68,11 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 	raw := flags.String("room", "", "正整数房间 ID")
 	idle := flags.Bool("idle", false, "等待首次空闲释放并核验第二代重新激活")
 	guildMode := flags.Bool("guild", false, "运行公会独立演示后端（固定 ID 72）")
+	guildHealthMode := flags.Bool("guild-health", false, "运行公会专库独立健康与降级恢复演示后端（固定 ID 72）")
 	if err := flags.Parse(args); err != nil {
 		return options{}, err
 	}
-	var roomSet, idleSet, guildSet bool
+	var roomSet, idleSet, guildSet, guildHealthSet bool
 	flags.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "room":
@@ -79,20 +81,29 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 			idleSet = true
 		case "guild":
 			guildSet = true
+		case "guild-health":
+			guildHealthSet = true
 		}
 	})
+	const usage = "用法: roma-room (--room 正整数 [--idle] | --guild | --guild-health)"
+	if *guildHealthMode {
+		if roomSet || idleSet || guildSet || flags.NArg() != 0 {
+			return options{}, errors.New(usage)
+		}
+		return options{roomID: guildDemoID, guildHealth: true}, nil
+	}
 	if *guildMode {
-		if roomSet || idleSet || flags.NArg() != 0 {
-			return options{}, errors.New("用法: roma-room (--room 正整数 [--idle] | --guild)")
+		if roomSet || idleSet || guildHealthSet || flags.NArg() != 0 {
+			return options{}, errors.New(usage)
 		}
 		return options{roomID: guildDemoID, guild: true}, nil
 	}
-	if guildSet {
-		return options{}, errors.New("用法: roma-room (--room 正整数 [--idle] | --guild)")
+	if guildSet || guildHealthSet {
+		return options{}, errors.New(usage)
 	}
 	id, err := strconv.ParseInt(*raw, 10, 64)
 	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != *raw || flags.NArg() != 0 {
-		return options{}, errors.New("用法: roma-room (--room 正整数 [--idle] | --guild)")
+		return options{}, errors.New(usage)
 	}
 	return options{roomID: id, idle: *idle}, nil
 }
@@ -104,6 +115,10 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	node := newLocalNode(rand.Text())
 	repo := newMemoryDirectory(opts.roomID, node)
+	if opts.guildHealth {
+		guildStore := newMemoryGuildStore(opts.roomID, node)
+		return serveGuildHealth(ctx, opts, node, repo, guildStore, stdin, stdout, stderr)
+	}
 	if opts.guild {
 		guildStore := newMemoryGuildStore(opts.roomID, node)
 		return serveGuild(ctx, opts, node, repo, guildStore, stdin, stdout, stderr)

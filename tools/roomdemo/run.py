@@ -8,6 +8,7 @@ import select
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -216,6 +217,152 @@ def run_guild(verbose, root=HERE, ready_timeout=15, phase_timeout=30,
     print("GUILD_OK", flush=True)
 
 
+def _read_bounded_line(stream, deadline, stage, max_bytes=4096):
+    line = bytearray()
+    while len(line) < max_bytes and not line.endswith(b"\n"):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([stream], [], [], remaining)[0]:
+            raise TimeoutError(f"等待{stage}超时")
+        chunk = stream.read(1)
+        if not chunk:
+            break
+        line.extend(chunk)
+    return bytes(line)
+
+
+def _read_janus_until_control(janus, expected, forbidden, timeout, stage):
+    deadline = time.monotonic() + timeout
+    info_lines = []
+    while True:
+        raw = _read_bounded_line(janus.stdout, deadline, stage)
+        if not raw:
+            raise RuntimeError(f"网关在{stage}前提前退出")
+        if b"\r" in raw or not raw.endswith(b"\n"):
+            raise RuntimeError(f"网关{stage}输出格式无效")
+        text = raw[:-1].decode("utf-8")
+        if text == expected:
+            return info_lines
+        if text in forbidden or text == "GUILD_HEALTH_OK":
+            raise RuntimeError(f"网关控制顺序错误：期望 {expected}，实际 {text!r}")
+        info_lines.append(text)
+
+
+def _read_stderr_file(fh):
+    fh.seek(0)
+    return fh.read().decode("utf-8", errors="replace")
+
+
+@contextmanager
+def _managed_proc(cmd, stderr_file):
+    with subprocess.Popen(
+        cmd,
+        bufsize=0,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=stderr_file,
+    ) as proc:
+        try:
+            yield proc
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+def run_guild_health(verbose, root=HERE, ready_timeout=15, step_timeout=20, shutdown_timeout=15):
+    roma_bin = Path(root) / "roma-room"
+    janus_bin = Path(root) / "janus-room"
+    if not roma_bin.is_file():
+        raise FileNotFoundError(f"缺少可执行文件：{roma_bin.name}")
+    if not janus_bin.is_file():
+        raise FileNotFoundError(f"缺少可执行文件：{janus_bin.name}")
+    print("本地公会 72 · 专库独立健康、降级隔离与恢复演示", flush=True)
+    with tempfile.TemporaryFile() as roma_err_f, tempfile.TemporaryFile() as janus_err_f:
+        succeeded = False
+        try:
+            with _managed_proc([roma_bin, "--guild-health"], roma_err_f) as roma:
+                raw_ready = read_event_line(roma, ready_timeout, "启动")
+                if roma.poll() is not None:
+                    raise RuntimeError("服务未确认启动")
+                addr, boot = parse_ready_line(raw_ready)
+                with _managed_proc([janus_bin, "--guild-health", "--addr", addr, "--boot", boot], janus_err_f) as janus:
+                    for line in _read_janus_until_control(
+                        janus, "PROBE_DOWN", {"PROBE_UP", "GUILD_GATE_OK"}, step_timeout, "网关 PROBE_DOWN"
+                    ):
+                        if line:
+                            print(line, flush=True)
+                    roma.stdin.write(b"PROBE_DOWN\n")
+                    roma.stdin.flush()
+
+                    raw_degraded = read_event_line(roma, step_timeout, "专库降级收敛")
+                    if roma.poll() is not None or raw_degraded != b"DEGRADED\n":
+                        raise RuntimeError("服务未确认专库降级（期望 DEGRADED）")
+                    janus.stdin.write(b"DEGRADED\n")
+                    janus.stdin.flush()
+
+                    for line in _read_janus_until_control(
+                        janus, "PROBE_UP", {"PROBE_DOWN", "GUILD_GATE_OK"}, step_timeout, "网关 PROBE_UP"
+                    ):
+                        if line:
+                            print(line, flush=True)
+                    roma.stdin.write(b"PROBE_UP\n")
+                    roma.stdin.flush()
+
+                    raw_recovered = read_event_line(roma, step_timeout, "专库恢复收敛")
+                    if roma.poll() is not None or raw_recovered != b"RECOVERED\n":
+                        raise RuntimeError("服务未确认专库恢复（期望 RECOVERED）")
+                    janus.stdin.write(b"RECOVERED\n")
+                    janus.stdin.flush()
+                    janus.stdin.close()
+
+                    deadline = time.monotonic() + step_timeout
+                    tail_lines = []
+                    while True:
+                        raw = _read_bounded_line(janus.stdout, deadline, "网关完成")
+                        if not raw:
+                            break
+                        if b"\r" in raw or not raw.endswith(b"\n"):
+                            raise RuntimeError("网关结束输出格式无效")
+                        text = raw[:-1].decode("utf-8")
+                        if text in ("PROBE_DOWN", "PROBE_UP", "GUILD_HEALTH_OK"):
+                            raise RuntimeError(f"网关输出了意外控制行：{text!r}")
+                        tail_lines.append(text)
+                    janus.wait(timeout=shutdown_timeout)
+                    janus_stderr = _read_stderr_file(janus_err_f)
+                    if (
+                        janus.returncode != 0
+                        or "panic:" in janus_stderr
+                        or not tail_lines
+                        or tail_lines[-1] != "GUILD_GATE_OK"
+                        or tail_lines.count("GUILD_GATE_OK") != 1
+                    ):
+                        raise RuntimeError("网关未确认公会健康降级恢复流程（期望末行 GUILD_GATE_OK）")
+                    for line in tail_lines[:-1]:
+                        if line:
+                            print(line, flush=True)
+
+                report, _ = roma.communicate(timeout=shutdown_timeout)
+                roma_stderr = _read_stderr_file(roma_err_f)
+                if (
+                    roma.returncode != 0
+                    or "panic:" in roma_stderr
+                    or b"\r" in report
+                    or report != b"GUILD_ROOM_OK\n"
+                ):
+                    raise RuntimeError("服务未确认排空退出（期望末行 GUILD_ROOM_OK）")
+                succeeded = True
+        finally:
+            roma_stderr = _read_stderr_file(roma_err_f)
+            janus_stderr = _read_stderr_file(janus_err_f)
+            if verbose or not succeeded:
+                if roma_stderr:
+                    print(roma_stderr, end="", file=sys.stderr)
+                if janus_stderr:
+                    print(janus_stderr, end="", file=sys.stderr)
+    print("完成 · 公会 72 · 专库降级隔离、同连接房间保活与恢复核对通过", flush=True)
+    print("GUILD_HEALTH_OK", flush=True)
+
+
 def interrupt(*_):
     raise KeyboardInterrupt
 
@@ -235,6 +382,7 @@ if __name__ == "__main__":
     mode.add_argument("--unlock", action="store_true", help="解锁和升级角色，重载玩家核对结果")
     mode.add_argument("--broadcast", action="store_true", help="观察单推换址、多播部分失败和全服广播丢回复")
     mode.add_argument("--guild", action="store_true", help="运行公会跨服申请、离线审批、同号隔离与空闲回收重载")
+    mode.add_argument("--guild-health", action="store_true", help="运行公会专库独立健康、降级隔离与恢复演示")
     args = parser.parse_args()
     if args.service is not None or args.inspect is not None:
         paths = args.inspect or args.service
@@ -246,11 +394,13 @@ if __name__ == "__main__":
             os.execv(HERE / "roma-service", ["roma-service", *flags, paths[0]])
         except OSError:
             sys.exit("无法启动服务客户端，请检查 roma-service 是否存在且可执行")
-    if (args.player or args.player_idle or args.unlock or args.admin or args.inventory or args.broadcast or args.guild) and (args.room is not None or args.idle):
+    if (args.player or args.player_idle or args.unlock or args.admin or args.inventory or args.broadcast or args.guild or args.guild_health) and (args.room is not None or args.idle):
         parser.error("--room 和 --idle 仅限房间模式")
     signal.signal(signal.SIGTERM, interrupt)
     try:
-        if args.guild:
+        if args.guild_health:
+            run_guild_health(args.verbose)
+        elif args.guild:
             run_guild(args.verbose)
         elif args.broadcast:
             run_client([HERE / "roma-broadcast"], "BROADCAST OK", args.verbose, 30)

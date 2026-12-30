@@ -53,6 +53,7 @@ type Runtime struct {
 	store    Store
 	node     ownership.Node
 	group    *actor.Group[address]
+	health   *healthMonitor
 	cold     chan struct{}
 	stopped  atomic.Bool
 	mu       sync.Mutex
@@ -121,47 +122,73 @@ func (r *Runtime) Bind(ctx context.Context, id, uid, sid int64, create bool) (*B
 	if !r.node.Valid() {
 		return nil, ownership.ErrFenced
 	}
+	if err := r.checkBindHealth(id); err != nil {
+		return nil, err
+	}
 	var a *activation
 	err := r.group.Do(ctx, guildAddress(id), func() error {
-		if r.stopped.Load() {
-			return actor.ErrStopped
-		}
-		if !r.node.Valid() {
-			return ownership.ErrFenced
-		}
-		r.mu.Lock()
-		a = r.active[id]
-		r.mu.Unlock()
-		if a == nil {
-			var acqErr error
-			a, acqErr = r.acquire(ctx, id, create)
-			if acqErr != nil {
-				return acqErr
-			}
-		} else {
-			if a.retired.Load() {
-				return ownership.ErrUnknown
-			}
-			if !r.validActivation(a) {
-				return r.retire(a, ownership.ErrFenced)
-			}
-			if a.state.Version == 0 && !create {
-				return ownership.ErrMissing
-			}
-		}
-		if !r.validActivation(a) {
-			return ownership.ErrFenced
-		}
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		a.cancelIdleLocked()
-		a.refs++
-		return nil
+		var bindErr error
+		a, bindErr = r.bindInActor(ctx, id, create)
+		return bindErr
 	})
 	if err != nil {
 		return nil, err
 	}
 	return &Binding{rt: r, a: a, uid: uid, sid: sid}, nil
+}
+
+func (r *Runtime) checkBindHealth(id int64) error {
+	if r.dependencyHealthy() {
+		return nil
+	}
+	r.mu.Lock()
+	existing := r.active[id]
+	r.mu.Unlock()
+	if existing != nil && existing.retired.Load() {
+		return ownership.ErrUnknown
+	}
+	if existing != nil && !r.validActivation(existing) {
+		return ownership.ErrFenced
+	}
+	return ErrDependencyUnavailable
+}
+
+func (r *Runtime) bindInActor(ctx context.Context, id int64, create bool) (*activation, error) {
+	if r.stopped.Load() {
+		return nil, actor.ErrStopped
+	}
+	if !r.node.Valid() {
+		return nil, ownership.ErrFenced
+	}
+	r.mu.Lock()
+	a := r.active[id]
+	r.mu.Unlock()
+	if a != nil && a.retired.Load() {
+		return nil, ownership.ErrUnknown
+	}
+	if a != nil && !r.validActivation(a) {
+		return nil, r.retire(a, ownership.ErrFenced)
+	}
+	if !r.dependencyHealthy() {
+		return nil, ErrDependencyUnavailable
+	}
+	if a == nil {
+		var acqErr error
+		a, acqErr = r.acquire(ctx, id, create)
+		if acqErr != nil {
+			return nil, acqErr
+		}
+	} else if a.state.Version == 0 && !create {
+		return nil, ownership.ErrMissing
+	}
+	if !r.validActivation(a) {
+		return nil, ownership.ErrFenced
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	a.cancelIdleLocked()
+	a.refs++
+	return a, nil
 }
 
 func (r *Runtime) acquire(ctx context.Context, id int64, create bool) (*activation, error) {
@@ -374,6 +401,12 @@ func (b *Binding) Execute(ctx context.Context, seq int32, data []byte) ([]byte, 
 	if !ok {
 		return encodeError(CodeInvalid), nil
 	}
+	if !b.rt.dependencyHealthy() {
+		if !b.Valid() {
+			return nil, ownership.ErrFenced
+		}
+		return encodeError(CodeUnavailable), nil
+	}
 	if seq == SeqDetail {
 		if !b.a.admitRead() {
 			if !b.Valid() {
@@ -406,6 +439,12 @@ func (b *Binding) executeLocked(ctx context.Context, seq int32, targetUID int64)
 	s := b.a.state
 	if s.Closed {
 		return nil, b.rt.retire(b.a, ownership.ErrClosed)
+	}
+	if !b.rt.dependencyHealthy() {
+		if !b.Valid() {
+			return nil, ownership.ErrFenced
+		}
+		return encodeError(CodeUnavailable), nil
 	}
 	if s.Version == 0 && seq != SeqCreate {
 		return encodeError(CodeNotFound), nil
@@ -512,6 +551,7 @@ func (r *Runtime) Stop(ctx context.Context) error {
 		return nil
 	}
 	r.stopped.Store(true)
+	r.health.cancelLoop()
 	r.group.Stop()
 	stopCtx, cancel := context.WithTimeout(ctx, stopTimeout)
 	defer cancel()
@@ -529,6 +569,9 @@ func (r *Runtime) Stop(ctx context.Context) error {
 		if err := r.unload(stopCtx, a); err != nil {
 			result = errors.Join(result, err)
 		}
+	}
+	if err := r.health.wait(stopCtx); err != nil {
+		result = errors.Join(result, err)
 	}
 	return result
 }

@@ -58,6 +58,8 @@ func validGuildHello(in *intrav1.TunnelRequest, uid, oid int64) bool {
 
 func guildBindError(err error) error {
 	switch {
+	case errors.Is(err, guild.ErrDependencyUnavailable):
+		return status.Error(codes.FailedPrecondition, "guild dependency unavailable")
 	case errors.Is(err, ownership.ErrMissing):
 		return status.Error(codes.NotFound, "guild missing")
 	case errors.Is(err, ownership.ErrClosed):
