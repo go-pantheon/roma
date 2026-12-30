@@ -271,8 +271,50 @@ export PANTHEON_GUILD_MONGO_SOURCE="pantheon_guild:<password>@<host>:27017/panth
 ### `settle purchase` 坏表分类与异常订单纯只读核对（R62）
 
 - **坏表分类（`stage=catalog_load`）**：`roomdemo/startup/settle purchase` 加载缺失、空目录、空 `Prize` 或越界 `Price`/`ProductID` 配置表时，经局部日志静默与恢复返回精确单行 `settle startup failed stage=catalog_load`（退出码 `1`、`stdout` 空、零路径/DSN/底层错误/panic 或连接池关闭日志泄露），明确区分于 PostgreSQL 故障（`stage=dependency_init`）与其他未预期 panic（`stage=startup_panic`）；不执行写入，原订单保持原状态不变（仅原 `pending` 订单仍维持 `pending`），`orders`/`settlement_outbox`/`payment_deliveries` 零新增；已取消/仲裁等订单状态检查仍优先于表加载，`delivery-status` 仍降级标 `catalog_checked=false`。
-- **异常订单纯只读人工核对步骤**（不推断背包容量，**纯只读核对不执行停写或排空，严禁跳单、自动/手工 `Ack`、盲目重试或改库**）：
-  - 真实只读权限（均需 schema `USAGE` 与 `settlement_scope` `SELECT`，零写入/DDL）：`delivery-status` 另需 `payment_deliveries` `SELECT`（绕过 `PANTHEON_PAYMENT_DELIVERY`）；`order` 另需 `payment_intents` `SELECT`；`entitlement` 另需 `orders` 与 `payment_intents` `SELECT`（仅已成交单，内部校验摘要并返回 JSON `product_id`/`cents`/`prize`，不输出摘要值，无需当前商品表）。
-  - 按序执行：① `delivery-status` `{uid}` 查队首 `seq`、阻塞态与 `catalog_checked`；② `delivery-status` `{uid,store,transaction}` 核队首与被挡单，区分 `frozen_ok`（冻结字段/原始 JSON/摘要完整）与 `proof_valid`（已兑现有效证明，不被现行目录变化否定）及阻塞分类（`blocked_prize`/`blocked_behind_head`/`pending_catalog_unknown`/`corrupt_row`/`proof_conflict`/`not_found`）；③ `order` 核 `payment_intents.state`；④ 已成交单执行 `entitlement`（内部校验摘要、不输出摘要值），核对返回的 JSON `product_id`/`cents`/`prize` 并与可信订单源对照。
+- **最小外置只读配置与权限前提**（将配置文件置于包外受控私有目录，如 `conf=/path/to/readonly-settle-conf`，文件权限 `0600`，**切勿写入真实密码、真实地址或提交进版本库**）：
+  - **同 `scope` 约束**：`label.profile`（生产环境通常为 `PROD`）、`label.color` 与 `data.mongo.database` 三元组共同计算 `settlement_scope`，必须与目标 PostgreSQL 库 `settlement_scope` 表中的绑定值完全一致，否则直接返回 `conflict`。三项只读命令均不连接 MongoDB，无需配置 `data.mongo.source`。
+  - **最小只读权限**（零写入、零 DDL，均需对应 schema 的 `USAGE` 与 `settlement_scope` 的 `SELECT`）：`delivery-status` 另需 `payment_deliveries` `SELECT`（绕过 `PANTHEON_PAYMENT_DELIVERY`）；`order` 另需 `payment_intents` `SELECT`；`entitlement` 另需 `orders` 与 `payment_intents` `SELECT`。注意 `order` 与 `entitlement` 会校验环境变量 `PANTHEON_PAYMENT_DELIVERY` 格式（未设置、`0` 或 `1` 均合法，非法值以 `stage=config_required` 拒绝）。
+
+```yaml
+# $conf/config.yaml（占位样例，按目标环境只读账号与同一 settlement_scope 填写）
+label:
+  profile: "PROD"
+  color: "<color>"
+data:
+  postgresql:
+    source: "host=<pg-host> port=5432 dbname=<pg-db> user=<readonly-role> password=<readonly-password> sslmode=require"
+    database: "<pg-db>"
+  mongo:
+    database: "<mongo-db>"
+```
+
+- **原键来源与安全 JSON 约定**：
+  - `uid`、`store`（仅 `AppleAppStore` 或 `GooglePlay`）与 `transaction` 必须取自可信服务端记录或原始外部订单源；禁止采信客户端自报 `uid`，禁止猜测或改写原交易号。
+  - 每条命令仅从 `stdin` 读取单个不超过 1 MiB 的严格 JSON 对象，拒绝重复键、未知字段与尾随内容；当交易号可能含引号、反斜杠或特殊字符时，使用 JSON 序列化器安全构造输入（例如 `python3 -c 'import json,sys; print(json.dumps({"uid":int(sys.argv[1]),"store":sys.argv[2],"transaction":sys.argv[3]}))' 42 GooglePlay '<original-tx>'`），切勿直接做不转义的 shell 拼接，也禁止把凭据或票据写入命令行参数或日志。
+- **空目录解包后直接执行的四条纯只读命令**（在独立包解压目录外层——即当前目录包含 `roomdemo/`——执行；`-gamedata ./roomdemo/catalog` 对 `order`/`entitlement` 不读取表但保留统一调用形式；不推断背包容量，**纯只读核对不执行停写或排空，严禁跳单、自动/手工 `Ack`、盲目重试或改库**）：
+
+```sh
+conf=/path/to/readonly-settle-conf
+
+# 1. 查指定玩家队首阻塞概览（空队首时 pending_count=0 且 head 为空）
+printf '%s\n' '{"uid":42}' \
+  | ./roomdemo/startup/settle -conf "$conf" -gamedata ./roomdemo/catalog delivery-status
+
+# 2. 按原键查队首或目标单（无记录或跨 uid 隔离时返回 order.found=false、order.status="not_found"）
+printf '%s\n' '{"uid":42,"store":"GooglePlay","transaction":"<original-transaction-id>"}' \
+  | ./roomdemo/startup/settle -conf "$conf" -gamedata ./roomdemo/catalog delivery-status
+
+# 3. 核对订单登记态（payment_intents.state；查无记录时非零退出并在 stderr 输出 not found or unconfirmed）
+printf '%s\n' '{"uid":42,"store":"GooglePlay","transaction":"<original-transaction-id>"}' \
+  | ./roomdemo/startup/settle -conf "$conf" -gamedata ./roomdemo/catalog order
+
+# 4. 仅当第 3 步 order 明确返回 "state":"settled" 时，才执行 entitlement（内部校验归属与摘要，不输出摘要值，仅返回 JSON product_id/cents/prize）
+printf '%s\n' '{"uid":42,"store":"GooglePlay","transaction":"<original-transaction-id>"}' \
+  | ./roomdemo/startup/settle -conf "$conf" -gamedata ./roomdemo/catalog entitlement
+```
+
+- **结果判读与停手条件**：
+  - 步骤 1–2 重点核对 `catalog_checked`、`pending_count`、`head`（无待发单时 `pending_count=0` 且 `head` 为空）与 `order`（无记录或跨 `uid` 返回 `found=false`、`status="not_found"`），明确区分 `frozen_ok`（冻结字段、原始 `prize` JSON 与库内摘要一致）、`proof_valid`（仅已兑现单有效持久化证明，不被现行目录变化否定）及阻塞分类（`blocked_prize`/`blocked_behind_head`/`pending_catalog_unknown`/`corrupt_row`/`proof_conflict`/`not_found`）。
+  - 步骤 3 确认 `payment_intents.state`（`pending`/`settled`/`cancelled`/`arbitration`）；**仅 `settled` 才执行步骤 4** `entitlement`，核对返回的 JSON `product_id`/`cents`/`prize` 并与可信外部订单源对照（`pending`/`cancelled`/`arbitration` 或 `not found` 时不得以 `entitlement` 推定权益）。
   - 停手条件：命中 `corrupt_row`、`proof_conflict`、`blocked_prize`、`arbitration`、`catalog_checked=false` 或未知写入结果时立即停手并留存只读记录；纯只读核对本身不执行停写或排空，如需停写、排空或隔离处置，另走运维审批；严禁跳单、`Ack`、盲重试或改库。
 - **回退说明**：源码回退至 Roma `b8aea27`，独立包异常时另建空目录整体回退至 R61 独立包（`roomdemo-r61-darwin-arm64.tar.gz`），勿混用各版程序。
