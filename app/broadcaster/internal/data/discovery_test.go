@@ -380,6 +380,41 @@ func TestGateDiscoverySnapshotValidationAndOrdering(t *testing.T) {
 			inst.Endpoints[2] = "grpc://10.0.0.1:8102?x=1"
 			return &clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{makeGateKV(t, inst, 1)}}
 		}(), nil},
+		{"grpc trailing question mark", func() *clientv3.GetResponse {
+			inst := makeGateInstance(bootA, "DEV", "blue", "gate-a", "10.0.0.1", 8100)
+			inst.Endpoints[2] = "grpc://10.0.0.1:8102?"
+			return &clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{makeGateKV(t, inst, 1)}}
+		}(), nil},
+		{"ws percent-escaped path", func() *clientv3.GetResponse {
+			inst := makeGateInstance(bootA, "DEV", "blue", "gate-a", "10.0.0.1", 8100)
+			inst.Endpoints[4] = "ws://10.0.0.1:8104/%77s"
+			return &clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{makeGateKV(t, inst, 1)}}
+		}(), nil},
+		{"ws trailing question mark", func() *clientv3.GetResponse {
+			inst := makeGateInstance(bootA, "DEV", "blue", "gate-a", "10.0.0.1", 8100)
+			inst.Endpoints[4] = "ws://10.0.0.1:8104/ws?"
+			return &clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{makeGateKV(t, inst, 1)}}
+		}(), nil},
+		{"http trailing question mark", func() *clientv3.GetResponse {
+			inst := makeGateInstance(bootA, "DEV", "blue", "gate-a", "10.0.0.1", 8100)
+			inst.Endpoints[0] = "http://10.0.0.1:8100?"
+			return &clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{makeGateKV(t, inst, 1)}}
+		}(), nil},
+		{"grpc trailing hash", func() *clientv3.GetResponse {
+			inst := makeGateInstance(bootA, "DEV", "blue", "gate-a", "10.0.0.1", 8100)
+			inst.Endpoints[2] = "grpc://10.0.0.1:8102#"
+			return &clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{makeGateKV(t, inst, 1)}}
+		}(), nil},
+		{"grpc trailing slash", func() *clientv3.GetResponse {
+			inst := makeGateInstance(bootA, "DEV", "blue", "gate-a", "10.0.0.1", 8100)
+			inst.Endpoints[2] = "grpc://10.0.0.1:8102/"
+			return &clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{makeGateKV(t, inst, 1)}}
+		}(), nil},
+		{"grpc uppercase scheme", func() *clientv3.GetResponse {
+			inst := makeGateInstance(bootA, "DEV", "blue", "gate-a", "10.0.0.1", 8100)
+			inst.Endpoints[2] = "GRPC://10.0.0.1:8102"
+			return &clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{makeGateKV(t, inst, 1)}}
+		}(), nil},
 		{"mixed host ip", func() *clientv3.GetResponse {
 			inst := makeGateInstance(bootA, "DEV", "blue", "gate-a", "10.0.0.1", 8100)
 			inst.Endpoints[2] = "grpc://10.0.0.2:8102"
@@ -730,6 +765,95 @@ func TestDiscoveryDomainGuardsCancellationAndConcurrency(t *testing.T) {
 	_, err = dispSingle.BroadcastWithError(t.Context(), "blue", 1, announcementBody("after-close"))
 	require.ErrorIs(t, err, ErrDiscoverySnapshot)
 	require.Equal(t, beforeAfterClose, src.callCount())
+}
+
+func TestDiscoveryNonCanonicalEndpointAndMixedBadRecordZeroDelivery(t *testing.T) {
+	t.Parallel()
+
+	bootA := strings.Repeat("A", 26)
+	bootB := strings.Repeat("B", 26)
+
+	gateA := newBufGateServer(t, true, metadata.Pairs(downlink.TrailerQueued, "1", downlink.TrailerFailed, "0"))
+	goodKV := makeGateKV(t, makeGateInstance(bootA, "DEV", "blue", "gate-a", "127.0.0.1", 19100), 10)
+
+	var dialCalls atomic.Int32
+	src := &stubSnapshotSource{}
+	disp, cleanup, err := NewDiscoveryGateDispatcher(src, "DEV", "blue", false, 1)
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+	disp.SetDialOptions(grpc.WithContextDialer(func(ctx context.Context, target string) (net.Conn, error) {
+		dialCalls.Add(1)
+		if target != "127.0.0.1:19102" {
+			return nil, fmt.Errorf("unexpected target %s", target)
+		}
+		return gateA.lis.DialContext(ctx)
+	}))
+
+	makeBadEndpointKV := func(boot, node string, basePort, idx int, badEndpoint string) *mvccpb.KeyValue {
+		inst := makeGateInstance(boot, "DEV", "blue", node, "127.0.0.1", basePort)
+		inst.Endpoints[idx] = badEndpoint
+		return makeGateKV(t, inst, 10)
+	}
+
+	// Non-canonical single-record snapshots must be rejected with zero dials and zero RPCs.
+	soloBad := []struct {
+		name string
+		kv   *mvccpb.KeyValue
+	}{
+		{"grpc_trailing_qmark", makeBadEndpointKV(bootA, "gate-a", 19100, 2, "grpc://127.0.0.1:19102?")},
+		{"grpc_query", makeBadEndpointKV(bootA, "gate-a", 19100, 2, "grpc://127.0.0.1:19102?x=1")},
+		{"ws_escaped_path", makeBadEndpointKV(bootA, "gate-a", 19100, 4, "ws://127.0.0.1:19104/%77s")},
+		{"ws_trailing_qmark", makeBadEndpointKV(bootA, "gate-a", 19100, 4, "ws://127.0.0.1:19104/ws?")},
+		{"http_trailing_qmark", makeBadEndpointKV(bootA, "gate-a", 19100, 0, "http://127.0.0.1:19100?")},
+		{"grpc_trailing_hash", makeBadEndpointKV(bootA, "gate-a", 19100, 2, "grpc://127.0.0.1:19102#")},
+	}
+	for _, tc := range soloBad {
+		src.setFn(func(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+			return &clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{tc.kv}}, nil
+		})
+		rep, err := disp.BroadcastWithError(t.Context(), "blue", 1, announcementBody("solo-"+tc.name))
+		require.ErrorIs(t, err, ErrDiscoverySnapshot, tc.name)
+		require.Empty(t, rep.Results, tc.name)
+	}
+	require.Zero(t, dialCalls.Load())
+	require.Zero(t, gateA.calls.Load())
+
+	// Mixing a healthy gate with a bad record in BOTH orders must fail the entire batch with zero delivery to gateA.
+	mixedBad := []struct {
+		name  string
+		badKV *mvccpb.KeyValue
+	}{
+		{"non_canonical_grpc_qmark", makeBadEndpointKV(bootB, "gate-b", 19200, 2, "grpc://127.0.0.1:19202?")},
+		{"non_canonical_ws_escaped", makeBadEndpointKV(bootB, "gate-b", 19200, 4, "ws://127.0.0.1:19204/%77s")},
+		{"corrupt_json_row", &mvccpb.KeyValue{Key: []byte(gateDiscoveryPrefix + bootB), Value: []byte("{"), Lease: 10}},
+	}
+	for _, tc := range mixedBad {
+		for _, order := range []struct {
+			label string
+			kvs   []*mvccpb.KeyValue
+		}{
+			{"good_then_bad", []*mvccpb.KeyValue{goodKV, tc.badKV}},
+			{"bad_then_good", []*mvccpb.KeyValue{tc.badKV, goodKV}},
+		} {
+			src.setFn(func(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+				return &clientv3.GetResponse{Kvs: order.kvs}, nil
+			})
+			rep, err := disp.BroadcastWithError(t.Context(), "blue", 1, announcementBody(tc.name+"-"+order.label))
+			require.ErrorIs(t, err, ErrDiscoverySnapshot, tc.name+"/"+order.label)
+			require.Empty(t, rep.Results, tc.name+"/"+order.label)
+		}
+	}
+	require.Zero(t, dialCalls.Load())
+	require.Zero(t, gateA.calls.Load())
+
+	// Canonical snapshot still delivers cleanly once bad rows are absent.
+	src.setFn(func(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+		return &clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{goodKV}}, nil
+	})
+	rep, err := disp.BroadcastWithError(t.Context(), "blue", 1, announcementBody("canonical-ok"))
+	require.NoError(t, err)
+	require.Equal(t, []downlink.Status{downlink.StatusQueued}, rep.Results)
+	require.EqualValues(t, 1, gateA.calls.Load())
 }
 
 //nolint:paralleltest // modifies process environment via t.Setenv.

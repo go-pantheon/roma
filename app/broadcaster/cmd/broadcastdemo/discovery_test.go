@@ -28,7 +28,9 @@ import (
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 type recordingFakeJanus struct {
@@ -295,24 +297,160 @@ func TestVerifyDiscoveryResultContracts(t *testing.T) {
 	require.NoError(t, err)
 	batches := discoveryBatches(cat)
 
-	// Batch 1 (healthy: [queued])
-	require.NoError(t, verifyDiscoveryResult(batches[0], downlink.Report{Results: []downlink.Status{downlink.StatusQueued}}, nil))
-	require.Error(t, verifyDiscoveryResult(batches[0], downlink.Report{Results: []downlink.Status{downlink.StatusQueued}}, errors.New("rpc err")))
-	require.Error(t, verifyDiscoveryResult(batches[0], downlink.Report{Results: []downlink.Status{downlink.StatusEmpty}}, nil))
+	okObs := observedBroadcastCall{calls: 1}
+	unavailErr := status.Error(codes.Unavailable, "gate discovery unavailable")
+	unavailObs := observedBroadcastCall{calls: 1, err: unavailErr}
+	partialErr := status.Error(codes.Internal, "partial failure")
+	partialObs := observedBroadcastCall{
+		calls: 1,
+		err:   partialErr,
+		trailer: metadata.Pairs(
+			downlink.TrailerGates, "2",
+			downlink.TrailerResults, "queued,unknown",
+		),
+	}
 
-	// Batch 4 (empty: ErrUnavailable, no report)
-	require.NoError(t, verifyDiscoveryResult(batches[3], downlink.Report{}, downlink.ErrUnavailable))
-	require.Error(t, verifyDiscoveryResult(batches[3], downlink.Report{}, nil))
-	require.Error(t, verifyDiscoveryResult(batches[3], downlink.Report{}, errors.New("other")))
-	require.Error(t, verifyDiscoveryResult(batches[3], downlink.Report{Results: []downlink.Status{downlink.StatusQueued}}, downlink.ErrUnavailable))
+	// Batch 1 (healthy: [queued])
+	require.NoError(t, verifyDiscoveryResult(batches[0], downlink.Report{Results: []downlink.Status{downlink.StatusQueued}}, nil, okObs))
+	require.Error(t, verifyDiscoveryResult(batches[0], downlink.Report{Results: []downlink.Status{downlink.StatusQueued}}, nil, observedBroadcastCall{calls: 0}))
+	require.Error(t, verifyDiscoveryResult(batches[0], downlink.Report{Results: []downlink.Status{downlink.StatusQueued}}, nil, observedBroadcastCall{calls: 2}))
+	require.Error(t, verifyDiscoveryResult(batches[0], downlink.Report{Results: []downlink.Status{downlink.StatusQueued}}, errors.New("rpc err"), okObs))
+	require.Error(t, verifyDiscoveryResult(batches[0], downlink.Report{Results: []downlink.Status{downlink.StatusQueued}}, nil, observedBroadcastCall{calls: 1, err: errors.New("raw err")}))
+	require.Error(t, verifyDiscoveryResult(batches[0], downlink.Report{Results: []downlink.Status{downlink.StatusEmpty}}, nil, okObs))
+
+	// Batches 4 & 6 (empty / source error: raw codes.Unavailable + no gates/results trailer + ErrUnavailable)
+	for _, spec := range []discoveryBatchSpec{batches[3], batches[5]} {
+		require.NoError(t, verifyDiscoveryResult(spec, downlink.Report{}, errors.Join(downlink.ErrUnavailable, unavailErr), unavailObs))
+		require.NoError(t, verifyDiscoveryResult(spec, downlink.Report{}, errors.Join(downlink.ErrUnavailable, unavailErr), observedBroadcastCall{
+			calls:   1,
+			err:     unavailErr,
+			trailer: metadata.Pairs("x-other", "1"),
+		}))
+		require.Error(t, verifyDiscoveryResult(spec, downlink.Report{}, nil, okObs))
+		require.Error(t, verifyDiscoveryResult(spec, downlink.Report{}, errors.New("other"), unavailObs))
+		require.Error(t, verifyDiscoveryResult(spec, downlink.Report{Results: []downlink.Status{downlink.StatusQueued}}, errors.Join(downlink.ErrUnavailable, unavailErr), unavailObs))
+		require.Error(t, verifyDiscoveryResult(spec, downlink.Report{}, errors.Join(downlink.ErrUnavailable, unavailErr), observedBroadcastCall{calls: 0, err: unavailErr}))
+		require.Error(t, verifyDiscoveryResult(spec, downlink.Report{}, errors.Join(downlink.ErrUnavailable, unavailErr), observedBroadcastCall{calls: 2, err: unavailErr}))
+
+		// Reject unexpected raw gRPC errors even when ParseReport maps them to ErrUnavailable.
+		for _, badRaw := range []error{
+			nil,
+			status.Error(codes.Internal, "other service failure"),
+			status.Error(codes.PermissionDenied, "domain mismatch"),
+			status.Error(codes.InvalidArgument, "invalid announcement"),
+			status.Error(codes.DeadlineExceeded, "timeout"),
+			errors.New("non-status error"),
+		} {
+			_, parsedErr := downlink.ParseReport(nil, badRaw)
+			require.ErrorIs(t, parsedErr, downlink.ErrUnavailable)
+			require.Error(t, verifyDiscoveryResult(spec, downlink.Report{}, parsedErr, observedBroadcastCall{calls: 1, err: badRaw}))
+		}
+
+		// Reject spoofed/corrupt gates or results trailers even when raw status is codes.Unavailable.
+		for _, badTrailer := range []metadata.MD{
+			metadata.Pairs(downlink.TrailerGates, "bad", downlink.TrailerResults, "bad"),
+			metadata.Pairs(downlink.TrailerGates, "1", downlink.TrailerResults, "queued"),
+			metadata.Pairs(downlink.TrailerGates, "1"),
+			metadata.Pairs(downlink.TrailerResults, "unknown"),
+		} {
+			_, parsedErr := downlink.ParseReport(badTrailer, unavailErr)
+			require.ErrorIs(t, parsedErr, downlink.ErrUnavailable)
+			require.Error(t, verifyDiscoveryResult(spec, downlink.Report{}, parsedErr, observedBroadcastCall{
+				calls:   1,
+				err:     unavailErr,
+				trailer: badTrailer,
+			}))
+		}
+	}
 
 	// Batch 5 (business failure: [queued, unknown] with non-ErrUnavailable error)
-	partialErr := errors.New("partial failure")
-	require.NoError(t, verifyDiscoveryResult(batches[4], downlink.Report{Results: []downlink.Status{downlink.StatusQueued, downlink.StatusUnknown}}, partialErr))
-	require.Error(t, verifyDiscoveryResult(batches[4], downlink.Report{Results: []downlink.Status{downlink.StatusQueued, downlink.StatusUnknown}}, nil))
-	require.Error(t, verifyDiscoveryResult(batches[4], downlink.Report{Results: []downlink.Status{downlink.StatusQueued, downlink.StatusUnknown}}, downlink.ErrUnavailable))
-	require.Error(t, verifyDiscoveryResult(batches[4], downlink.Report{Results: []downlink.Status{downlink.StatusUnknown, downlink.StatusQueued}}, partialErr))
-	require.Error(t, verifyDiscoveryResult(batches[4], downlink.Report{Results: []downlink.Status{downlink.StatusQueued, downlink.StatusQueued}}, partialErr))
+	require.NoError(t, verifyDiscoveryResult(batches[4], downlink.Report{Results: []downlink.Status{downlink.StatusQueued, downlink.StatusUnknown}}, partialErr, partialObs))
+	require.Error(t, verifyDiscoveryResult(batches[4], downlink.Report{Results: []downlink.Status{downlink.StatusQueued, downlink.StatusUnknown}}, nil, okObs))
+	require.Error(t, verifyDiscoveryResult(batches[4], downlink.Report{Results: []downlink.Status{downlink.StatusQueued, downlink.StatusUnknown}}, partialErr, okObs))
+	require.Error(t, verifyDiscoveryResult(batches[4], downlink.Report{Results: []downlink.Status{downlink.StatusQueued, downlink.StatusUnknown}}, downlink.ErrUnavailable, partialObs))
+	require.Error(t, verifyDiscoveryResult(batches[4], downlink.Report{Results: []downlink.Status{downlink.StatusUnknown, downlink.StatusQueued}}, partialErr, partialObs))
+	require.Error(t, verifyDiscoveryResult(batches[4], downlink.Report{Results: []downlink.Status{downlink.StatusQueued, downlink.StatusQueued}}, partialErr, partialObs))
+}
+
+type stubBroadcastClientConn struct {
+	calls   int
+	err     error
+	trailer metadata.MD
+}
+
+func (s *stubBroadcastClientConn) Invoke(_ context.Context, _ string, _, _ any, opts ...grpc.CallOption) error {
+	s.calls++
+	for _, opt := range opts {
+		if t, ok := opt.(grpc.TrailerCallOption); ok && t.TrailerAddr != nil {
+			*t.TrailerAddr = s.trailer.Copy()
+		}
+	}
+	return s.err
+}
+
+func (*stubBroadcastClientConn) NewStream(context.Context, *grpc.StreamDesc, string, ...grpc.CallOption) (grpc.ClientStream, error) {
+	return nil, errors.New("unexpected stream call")
+}
+
+func TestObservingClientConnPassiveObservation(t *testing.T) {
+	t.Parallel()
+	cat, err := newDemoDiscoveryCatalog([3]string{"127.0.0.1:9101", "127.0.0.1:9102", "127.0.0.1:9103"})
+	require.NoError(t, err)
+	batches := discoveryBatches(cat)
+	batch4 := batches[3]
+
+	// 1. Exact discovery failure: codes.Unavailable + no gates/results trailer passes Batch 4.
+	unavailErr := status.Error(codes.Unavailable, "gate discovery unavailable")
+	stub := &stubBroadcastClientConn{err: unavailErr}
+	observer := &observingClientConn{base: stub}
+	var callerTrailer metadata.MD
+	rpcErr := observer.Invoke(t.Context(), "/broadcaster.service.push.v1.PushService/Broadcast", nil, nil, grpc.Trailer(&callerTrailer))
+	require.Equal(t, unavailErr, rpcErr)
+	require.Equal(t, 1, stub.calls)
+	report, parsedErr := downlink.ParseReport(callerTrailer, rpcErr)
+	require.NoError(t, verifyDiscoveryResult(batch4, report, parsedErr, observer.snapshot()))
+
+	// 2. Non-Unavailable service error still maps to ErrUnavailable in ParseReport, but observer rejects it.
+	observer.reset()
+	stub.err = status.Error(codes.Internal, "downstream panic")
+	stub.trailer = nil
+	callerTrailer = nil
+	rpcErr = observer.Invoke(t.Context(), "/broadcaster.service.push.v1.PushService/Broadcast", nil, nil, grpc.Trailer(&callerTrailer))
+	report, parsedErr = downlink.ParseReport(callerTrailer, rpcErr)
+	require.ErrorIs(t, parsedErr, downlink.ErrUnavailable)
+	require.Error(t, verifyDiscoveryResult(batch4, report, parsedErr, observer.snapshot()))
+
+	// 3. Corrupt report trailer with codes.Unavailable still maps to ErrUnavailable, but observer rejects it.
+	observer.reset()
+	stub.err = unavailErr
+	stub.trailer = metadata.Pairs(downlink.TrailerGates, "bad", downlink.TrailerResults, "bad")
+	callerTrailer = nil
+	rpcErr = observer.Invoke(t.Context(), "/broadcaster.service.push.v1.PushService/Broadcast", nil, nil, grpc.Trailer(&callerTrailer))
+	report, parsedErr = downlink.ParseReport(callerTrailer, rpcErr)
+	require.ErrorIs(t, parsedErr, downlink.ErrUnavailable)
+	require.Error(t, verifyDiscoveryResult(batch4, report, parsedErr, observer.snapshot()))
+
+	// 4. Raw OK with malformed/missing trailer maps to ErrUnavailable, but observer rejects it.
+	observer.reset()
+	stub.err = nil
+	stub.trailer = metadata.Pairs(downlink.TrailerGates, "2", downlink.TrailerResults, "queued")
+	callerTrailer = nil
+	rpcErr = observer.Invoke(t.Context(), "/broadcaster.service.push.v1.PushService/Broadcast", nil, nil, grpc.Trailer(&callerTrailer))
+	report, parsedErr = downlink.ParseReport(callerTrailer, rpcErr)
+	require.ErrorIs(t, parsedErr, downlink.ErrUnavailable)
+	require.Error(t, verifyDiscoveryResult(batch4, report, parsedErr, observer.snapshot()))
+
+	// 5. Fallback trailer capture works when caller omits grpc.Trailer option, and snapshot is isolated from mutation.
+	observer.reset()
+	stub.err = unavailErr
+	stub.trailer = metadata.Pairs(downlink.TrailerResults, "corrupt")
+	rpcErr = observer.Invoke(t.Context(), "/broadcaster.service.push.v1.PushService/Broadcast", nil, nil)
+	require.Equal(t, unavailErr, rpcErr)
+	snap := observer.snapshot()
+	require.Equal(t, []string{"corrupt"}, snap.trailer.Get(downlink.TrailerResults))
+	snap.trailer.Set(downlink.TrailerResults, "mutated")
+	require.Equal(t, []string{"corrupt"}, observer.snapshot().trailer.Get(downlink.TrailerResults))
+	require.Equal(t, 5, stub.calls)
 }
 
 func TestBroadcastDemoDownlinkDiscovery(t *testing.T) {
@@ -480,16 +618,13 @@ func TestDiscoveryDispatcherSevenBatchesInMemory(t *testing.T) {
 		}}
 		report, rpcErr := uc.BroadcastWithReport(ctx, downlinkColor, discoverySIDInt, bodies)
 		require.Equal(t, prevCalls+1, src.callCount(), "batch %d", batch.round)
-		if batch.expectUnavail {
-			require.Error(t, rpcErr, "batch %d", batch.round)
-			require.Empty(t, report.Results, "batch %d", batch.round)
-			// Verify ParseReport maps missing trailer + rpcErr to downlink.ErrUnavailable.
-			_, parsedErr := downlink.ParseReport(nil, rpcErr)
-			require.ErrorIs(t, parsedErr, downlink.ErrUnavailable, "batch %d", batch.round)
-			continue
+		var trailer metadata.MD
+		if len(report.Results) > 0 {
+			trailer = report.Trailer()
 		}
-		parsedReport, parsedErr := downlink.ParseReport(report.Trailer(), rpcErr)
-		require.NoError(t, verifyDiscoveryResult(batch, parsedReport, parsedErr), "batch %d", batch.round)
+		parsedReport, parsedErr := downlink.ParseReport(trailer, rpcErr)
+		obs := observedBroadcastCall{calls: 1, err: rpcErr, trailer: trailer}
+		require.NoError(t, verifyDiscoveryResult(batch, parsedReport, parsedErr, obs), "batch %d", batch.round)
 	}
 
 	require.Equal(t, []string{"发现1", "发现2", "发现5", "发现7"}, fakeA.messages())

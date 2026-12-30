@@ -32,6 +32,9 @@ import (
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	grpcmd "google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -408,21 +411,77 @@ func discoveryBatches(cat demoDiscoveryCatalog) []discoveryBatchSpec {
 	}
 }
 
-func verifyDiscoveryResult(spec discoveryBatchSpec, report downlink.Report, rpcErr error) error {
+type observedBroadcastCall struct {
+	calls   int
+	err     error
+	trailer grpcmd.MD
+}
+
+type observingClientConn struct {
+	base grpc.ClientConnInterface
+
+	mu   sync.Mutex
+	last observedBroadcastCall
+}
+
+func (o *observingClientConn) reset() {
+	o.mu.Lock()
+	o.last = observedBroadcastCall{}
+	o.mu.Unlock()
+}
+
+func (o *observingClientConn) snapshot() observedBroadcastCall {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return observedBroadcastCall{
+		calls:   o.last.calls,
+		err:     o.last.err,
+		trailer: o.last.trailer.Copy(),
+	}
+}
+
+func (o *observingClientConn) Invoke(ctx context.Context, method string, args, reply any, opts ...grpc.CallOption) error {
+	var existingTrailer *grpcmd.MD
+	for _, opt := range opts {
+		if t, ok := opt.(grpc.TrailerCallOption); ok && t.TrailerAddr != nil {
+			existingTrailer = t.TrailerAddr
+		}
+	}
+	var captured grpcmd.MD
+	callOpts := opts
+	if existingTrailer == nil {
+		callOpts = make([]grpc.CallOption, 0, len(opts)+1)
+		callOpts = append(callOpts, opts...)
+		callOpts = append(callOpts, grpc.Trailer(&captured))
+	}
+	err := o.base.Invoke(ctx, method, args, reply, callOpts...)
+	if existingTrailer != nil {
+		captured = existingTrailer.Copy()
+	} else {
+		captured = captured.Copy()
+	}
+	o.mu.Lock()
+	o.last.calls++
+	o.last.err = err
+	o.last.trailer = captured
+	o.mu.Unlock()
+	return err
+}
+
+func (o *observingClientConn) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+	return o.base.NewStream(ctx, desc, method, opts...)
+}
+
+func verifyDiscoveryResult(spec discoveryBatchSpec, report downlink.Report, rpcErr error, obs observedBroadcastCall) error {
+	if obs.calls != 1 {
+		return fmt.Errorf("第 %d 批预期发起 1 次广播 RPC，实际 %d 次", spec.round, obs.calls)
+	}
+	if spec.expectUnavail {
+		return verifyDiscoveryUnavailable(spec.round, report, rpcErr, obs)
+	}
 	switch {
-	case spec.expectUnavail:
-		if rpcErr == nil {
-			return fmt.Errorf("第 %d 批预期发现不可用错误，实际成功，结果 %v", spec.round, report.Results)
-		}
-		if !errors.Is(rpcErr, downlink.ErrUnavailable) {
-			return fmt.Errorf("第 %d 批预期 ErrUnavailable，实际错误：%w", spec.round, rpcErr)
-		}
-		if len(report.Results) != 0 {
-			return fmt.Errorf("第 %d 批预期无有效每网关回执，实际 %v", spec.round, report.Results)
-		}
-		return nil
 	case spec.expectErr:
-		if rpcErr == nil {
+		if rpcErr == nil || obs.err == nil {
 			return fmt.Errorf("第 %d 批预期部分失败错误，实际成功，结果 %v", spec.round, report.Results)
 		}
 		if errors.Is(rpcErr, downlink.ErrUnavailable) {
@@ -430,9 +489,34 @@ func verifyDiscoveryResult(spec discoveryBatchSpec, report downlink.Report, rpcE
 		}
 	case rpcErr != nil:
 		return fmt.Errorf("第 %d 批动态发现广播失败（结果 %v）：%w", spec.round, report.Results, rpcErr)
+	case obs.err != nil:
+		return fmt.Errorf("第 %d 批原始广播 RPC 失败：%w", spec.round, obs.err)
 	}
 	if !slices.Equal(report.Results, spec.want) {
 		return fmt.Errorf("第 %d 批每网关回执不符：实际 %v，预期 %v", spec.round, report.Results, spec.want)
+	}
+	return nil
+}
+
+func verifyDiscoveryUnavailable(round int, report downlink.Report, rpcErr error, obs observedBroadcastCall) error {
+	if rpcErr == nil {
+		return fmt.Errorf("第 %d 批预期发现不可用错误，实际成功，结果 %v", round, report.Results)
+	}
+	if !errors.Is(rpcErr, downlink.ErrUnavailable) {
+		return fmt.Errorf("第 %d 批预期 ErrUnavailable，实际错误：%w", round, rpcErr)
+	}
+	if len(report.Results) != 0 {
+		return fmt.Errorf("第 %d 批预期无有效每网关回执，实际 %v", round, report.Results)
+	}
+	if obs.err == nil {
+		return fmt.Errorf("第 %d 批原始广播 RPC 预期 %s，实际返回成功", round, codes.Unavailable)
+	}
+	if code := status.Code(obs.err); code != codes.Unavailable {
+		return fmt.Errorf("第 %d 批原始广播 RPC 状态码为 %s，预期 %s：%w", round, code, codes.Unavailable, obs.err)
+	}
+	if len(obs.trailer.Get(downlink.TrailerGates)) != 0 || len(obs.trailer.Get(downlink.TrailerResults)) != 0 {
+		return fmt.Errorf("第 %d 批预期无 gates/results trailer，实际 gates=%v results=%v",
+			round, obs.trailer.Get(downlink.TrailerGates), obs.trailer.Get(downlink.TrailerResults))
 	}
 	return nil
 }
@@ -514,11 +598,14 @@ func executeDownlinkDiscovery(ctx context.Context, addrs [3]string) (err error) 
 	if err != nil {
 		return err
 	}
+	rawCC := conn.ClientConnInterface
 	defer func() {
-		if cc, ok := conn.ClientConnInterface.(*grpc.ClientConn); ok {
+		if cc, ok := rawCC.(*grpc.ClientConn); ok {
 			err = errors.Join(err, cc.Close())
 		}
 	}()
+	observer := &observingClientConn{base: rawCC}
+	conn.ClientConnInterface = observer
 
 	pubClient := broadcasterclient.NewPublisher(conn)
 	callCtx := xcontext.AppendToServerContext(runCtx, xcontext.CtxColor, downlinkColor, xcontext.CtxSID, downlinkSID)
@@ -535,6 +622,7 @@ func executeDownlinkDiscovery(ctx context.Context, addrs [3]string) (err error) 
 		if err := refreshAdmission(); err != nil {
 			return err
 		}
+		observer.reset()
 		prevCalls := src.callCount()
 		bodies := []*push.PushBody{{
 			Mod:         downlink.AnnouncementMod,
@@ -544,7 +632,7 @@ func executeDownlinkDiscovery(ctx context.Context, addrs [3]string) (err error) 
 			Data:        []byte(batch.text),
 		}}
 		report, rpcErr := pubClient.BroadcastWithReport(callCtx, bodies)
-		if err := verifyDiscoveryResult(batch, report, rpcErr); err != nil {
+		if err := verifyDiscoveryResult(batch, report, rpcErr, observer.snapshot()); err != nil {
 			return err
 		}
 		if got := src.callCount(); got != prevCalls+1 {

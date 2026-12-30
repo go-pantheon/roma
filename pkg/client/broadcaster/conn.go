@@ -4,11 +4,14 @@ import (
 	"context"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/go-kratos/kratos/contrib/otel/v3/tracing"
+	"github.com/go-kratos/kratos/v3/middleware"
 	"github.com/go-kratos/kratos/v3/middleware/metadata"
 	"github.com/go-kratos/kratos/v3/registry"
 	"github.com/go-kratos/kratos/v3/selector"
+	"github.com/go-kratos/kratos/v3/transport"
 	kgrpc "github.com/go-kratos/kratos/v3/transport/grpc"
 	"github.com/go-pantheon/fabrica-kit/metrics"
 	"github.com/go-pantheon/fabrica-kit/profile"
@@ -16,6 +19,7 @@ import (
 	"github.com/go-pantheon/fabrica-kit/router/routetable"
 	"github.com/go-pantheon/fabrica-kit/router/routetable/redis"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
+	v1 "github.com/go-pantheon/roma/gen/api/server/broadcaster/service/push/v1"
 	"github.com/go-pantheon/roma/pkg/broadcastlog"
 	"github.com/go-pantheon/roma/pkg/startup"
 	goredis "github.com/redis/go-redis/v9"
@@ -28,7 +32,31 @@ const (
 	gateServiceName      = "janus.gate.interface"
 	MetadataSIDKey       = "pantheon.sid"
 	BroadcasterSIDHeader = "pantheon-broadcaster-sid"
+
+	DefaultRPCTimeout       = 2 * time.Second
+	DefaultBroadcastTimeout = 6 * time.Second
 )
+
+func defaultMethodTimeout(operation string) time.Duration {
+	if operation == v1.PushService_Broadcast_FullMethodName {
+		return DefaultBroadcastTimeout
+	}
+	return DefaultRPCTimeout
+}
+
+func methodTimeoutMiddleware() middleware.Middleware {
+	return func(handler middleware.Handler) middleware.Handler {
+		return func(ctx context.Context, req any) (any, error) {
+			var operation string
+			if tr, ok := transport.FromClientContext(ctx); ok && tr != nil {
+				operation = tr.Operation()
+			}
+			callCtx, cancel := context.WithTimeout(ctx, defaultMethodTimeout(operation))
+			defer cancel()
+			return handler(callCtx, req)
+		}
+	}
+}
 
 type Conn struct {
 	*conn.Conn
@@ -113,8 +141,10 @@ func NewConnWithMode(logger *slog.Logger, _ *GateRouteTable, r registry.Discover
 		kgrpc.WithDiscovery(r),
 		kgrpc.WithSubset(0),
 		kgrpc.WithNodeFilter(newNodeFilter(multiSID)),
+		kgrpc.WithTimeout(DefaultBroadcastTimeout),
 		kgrpc.WithOptions(grpc.WithDisableRetry()),
 		kgrpc.WithMiddleware(
+			methodTimeoutMiddleware(),
 			broadcastlog.Recovery(logger, "client", "grpc"),
 			metadata.Client(),
 			tracing.Client(),

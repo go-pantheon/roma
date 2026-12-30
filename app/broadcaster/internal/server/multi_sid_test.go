@@ -309,8 +309,9 @@ func startCapturingJanusGate(t *testing.T, pushed bool, trailer metadata.MD) (st
 
 const broadcasterReadyProbeMethod = "/pantheon.broadcaster.internal.ReadinessProbe/Ping"
 
-func waitBroadcasterPickerReady(t *testing.T, conn *broadcasterclient.Conn, color string, sid int64, multiSID bool) {
+func waitBroadcasterPickerReady(t *testing.T, conn *broadcasterclient.Conn, sid int64, multiSID bool) {
 	t.Helper()
+	const color = "blue"
 	deadlineCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -368,8 +369,8 @@ func TestMultiSIDBroadcasterRoutingAndIsolation(t *testing.T) {
 	conn, err := broadcasterclient.NewConnWithMode(slog.New(slog.DiscardHandler), nil, disc, true)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, conn.ClientConnInterface.(*grpc.ClientConn).Close()) })
-	waitBroadcasterPickerReady(t, conn, "blue", 1, true)
-	waitBroadcasterPickerReady(t, conn, "blue", 7, true)
+	waitBroadcasterPickerReady(t, conn, 1, true)
+	waitBroadcasterPickerReady(t, conn, 7, true)
 	pub := broadcasterclient.NewPublisher(conn)
 
 	baseCtx := xcontext.AppendToServerContext(ctx, xcontext.CtxColor, "blue", xcontext.CtxSID, "42")
@@ -423,7 +424,7 @@ func TestMultiSIDBroadcasterRoutingAndIsolation(t *testing.T) {
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, wrongOnlyConn.ClientConnInterface.(*grpc.ClientConn).Close()) })
-	waitBroadcasterPickerReady(t, wrongOnlyConn, "blue", 7, true)
+	waitBroadcasterPickerReady(t, wrongOnlyConn, 7, true)
 	require.Error(t, broadcasterclient.NewPublisher(wrongOnlyConn).Push(broadcasterclient.WithTargetSID(baseCtx, 1), 17, bodies))
 	require.Len(t, hook.snapshotPublished(), 5)
 	require.Empty(t, bSingle.grpcBuf.String())

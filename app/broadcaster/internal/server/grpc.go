@@ -3,6 +3,7 @@ package server
 import (
 	"log/slog"
 	"math"
+	"time"
 
 	"github.com/go-kratos/kratos/contrib/otel/v3/tracing"
 	"github.com/go-kratos/kratos/v3/middleware"
@@ -17,6 +18,8 @@ import (
 	"github.com/go-pantheon/roma/pkg/broadcastlog"
 	grpcgo "google.golang.org/grpc"
 )
+
+const defaultGRPCTimeout = 5 * time.Second
 
 func NewGRPCServer(c *conf.Server, logger *slog.Logger, svc *service.BroadcasterService, gate *admission.Gate, callers *Callers) *grpc.Server {
 	return NewGRPCServerWithScope(c, logger, svc, gate, callers, core.SingleServerScope())
@@ -48,9 +51,11 @@ func NewGRPCServerWithScope(c *conf.Server, logger *slog.Logger, svc *service.Br
 		opts = append(opts, grpc.Address(c.Grpc.Addr))
 	}
 
+	timeout := defaultGRPCTimeout
 	if c.Grpc.Timeout != nil {
-		opts = append(opts, grpc.Timeout(c.Grpc.Timeout.AsDuration()))
+		timeout = c.Grpc.Timeout.AsDuration()
 	}
+	opts = append(opts, grpc.Timeout(timeout))
 
 	opts = append(opts, grpc.Options(
 		grpcgo.InitialConnWindowSize(1<<30),

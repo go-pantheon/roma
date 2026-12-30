@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
-	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -31,7 +30,7 @@ const (
 	gateServiceName         = "janus.gate.interface"
 	gateDiscoveryPrefix     = "/microservices/" + gateServiceName + "/"
 	gateBootMetadataKey     = "pantheon.boot"
-	defaultDiscoveryTimeout = 2 * time.Second
+	defaultDiscoveryTimeout = 1 * time.Second
 )
 
 var (
@@ -525,7 +524,7 @@ func validateGateEndpoints(endpoints []string) (string, error) {
 		ports  = make(map[uint16]struct{}, 6)
 	)
 	for _, raw := range endpoints {
-		ap, scheme, path, err := parseGateEndpointURL(raw)
+		ap, scheme, err := parseGateEndpointURL(raw)
 		if err != nil {
 			return "", err
 		}
@@ -538,7 +537,7 @@ func validateGateEndpoints(endpoints []string) (string, error) {
 			return "", errors.New("duplicate gate endpoint port")
 		}
 		ports[ap.Port()] = struct{}{}
-		if err := classifyGateEndpoint(scheme, path, ap, &counts); err != nil {
+		if err := classifyGateEndpoint(scheme, ap, &counts); err != nil {
 			return "", err
 		}
 	}
@@ -548,36 +547,21 @@ func validateGateEndpoints(endpoints []string) (string, error) {
 	return counts.grpcAddr, nil
 }
 
-func classifyGateEndpoint(scheme, path string, ap netip.AddrPort, counts *gateEndpointCounts) error {
+func classifyGateEndpoint(scheme string, ap netip.AddrPort, counts *gateEndpointCounts) error {
 	switch scheme {
 	case "http":
-		if path != "" {
-			return errors.New("http endpoint must not have path")
-		}
 		counts.httpCnt++
 	case "grpc":
-		if path != "" {
-			return errors.New("grpc endpoint must not have path")
-		}
 		if _, err := downlink.ParseGates(ap.String()); err != nil {
 			return err
 		}
 		counts.grpcAddr = ap.String()
 		counts.grpcCnt++
 	case "tcp":
-		if path != "" {
-			return errors.New("tcp endpoint must not have path")
-		}
 		counts.tcpCnt++
 	case "ws":
-		if path != "/ws" {
-			return errors.New("ws endpoint must use /ws path")
-		}
 		counts.wsCnt++
 	case "kcp":
-		if path != "" {
-			return errors.New("kcp endpoint must not have path")
-		}
 		counts.kcpCnt++
 	default:
 		return errors.New("unsupported gate endpoint scheme")
@@ -585,21 +569,37 @@ func classifyGateEndpoint(scheme, path string, ap netip.AddrPort, counts *gateEn
 	return nil
 }
 
-func parseGateEndpointURL(raw string) (netip.AddrPort, string, string, error) {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return netip.AddrPort{}, "", "", errors.New("malformed gate endpoint url")
+func parseGateEndpointURL(raw string) (netip.AddrPort, string, error) {
+	scheme, rest, ok := strings.Cut(raw, "://")
+	if !ok {
+		return netip.AddrPort{}, "", errors.New("malformed gate endpoint url")
 	}
-	if u.String() != raw {
-		return netip.AddrPort{}, "", "", errors.New("non-canonical gate endpoint url")
+	hostPort := rest
+	switch scheme {
+	case "http", "grpc", "tcp", "kcp":
+	case "ws":
+		var hasWS bool
+		hostPort, hasWS = strings.CutSuffix(rest, "/ws")
+		if !hasWS {
+			return netip.AddrPort{}, "", errors.New("ws endpoint must use /ws path")
+		}
+	default:
+		return netip.AddrPort{}, "", errors.New("unsupported gate endpoint scheme")
 	}
-	ap, err := netip.ParseAddrPort(u.Host)
-	if err != nil || ap.String() != u.Host || ap.Port() == 0 {
-		return netip.AddrPort{}, "", "", errors.New("invalid gate endpoint host port")
+	ap, err := netip.ParseAddrPort(hostPort)
+	if err != nil || ap.String() != hostPort || ap.Port() == 0 {
+		return netip.AddrPort{}, "", errors.New("invalid gate endpoint host port")
 	}
 	addr := ap.Addr()
 	if !addr.Is4() || addr.Zone() != "" || (!addr.IsGlobalUnicast() && !addr.IsLoopback()) {
-		return netip.AddrPort{}, "", "", errors.New("invalid gate endpoint ipv4 address")
+		return netip.AddrPort{}, "", errors.New("invalid gate endpoint ipv4 address")
 	}
-	return ap, u.Scheme, u.Path, nil
+	wantRaw := scheme + "://" + ap.String()
+	if scheme == "ws" {
+		wantRaw += "/ws"
+	}
+	if raw != wantRaw {
+		return netip.AddrPort{}, "", errors.New("non-canonical gate endpoint url")
+	}
+	return ap, scheme, nil
 }
