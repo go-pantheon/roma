@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -326,6 +327,23 @@ func TestMercuryCLISubprocessNegativeCases(t *testing.T) {
 	}
 }
 
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *safeBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *safeBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 //nolint:paralleltest // mutates process env, gamedata, core, security, and default log globals.
 func TestMercuryRunCLIPositiveSyntheticSecretsEnvPriorityAndLogRestore(t *testing.T) {
 	validCatalog, err := filepath.Abs("../../gen/gamedata/json")
@@ -346,13 +364,14 @@ func TestMercuryRunCLIPositiveSyntheticSecretsEnvPriorityAndLogRestore(t *testin
 		validMercuryYAML(aesKey, string(cliPriPEM), string(svrCert.CertPEM), math.MaxInt64, 1, 0, "5s", "1s"),
 	)
 
-	var slogBuf, stdBuf bytes.Buffer
+	slogBuf := &safeBuffer{}
+	stdBuf := &safeBuffer{}
 	prevSlog := slog.Default()
 	prevOut := log.Writer()
 	prevFlags := log.Flags()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&slogBuf, nil)))
+	slog.SetDefault(slog.New(slog.NewTextHandler(slogBuf, nil)))
 	log.SetFlags(log.LUTC)
-	log.SetOutput(&stdBuf)
+	log.SetOutput(stdBuf)
 	t.Cleanup(func() {
 		slog.SetDefault(prevSlog)
 		log.SetFlags(prevFlags)
@@ -369,7 +388,7 @@ func TestMercuryRunCLIPositiveSyntheticSecretsEnvPriorityAndLogRestore(t *testin
 	require.True(t, ok)
 	require.Equal(t, startup.StageCatalogLoad, stage)
 	require.Equal(t, log.LUTC, log.Flags())
-	require.Equal(t, &stdBuf, log.Writer())
+	require.Same(t, stdBuf, log.Writer())
 	slog.Info("mercury-log-restored")
 	log.Print("mercury-std-restored")
 	require.Contains(t, slogBuf.String(), "mercury-log-restored")

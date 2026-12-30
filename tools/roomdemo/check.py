@@ -82,8 +82,9 @@ _STARTUP_TARGETS = (
     "mercury",
 )
 _PROGRESSION_WARNING_LINE_RE = re.compile(
-    r"^升级材料上限不足 hero=[1-9][0-9]* from=(?:0|[1-9][0-9]*) to=[1-9][0-9]* "
-    r"item=[1-9][0-9]* need=[1-9][0-9]* max=(?:0|[1-9][0-9]*)$"
+    r"^升级材料上限不足 hero=(?P<hero>[1-9][0-9]*) from=(?P<from>0|[1-9][0-9]*) "
+    r"to=(?P<to>[1-9][0-9]*) item=(?P<item>[1-9][0-9]*) "
+    r"need=(?P<need>[1-9][0-9]*) max=(?P<max>0|[1-9][0-9]*)$"
 )
 _PROGRESSION_SUMMARY_RE = re.compile(r"^PROGRESSION WARNINGS (0|[1-9][0-9]*)$")
 
@@ -539,9 +540,28 @@ def verify_player_progression_output(stdout, stderr, returncode):
     warning_lines = lines[:-1]
     if len(warning_lines) != count:
         raise CheckFailure("player_progression", "warning line count mismatch")
+    prev_key = None
     for line in warning_lines:
-        if _PROGRESSION_WARNING_LINE_RE.fullmatch(line) is None:
+        match = _PROGRESSION_WARNING_LINE_RE.fullmatch(line)
+        if match is None:
             raise CheckFailure("player_progression", "malformed progression warning line")
+        hero = int(match.group("hero"))
+        from_lvl = int(match.group("from"))
+        to_lvl = int(match.group("to"))
+        item = int(match.group("item"))
+        need = int(match.group("need"))
+        max_val = int(match.group("max"))
+        if from_lvl + 1 != to_lvl:
+            raise CheckFailure("player_progression", "invalid progression level transition")
+        if need <= max_val:
+            raise CheckFailure("player_progression", "progression warning must have need > max")
+        key = (hero, to_lvl, item)
+        if prev_key is not None:
+            if key == prev_key:
+                raise CheckFailure("player_progression", "duplicate progression warning key")
+            if key < prev_key:
+                raise CheckFailure("player_progression", "progression warnings out of order")
+        prev_key = key
 
 
 def verify_player_progression(player_bin, invoke):

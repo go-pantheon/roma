@@ -1050,6 +1050,15 @@ class VerifyPlayerProgressionTests(unittest.TestCase):
             "PROGRESSION WARNINGS 2\n"
         )
         check.verify_player_progression_output(nonzero, "", 0)
+        numeric_order = (
+            "升级材料上限不足 hero=1 from=1 to=2 item=2 need=20 max=19\n"
+            "升级材料上限不足 hero=1 from=1 to=2 item=10 need=25 max=19\n"
+            "升级材料上限不足 hero=1 from=9 to=10 item=3 need=30 max=19\n"
+            "升级材料上限不足 hero=2 from=1 to=2 item=3 need=40 max=19\n"
+            "升级材料上限不足 hero=10 from=0 to=1 item=1 need=1 max=0\n"
+            "PROGRESSION WARNINGS 5\n"
+        )
+        check.verify_player_progression_output(numeric_order, "", 0)
 
     def test_rejects_bad_progression_output_and_extra_args(self):
         bad_cases = (
@@ -1064,10 +1073,113 @@ class VerifyPlayerProgressionTests(unittest.TestCase):
             ("trailing_line", "PROGRESSION WARNINGS 0\nextra\n", "", 0),
             ("crlf", "PROGRESSION WARNINGS 0\r\n", "", 0),
             ("missing_newline", "PROGRESSION WARNINGS 0", "", 0),
+            (
+                "duplicate_line",
+                "升级材料上限不足 hero=1 from=1 to=2 item=3 need=20 max=19\n"
+                "升级材料上限不足 hero=1 from=1 to=2 item=3 need=20 max=19\n"
+                "PROGRESSION WARNINGS 2\n",
+                "",
+                0,
+            ),
+            (
+                "duplicate_key_diff_amounts",
+                "升级材料上限不足 hero=1 from=1 to=2 item=3 need=20 max=19\n"
+                "升级材料上限不足 hero=1 from=1 to=2 item=3 need=25 max=19\n"
+                "PROGRESSION WARNINGS 2\n",
+                "",
+                0,
+            ),
+            (
+                "out_of_order_hero",
+                "升级材料上限不足 hero=2 from=1 to=2 item=3 need=20 max=19\n"
+                "升级材料上限不足 hero=1 from=1 to=2 item=3 need=20 max=19\n"
+                "PROGRESSION WARNINGS 2\n",
+                "",
+                0,
+            ),
+            (
+                "out_of_order_hero_numeric",
+                "升级材料上限不足 hero=10 from=1 to=2 item=3 need=20 max=19\n"
+                "升级材料上限不足 hero=2 from=1 to=2 item=3 need=20 max=19\n"
+                "PROGRESSION WARNINGS 2\n",
+                "",
+                0,
+            ),
+            (
+                "out_of_order_to",
+                "升级材料上限不足 hero=1 from=2 to=3 item=3 need=20 max=19\n"
+                "升级材料上限不足 hero=1 from=1 to=2 item=3 need=20 max=19\n"
+                "PROGRESSION WARNINGS 2\n",
+                "",
+                0,
+            ),
+            (
+                "out_of_order_to_numeric",
+                "升级材料上限不足 hero=1 from=9 to=10 item=3 need=20 max=19\n"
+                "升级材料上限不足 hero=1 from=1 to=2 item=3 need=20 max=19\n"
+                "PROGRESSION WARNINGS 2\n",
+                "",
+                0,
+            ),
+            (
+                "out_of_order_item",
+                "升级材料上限不足 hero=1 from=1 to=2 item=4 need=20 max=19\n"
+                "升级材料上限不足 hero=1 from=1 to=2 item=3 need=20 max=19\n"
+                "PROGRESSION WARNINGS 2\n",
+                "",
+                0,
+            ),
+            (
+                "out_of_order_item_numeric",
+                "升级材料上限不足 hero=1 from=1 to=2 item=10 need=20 max=19\n"
+                "升级材料上限不足 hero=1 from=1 to=2 item=2 need=20 max=19\n"
+                "PROGRESSION WARNINGS 2\n",
+                "",
+                0,
+            ),
+            (
+                "non_adjacent_skip",
+                "升级材料上限不足 hero=1 from=1 to=3 item=3 need=20 max=19\n"
+                "PROGRESSION WARNINGS 1\n",
+                "",
+                0,
+            ),
+            (
+                "non_adjacent_same",
+                "升级材料上限不足 hero=1 from=2 to=2 item=3 need=20 max=19\n"
+                "PROGRESSION WARNINGS 1\n",
+                "",
+                0,
+            ),
+            (
+                "non_adjacent_reverse",
+                "升级材料上限不足 hero=1 from=3 to=2 item=3 need=20 max=19\n"
+                "PROGRESSION WARNINGS 1\n",
+                "",
+                0,
+            ),
+            (
+                "need_equals_max",
+                "升级材料上限不足 hero=1 from=1 to=2 item=3 need=19 max=19\n"
+                "PROGRESSION WARNINGS 1\n",
+                "",
+                0,
+            ),
+            (
+                "need_less_than_max",
+                "升级材料上限不足 hero=1 from=1 to=2 item=3 need=18 max=19\n"
+                "PROGRESSION WARNINGS 1\n",
+                "",
+                0,
+            ),
         )
         for name, out, err, code in bad_cases:
-            with self.subTest(case=name), self.assertRaises(check.CheckFailure):
-                check.verify_player_progression_output(out, err, code)
+            with self.subTest(case=name):
+                with self.assertRaises(check.CheckFailure) as ctx:
+                    check.verify_player_progression_output(out, err, code)
+                msg = str(ctx.exception)
+                self.assertNotIn("升级材料上限不足", msg)
+                self.assertNotIn("unexpected", msg)
 
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "roma-player"
