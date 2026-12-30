@@ -35,6 +35,7 @@ def _write_stub_binary(
     name: str,
     *,
     leak: str = "",
+    extra_stdout: str = "",
     exit_zero: bool = False,
     gamedata_symbol=None,
     help_includes_gamedata: bool = True,
@@ -130,6 +131,8 @@ else:
         stage = "config_required"
 if {exit_zero!r}:
     sys.exit(0)
+if {extra_stdout!r}:
+    sys.stdout.write({extra_stdout!r})
 sys.stderr.write(f"{name} startup failed stage={{stage}}{leak}\\n")
 sys.exit(1)
 """
@@ -203,14 +206,39 @@ class StartupCheckTests(unittest.TestCase):
                 startup_check.check_directory(root, targets=("room",))
 
     def test_rejects_mercury_leaks_help_and_wrong_stage_order(self):
+        # Unlisted arbitrary path suffix after valid stage=... must be rejected,
+        # and the raised diagnostic must not echo the binary's tested output.
+        arbitrary_suffix = " /var/private/unlisted-arbitrary-path"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "startup"
+            root.mkdir()
+            _write_minimal_catalog(base / "catalog")
+            _write_stub_binary(root, "mercury", leak=arbitrary_suffix)
+            with self.assertRaisesRegex(RuntimeError, "did not match exact fixed line") as ctx:
+                startup_check.check_directory(root, targets=("mercury",))
+            self.assertNotIn("unlisted-arbitrary-path", str(ctx.exception))
+            self.assertNotIn("/var/private", str(ctx.exception))
+
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             root = base / "startup"
             root.mkdir()
             _write_minimal_catalog(base / "catalog")
             _write_stub_binary(root, "mercury", leak=" R64-MERCURY-AES-SECRET")
-            with self.assertRaisesRegex(RuntimeError, "leaked forbidden token"):
+            with self.assertRaisesRegex(RuntimeError, "did not match exact fixed line") as ctx:
                 startup_check.check_directory(root, targets=("mercury",))
+            self.assertNotIn("R64-MERCURY-AES-SECRET", str(ctx.exception))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "startup"
+            root.mkdir()
+            _write_minimal_catalog(base / "catalog")
+            _write_stub_binary(root, "mercury", extra_stdout="RAW-STDOUT-PAYLOAD\n")
+            with self.assertRaisesRegex(RuntimeError, "wrote unexpected stdout") as ctx:
+                startup_check.check_directory(root, targets=("mercury",))
+            self.assertNotIn("RAW-STDOUT-PAYLOAD", str(ctx.exception))
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -218,8 +246,9 @@ class StartupCheckTests(unittest.TestCase):
             root.mkdir()
             _write_minimal_catalog(base / "catalog")
             _write_stub_binary(root, "mercury", help_includes_gamedata=False)
-            with self.assertRaisesRegex(RuntimeError, "help missing '-gamedata'"):
+            with self.assertRaisesRegex(RuntimeError, "help missing '-gamedata'") as ctx:
                 startup_check.check_directory(root, targets=("mercury",))
+            self.assertNotIn("Usage of mercury:", str(ctx.exception))
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -227,8 +256,9 @@ class StartupCheckTests(unittest.TestCase):
             root.mkdir()
             _write_minimal_catalog(base / "catalog")
             _write_stub_binary(root, "mercury", mercury_secret_before_catalog=True)
-            with self.assertRaisesRegex(RuntimeError, "stage mismatch"):
+            with self.assertRaisesRegex(RuntimeError, "did not match exact fixed line") as ctx:
                 startup_check.check_directory(root, targets=("mercury",))
+            self.assertNotIn("dependency_init", str(ctx.exception))
 
     def test_real_roma_formal_binaries(self):
         env = dict(os.environ, GOWORK="off", GOTOOLCHAIN="local", CGO_ENABLED="0")

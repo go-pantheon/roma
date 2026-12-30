@@ -368,6 +368,30 @@ def _resolve_valid_catalog(startup_dir):
     )
 
 
+def _verify_mercury_result(label, expected_stage, result, expected_code):
+    if result.returncode != expected_code:
+        raise RuntimeError(
+            f"mercury ({label}) expected exit {expected_code}, got {result.returncode}"
+        )
+    if result.stdout:
+        raise RuntimeError(
+            f"mercury ({label}) wrote unexpected stdout ({len(result.stdout)} bytes)"
+        )
+    expected_stderr = f"mercury startup failed stage={expected_stage}\n"
+    if result.stderr != expected_stderr:
+        if not result.stderr:
+            reason = "stderr was empty"
+        elif "\r" in result.stderr or not result.stderr.endswith("\n"):
+            reason = "stderr must be a single LF-terminated fixed line"
+        else:
+            line_count = len(result.stderr[:-1].split("\n"))
+            if line_count != 1:
+                reason = f"stderr must be a single fixed line (got {line_count} lines)"
+            else:
+                reason = f"stderr did not match exact fixed line for stage={expected_stage}"
+        raise RuntimeError(f"mercury ({label}) {reason}")
+
+
 def _verify_mercury_entrypoint(startup_dir, mercury_binary, env, timeout):
     for help_flag in ("-h", "--help"):
         result = _run_binary(
@@ -375,28 +399,29 @@ def _verify_mercury_entrypoint(startup_dir, mercury_binary, env, timeout):
         )
         if result.returncode != 0:
             raise RuntimeError(
-                f"mercury ({help_flag}) expected exit 0, got {result.returncode}; stderr={result.stderr!r}"
+                f"mercury ({help_flag}) expected exit 0, got {result.returncode}"
             )
         if result.stdout:
-            raise RuntimeError(f"mercury ({help_flag}) wrote unexpected stdout: {result.stdout!r}")
+            raise RuntimeError(
+                f"mercury ({help_flag}) wrote unexpected stdout ({len(result.stdout)} bytes)"
+            )
         for required in ("Usage of mercury:", "-conf", "-gamedata"):
             if required not in result.stderr:
                 raise RuntimeError(
-                    f"mercury ({help_flag}) help missing {required!r}: {result.stderr!r}"
+                    f"mercury ({help_flag}) help missing {required!r}"
                 )
 
     arg_cases = (
-        ("invalid_flag", [str(mercury_binary), f"-bad={_MERCURY_ARG_SENTINEL}"], (_MERCURY_ARG_SENTINEL, "bad")),
-        ("missing_conf_value", [str(mercury_binary), "-conf"], ("conf",)),
-        ("missing_gamedata_value", [str(mercury_binary), "-gamedata"], ("gamedata",)),
-        ("positional_arg", [str(mercury_binary), _MERCURY_POS_SENTINEL], (_MERCURY_POS_SENTINEL,)),
+        ("invalid_flag", [str(mercury_binary), f"-bad={_MERCURY_ARG_SENTINEL}"]),
+        ("missing_conf_value", [str(mercury_binary), "-conf"]),
+        ("missing_gamedata_value", [str(mercury_binary), "-gamedata"]),
+        ("positional_arg", [str(mercury_binary), _MERCURY_POS_SENTINEL]),
     )
-    for label, argv, extra_forbidden in arg_cases:
+    for label, argv in arg_cases:
         result = _run_binary("mercury", label, argv, env, timeout)
-        _verify_result("mercury", "arguments", None, extra_forbidden, result, expected_code=2)
+        _verify_mercury_result(label, "arguments", result, expected_code=2)
 
     valid_catalog = _resolve_valid_catalog(startup_dir)
-    secret_sentinels = (_MERCURY_AES_SENTINEL, _MERCURY_KEY_SENTINEL, _MERCURY_CERT_SENTINEL)
 
     with tempfile.TemporaryDirectory(prefix="r64-mercury-") as tmp:
         tmp_path = Path(tmp)
@@ -409,14 +434,7 @@ def _verify_mercury_entrypoint(startup_dir, mercury_binary, env, timeout):
             env,
             timeout,
         )
-        _verify_result(
-            "mercury",
-            "config_load",
-            missing_conf,
-            (_MERCURY_MISSING_CONF_SENTINEL, str(valid_catalog)),
-            res,
-            expected_code=1,
-        )
+        _verify_mercury_result("missing_conf", "config_load", res, expected_code=1)
 
         config_cases = (
             (
@@ -426,41 +444,32 @@ def _verify_mercury_entrypoint(startup_dir, mercury_binary, env, timeout):
                     f'source: "postgresql://r64user:{_LOAD_DSN_PASS}@127.0.0.1:1/pantheon"\n'
                     "broken: [unterminated\n"
                 ),
-                (_LOAD_SENTINEL, _LOAD_DSN_PASS, "postgresql://", "yaml:"),
             ),
             (
                 "config_scan",
                 f'label: "{_MERCURY_SCAN_SENTINEL}"\n',
-                (_MERCURY_SCAN_SENTINEL, "json:"),
             ),
-            ("config_required", "{}\n", ()),
+            ("config_required", "{}\n"),
             (
                 "config_required",
                 f'label:\n  profile: "{_REQ_SENTINEL}"\n',
-                (_REQ_SENTINEL,),
             ),
-            ("config_required", _MERCURY_OVERFLOW_CONFIG, secret_sentinels),
-            ("config_required", _MERCURY_BAD_HB_CONFIG, secret_sentinels),
+            ("config_required", _MERCURY_OVERFLOW_CONFIG),
+            ("config_required", _MERCURY_BAD_HB_CONFIG),
         )
-        for idx, (expected_stage, yaml_body, extra_forbidden) in enumerate(config_cases):
+        for idx, (expected_stage, yaml_body) in enumerate(config_cases):
             conf_dir = tmp_path / f"conf-{idx}"
             conf_dir.mkdir()
             (conf_dir / "config.yaml").write_text(yaml_body, encoding="utf-8")
+            label = f"{expected_stage}_{idx}"
             res = _run_binary(
                 "mercury",
-                f"{expected_stage}_{idx}",
+                label,
                 [str(mercury_binary), "-conf", str(conf_dir), "-gamedata", str(valid_catalog)],
                 env,
                 timeout,
             )
-            _verify_result(
-                "mercury",
-                expected_stage,
-                conf_dir,
-                (*extra_forbidden, str(valid_catalog)),
-                res,
-                expected_code=1,
-            )
+            _verify_mercury_result(label, expected_stage, res, expected_code=1)
 
         valid_conf = tmp_path / "valid-conf"
         valid_conf.mkdir()
@@ -474,9 +483,9 @@ def _verify_mercury_entrypoint(startup_dir, mercury_binary, env, timeout):
             encoding="utf-8",
         )
 
-        for label, bad_dir, sentinel in (
-            ("missing_catalog", missing_catalog, _MERCURY_MISSING_CAT_SENTINEL),
-            ("bad_prize_catalog", bad_prize_catalog, _MERCURY_BAD_CAT_SENTINEL),
+        for label, bad_dir in (
+            ("missing_catalog", missing_catalog),
+            ("bad_prize_catalog", bad_prize_catalog),
         ):
             res = _run_binary(
                 "mercury",
@@ -485,14 +494,7 @@ def _verify_mercury_entrypoint(startup_dir, mercury_binary, env, timeout):
                 env,
                 timeout,
             )
-            _verify_result(
-                "mercury",
-                "catalog_load",
-                valid_conf,
-                (*secret_sentinels, sentinel, str(bad_dir), "RechargeProduct"),
-                res,
-                expected_code=1,
-            )
+            _verify_mercury_result(label, "catalog_load", res, expected_code=1)
 
         res = _run_binary(
             "mercury",
@@ -501,14 +503,7 @@ def _verify_mercury_entrypoint(startup_dir, mercury_binary, env, timeout):
             env,
             timeout,
         )
-        _verify_result(
-            "mercury",
-            "dependency_init",
-            valid_conf,
-            (*secret_sentinels, str(valid_catalog)),
-            res,
-            expected_code=1,
-        )
+        _verify_mercury_result("valid_catalog_bad_secret", "dependency_init", res, expected_code=1)
 
 
 def check_directory(startup_dir, targets=ALL_TARGETS, timeout=10):
