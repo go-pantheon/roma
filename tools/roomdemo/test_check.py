@@ -1,9 +1,13 @@
 """Unit tests for black-box verification helpers in check.py."""
+from contextlib import redirect_stderr
+import hashlib
+import io
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check
@@ -189,30 +193,42 @@ class VerifyInvalidPackStderrTests(unittest.TestCase):
 
 
 class VerifyPlayerDeliveryTests(unittest.TestCase):
-    def test_accepts_standalone_delivery_ok(self):
+    def test_accepts_final_dual_delivery_markers(self):
         for stdout in (
-            "DELIVERY_OK\n",
-            "login deferred\ntick delivered\nDELIVERY_OK\n",
-            "step 1\nDELIVERY_OK\nsummary\n",
+            "DELIVERY_DIAG_OK\nDELIVERY_OK\n",
+            "login deferred\ntick delivered\nDELIVERY_DIAG_OK\nDELIVERY_OK\n",
         ):
             with self.subTest(stdout=stdout):
                 check.verify_player_delivery_output(stdout, "", 0)
 
     def test_rejects_bad_delivery_output(self):
         cases = (
-            ("nonzero_exit", "DELIVERY_OK\n", "", 1),
-            ("panic_in_stderr", "DELIVERY_OK\n", "panic: boom\n", 0),
+            ("old_single_marker_only", "DELIVERY_OK\n", "", 0),
+            ("old_single_marker_with_prefix", "login deferred\ntick delivered\nDELIVERY_OK\n", "", 0),
+            ("old_single_marker_with_trailing", "step 1\nDELIVERY_OK\nsummary\n", "", 0),
+            ("only_diag_marker", "DELIVERY_DIAG_OK\n", "", 0),
+            ("reversed_markers", "DELIVERY_OK\nDELIVERY_DIAG_OK\n", "", 0),
+            ("gap_between_markers", "DELIVERY_DIAG_OK\nmiddle\nDELIVERY_OK\n", "", 0),
+            ("trailing_after_dual", "DELIVERY_DIAG_OK\nDELIVERY_OK\nsummary\n", "", 0),
+            ("nonzero_exit", "DELIVERY_DIAG_OK\nDELIVERY_OK\n", "", 1),
+            ("panic_in_stderr", "DELIVERY_DIAG_OK\nDELIVERY_OK\n", "panic: boom\n", 0),
             ("empty_stdout", "", "", 0),
-            ("missing_newline", "DELIVERY_OK", "", 0),
-            ("crlf", "DELIVERY_OK\r\n", "", 0),
+            ("missing_newline", "DELIVERY_DIAG_OK\nDELIVERY_OK", "", 0),
+            ("crlf", "DELIVERY_DIAG_OK\r\nDELIVERY_OK\r\n", "", 0),
+            ("crlf_diag_only", "DELIVERY_DIAG_OK\r\nDELIVERY_OK\n", "", 0),
             ("missing_marker", "step 1\nstep 2\n", "", 0),
-            ("substring_prefix", "PRE_DELIVERY_OK\n", "", 0),
-            ("substring_suffix", "DELIVERY_OK_EXTRA\n", "", 0),
-            ("duplicate_marker", "DELIVERY_OK\nDELIVERY_OK\n", "", 0),
+            ("substring_prefix", "DELIVERY_DIAG_OK\nPRE_DELIVERY_OK\n", "", 0),
+            ("substring_suffix", "DELIVERY_DIAG_OK\nDELIVERY_OK_EXTRA\n", "", 0),
+            ("diag_substring_suffix", "DELIVERY_DIAG_OK_EXTRA\nDELIVERY_OK\n", "", 0),
+            ("duplicate_delivery_ok", "DELIVERY_OK\nDELIVERY_DIAG_OK\nDELIVERY_OK\n", "", 0),
+            ("duplicate_diag_ok", "DELIVERY_DIAG_OK\nDELIVERY_DIAG_OK\nDELIVERY_OK\n", "", 0),
+            ("secret_not_echoed", "SECRET-PAYLOAD\nDELIVERY_OK\n", "", 0),
         )
         for name, stdout, stderr, code in cases:
-            with self.subTest(case=name), self.assertRaises(RuntimeError):
+            with self.subTest(case=name), self.assertRaises(check.CheckFailure) as ctx:
                 check.verify_player_delivery_output(stdout, stderr, code)
+            self.assertNotIn("SECRET-PAYLOAD", str(ctx.exception))
+            self.assertNotIn("boom", str(ctx.exception))
 
     def test_verify_player_delivery_invokes_only_flag_with_tick_budget_and_rejects_extra_args(self):
         calls = []
@@ -220,7 +236,7 @@ class VerifyPlayerDeliveryTests(unittest.TestCase):
         def fake_invoke(*args, timeout=None):
             calls.append((args, timeout))
             if len(args) == 2 and args[1] == "--delivery":
-                return subprocess.CompletedProcess(args, 0, "step\nDELIVERY_OK\n", "")
+                return subprocess.CompletedProcess(args, 0, "step\nDELIVERY_DIAG_OK\nDELIVERY_OK\n", "")
             return subprocess.CompletedProcess(args, 1, "", "roma-player: usage\n")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -237,7 +253,7 @@ class VerifyPlayerDeliveryTests(unittest.TestCase):
     def test_verify_player_delivery_rejects_missing_binary_and_accepted_extra_args(self):
         with tempfile.TemporaryDirectory() as tmp:
             missing = Path(tmp) / "roma-player"
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(check.CheckFailure):
                 check.verify_player_delivery(missing, lambda *a, **kw: None)
 
             binary = Path(tmp) / "roma-player"
@@ -245,16 +261,17 @@ class VerifyPlayerDeliveryTests(unittest.TestCase):
             bad_extra_results = (
                 ("exit_zero", subprocess.CompletedProcess((), 0, "", "usage\n")),
                 ("stdout_present", subprocess.CompletedProcess((), 1, "DELIVERY_OK\n", "usage\n")),
+                ("diag_stdout_present", subprocess.CompletedProcess((), 1, "DELIVERY_DIAG_OK\n", "usage\n")),
                 ("empty_stderr", subprocess.CompletedProcess((), 1, "", "")),
                 ("panic_stderr", subprocess.CompletedProcess((), 1, "", "panic: bad\n")),
             )
             for name, bad_res in bad_extra_results:
                 def fake_invoke(*args, timeout=None, res=bad_res):
                     if len(args) == 2:
-                        return subprocess.CompletedProcess(args, 0, "DELIVERY_OK\n", "")
+                        return subprocess.CompletedProcess(args, 0, "DELIVERY_DIAG_OK\nDELIVERY_OK\n", "")
                     return res
 
-                with self.subTest(case=name), self.assertRaises(RuntimeError):
+                with self.subTest(case=name), self.assertRaises(check.CheckFailure):
                     check.verify_player_delivery(binary, fake_invoke)
 
 
@@ -701,6 +718,454 @@ class VerifyAccountTemplatesTests(unittest.TestCase):
                 mutate(pkg)
                 with self.assertRaises(RuntimeError):
                     check.verify_account_templates(pkg)
+
+
+class RunSubprocessAndCliTests(unittest.TestCase):
+    def test_run_subprocess_preserves_crlf_and_rejects_pseudo_line_endings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            res = check.run_subprocess(
+                [sys.executable, "-c", 'import sys; sys.stdout.buffer.write(b"DELIVERY_DIAG_OK\\r\\nDELIVERY_OK\\r\\n")'],
+                cwd=tmp,
+                env={"HOME": tmp, "PATH": ""},
+                timeout=15,
+            )
+            self.assertEqual(res.stdout, "DELIVERY_DIAG_OK\r\nDELIVERY_OK\r\n")
+            with self.assertRaises(check.CheckFailure):
+                check.verify_player_delivery_output(res.stdout, res.stderr, res.returncode)
+
+    def test_run_subprocess_rejects_invalid_utf8_without_echo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(check.CheckFailure) as ctx:
+                check.run_subprocess(
+                    [sys.executable, "-c", r'import sys; sys.stdout.buffer.write(b"\xffSECRET\xfe")'],
+                    cwd=tmp,
+                    env={"HOME": tmp, "PATH": ""},
+                    timeout=15,
+                )
+            self.assertNotIn("SECRET", str(ctx.exception))
+
+    def test_cli_main_emits_fixed_non_echoing_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            buf = io.StringIO()
+            with mock.patch.object(check, "check", side_effect=RuntimeError("RAW-SECRET-TOKEN\nTraceback")), redirect_stderr(buf):
+                rc = check.main([tmp])
+            self.assertEqual(rc, 1)
+            self.assertEqual(buf.getvalue(), "roomdemo check failed: unexpected verification error\n")
+            self.assertNotIn("RAW-SECRET-TOKEN", buf.getvalue())
+
+            buf = io.StringIO()
+            with mock.patch.object(check, "check", side_effect=check.CheckFailure("contract", "contract file sha256 mismatch")), redirect_stderr(buf):
+                rc = check.main([tmp])
+            self.assertEqual(rc, 1)
+            self.assertEqual(buf.getvalue(), "roomdemo check failed: contract: contract file sha256 mismatch\n")
+
+
+class VerifyContractBundleTests(unittest.TestCase):
+    def _populate_contract(self, pkg: Path):
+        cdir = pkg / "contract"
+        lines = []
+        for rel in check._CONTRACT_FILES:
+            data = f"content-of-{rel}\n".encode("utf-8")
+            p = cdir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+            lines.append(f"{hashlib.sha256(data).hexdigest()}  {rel}\n")
+        (cdir / "SHA256SUMS").write_bytes("".join(lines).encode("utf-8"))
+        return cdir
+
+    def test_accepts_exact_six_file_contract_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            self._populate_contract(pkg)
+            check.verify_contract_bundle(pkg)
+
+    def test_rejects_missing_extra_reordered_symlink_escape_and_bad_hash(self):
+        def rewrite_sums(cdir: Path, raw: bytes):
+            (cdir / "SHA256SUMS").write_bytes(raw)
+
+        def mutate_reordered(cdir: Path):
+            lines = (cdir / "SHA256SUMS").read_text(encoding="utf-8").splitlines(keepends=True)
+            lines[0], lines[1] = lines[1], lines[0]
+            rewrite_sums(cdir, "".join(lines).encode("utf-8"))
+
+        def mutate_five_files(cdir: Path):
+            lines = (cdir / "SHA256SUMS").read_text(encoding="utf-8").splitlines(keepends=True)
+            rewrite_sums(cdir, "".join(lines[:-1]).encode("utf-8"))
+
+        def mutate_duplicate(cdir: Path):
+            lines = (cdir / "SHA256SUMS").read_text(encoding="utf-8").splitlines(keepends=True)
+            rewrite_sums(cdir, "".join(lines + [lines[0]]).encode("utf-8"))
+
+        def mutate_uppercase_hex(cdir: Path):
+            text = (cdir / "SHA256SUMS").read_text(encoding="utf-8")
+            digest, rest = text.split("  ", 1)
+            rewrite_sums(cdir, f"{digest.upper()}  {rest}".encode("utf-8"))
+
+        def mutate_crlf(cdir: Path):
+            text = (cdir / "SHA256SUMS").read_text(encoding="utf-8").replace("\n", "\r\n")
+            rewrite_sums(cdir, text.encode("utf-8"))
+
+        def mutate_missing_newline(cdir: Path):
+            raw = (cdir / "SHA256SUMS").read_bytes()
+            rewrite_sums(cdir, raw[:-1])
+
+        def mutate_traversal(cdir: Path):
+            text = (cdir / "SHA256SUMS").read_text(encoding="utf-8")
+            rewrite_sums(cdir, text.replace("docs/client-frames.json", "../client-frames.json").encode("utf-8"))
+
+        def mutate_dot_segment(cdir: Path):
+            text = (cdir / "SHA256SUMS").read_text(encoding="utf-8")
+            rewrite_sums(cdir, text.replace("docs/client-frames.json", "./docs/client-frames.json").encode("utf-8"))
+
+        def mutate_abs_path(cdir: Path):
+            text = (cdir / "SHA256SUMS").read_text(encoding="utf-8")
+            rewrite_sums(cdir, text.replace("docs/client-frames.json", "/etc/passwd").encode("utf-8"))
+
+        def mutate_symlink_file(cdir: Path):
+            target = cdir / "docs/client-frames.md"
+            outside = cdir.parent / "SECRET-OUTSIDE"
+            outside.write_bytes(target.read_bytes())
+            target.unlink()
+            target.symlink_to(outside)
+
+        def mutate_symlink_dir(cdir: Path):
+            outside = cdir.parent / "ext-dir"
+            outside.mkdir()
+            (cdir / "extra").symlink_to(outside)
+
+        cases = (
+            ("missing_contract_dir", lambda c: (c.rename(c.parent / "moved"))),
+            ("missing_sums", lambda c: (c / "SHA256SUMS").unlink()),
+            ("reordered_sums", mutate_reordered),
+            ("five_files_only", mutate_five_files),
+            ("duplicate_entry", mutate_duplicate),
+            ("uppercase_hex", mutate_uppercase_hex),
+            ("crlf_sums", mutate_crlf),
+            ("missing_newline", mutate_missing_newline),
+            ("traversal_entry", mutate_traversal),
+            ("dot_segment_entry", mutate_dot_segment),
+            ("abs_path_entry", mutate_abs_path),
+            ("extra_file_on_disk", lambda c: (c / "docs/extra.txt").write_text("SECRET-EXTRA", encoding="utf-8")),
+            ("extra_empty_dir", lambda c: (c / "extra-dir").mkdir()),
+            ("missing_file_on_disk", lambda c: (c / "packet/packet.proto").unlink()),
+            ("sha_mismatch", lambda c: (c / "packet/packet.proto").write_text("SECRET-TAMPERED\n", encoding="utf-8")),
+            ("symlink_file", mutate_symlink_file),
+            ("symlink_dir", mutate_symlink_dir),
+        )
+        for name, mutate in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                pkg = Path(tmp)
+                cdir = self._populate_contract(pkg)
+                mutate(cdir)
+                with self.assertRaises(check.CheckFailure) as ctx:
+                    check.verify_contract_bundle(pkg)
+                msg = str(ctx.exception)
+                for leaked in ("SECRET-EXTRA", "SECRET-TAMPERED", "SECRET-OUTSIDE"):
+                    self.assertNotIn(leaked, msg)
+
+
+class VerifyStartupCheckTests(unittest.TestCase):
+    VALID_OUTPUT = "".join(f"startup ok: {t}\n" for t in check._STARTUP_TARGETS) + "STARTUP_OK\n"
+
+    def _populate_startup(self, pkg: Path):
+        sdir = pkg / "startup"
+        sdir.mkdir()
+        (sdir / "check.py").write_text("# stub\n", encoding="utf-8")
+        for target in check._STARTUP_TARGETS:
+            (sdir / target).write_text("#!/bin/sh\n", encoding="utf-8")
+        return sdir
+
+    def test_accepts_exact_eight_targets_and_startup_ok(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            sdir = self._populate_startup(pkg)
+            calls = []
+
+            def fake_invoke(*args, timeout=None):
+                calls.append((args, timeout))
+                if len(args) == 3:
+                    return subprocess.CompletedProcess(args, 0, self.VALID_OUTPUT, "")
+                return subprocess.CompletedProcess(args, 2, "", "usage\n")
+
+            check.verify_startup_check(pkg, fake_invoke)
+            self.assertEqual(calls[0][0], (sys.executable, "-B", sdir / "check.py"))
+            self.assertEqual(calls[1][0], (sys.executable, "-B", sdir / "check.py", "--unexpected"))
+
+    def test_rejects_bad_startup_outputs_and_missing_files(self):
+        lines = self.VALID_OUTPUT.splitlines()
+        bad_outputs = (
+            ("missing_target", "\n".join(lines[1:]) + "\n", "", 0),
+            ("duplicate_target", "\n".join([lines[0], *lines]) + "\n", "", 0),
+            ("reordered_targets", "\n".join([lines[1], lines[0], *lines[2:]]) + "\n", "", 0),
+            ("extra_line", self.VALID_OUTPUT + "extra\n", "", 0),
+            ("pseudo_suffix", "\n".join(lines[:-1] + ["STARTUP_OK_EXTRA"]) + "\n", "", 0),
+            ("crlf", self.VALID_OUTPUT.replace("\n", "\r\n"), "", 0),
+            ("nonzero_exit", self.VALID_OUTPUT, "", 1),
+            ("traceback", self.VALID_OUTPUT, "Traceback\n", 0),
+            ("panic", self.VALID_OUTPUT, "panic: boom\n", 0),
+        )
+        for name, out, err, code in bad_outputs:
+            with self.subTest(case=name), self.assertRaises(check.CheckFailure):
+                check.verify_startup_check_output(out, err, code)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            sdir = self._populate_startup(pkg)
+            (sdir / "mercury").unlink()
+            with self.assertRaises(check.CheckFailure):
+                check.verify_startup_check(pkg, lambda *a, **kw: None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            sdir = self._populate_startup(pkg)
+            outside = pkg / "ext"
+            outside.write_text("#!/bin/sh\n", encoding="utf-8")
+            (sdir / "room").unlink()
+            (sdir / "room").symlink_to(outside)
+            with self.assertRaises(check.CheckFailure):
+                check.verify_startup_check(pkg, lambda *a, **kw: None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            self._populate_startup(pkg)
+
+            def bad_arg_invoke(*args, timeout=None):
+                if len(args) == 3:
+                    return subprocess.CompletedProcess(args, 0, self.VALID_OUTPUT, "")
+                return subprocess.CompletedProcess(args, 0, "", "usage\n")
+
+            with self.assertRaises(check.CheckFailure):
+                check.verify_startup_check(pkg, bad_arg_invoke)
+
+
+class VerifyGuildHealthTests(unittest.TestCase):
+    VALID_OUTPUT = (
+        "本地公会 72 · 专库独立健康、降级隔离与恢复演示\n"
+        "降级隔离与房间保活通过\n"
+        "完成 · 公会 72 · 专库降级隔离、同连接房间保活与恢复核对通过\n"
+        "GUILD_HEALTH_OK\n"
+    )
+
+    def test_accepts_valid_guild_health_and_checks_conflicts(self):
+        check.verify_guild_health_output(self.VALID_OUTPUT, "", 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            roma = pkg / "roma-room"
+            janus = pkg / "janus-room"
+            run_py = pkg / "run.py"
+            roma.write_text("#!/bin/sh\n", encoding="utf-8")
+            janus.write_text("#!/bin/sh\n", encoding="utf-8")
+            run_py.write_text("", encoding="utf-8")
+            launcher = [sys.executable, "-I", run_py]
+            calls = []
+
+            def fake_invoke(*args, timeout=None):
+                calls.append(args)
+                if list(args[:3]) == launcher and len(args) == 4 and args[3] == "--guild-health":
+                    return subprocess.CompletedProcess(args, 0, self.VALID_OUTPUT, "")
+                if list(args[:3]) == launcher and len(args) > 4:
+                    return subprocess.CompletedProcess(args, 2, "", "usage\n")
+                return subprocess.CompletedProcess(args, 1, "", "usage\n")
+
+            check.verify_guild_health(launcher, pkg, fake_invoke)
+            # 12 conflicts + 1 happy + 3 bad janus + 3 bad roma = 19
+            self.assertEqual(len(calls), 19)
+
+    def test_rejects_bad_guild_health_output(self):
+        lines = self.VALID_OUTPUT.splitlines()
+        bad_cases = (
+            ("nonzero_exit", self.VALID_OUTPUT, "", 1),
+            ("panic", self.VALID_OUTPUT, "panic: boom\n", 0),
+            ("crlf", self.VALID_OUTPUT.replace("\n", "\r\n"), "", 0),
+            ("missing_banner", "\n".join(lines[1:]) + "\n", "", 0),
+            ("missing_done", "\n".join([lines[0], lines[1], lines[3]]) + "\n", "", 0),
+            ("not_final", self.VALID_OUTPUT + "extra\n", "", 0),
+            ("duplicate_ok", self.VALID_OUTPUT + "GUILD_HEALTH_OK\n", "", 0),
+            ("pseudo_suffix", "\n".join(lines[:-1] + ["GUILD_HEALTH_OK_EXTRA"]) + "\n", "", 0),
+        )
+        for name, out, err, code in bad_cases:
+            with self.subTest(case=name), self.assertRaises(check.CheckFailure):
+                check.verify_guild_health_output(out, err, code)
+
+
+class VerifyMercuryDemoTests(unittest.TestCase):
+    VALID_OUTPUT = "dual uid guild and desync recovery OK\nMERCURY_OK\n"
+
+    def test_accepts_valid_mercury_output_and_checks_conflicts(self):
+        check.verify_mercury_demo_output("MERCURY_OK\n", "", 0)
+        check.verify_mercury_demo_output(self.VALID_OUTPUT, "", 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            (pkg / "roma-room").write_text("#!/bin/sh\n", encoding="utf-8")
+            (pkg / "janus-room").write_text("#!/bin/sh\n", encoding="utf-8")
+            frames = pkg / "contract" / "docs" / "client-frames.json"
+            frames.parent.mkdir(parents=True)
+            frames.write_text("{}", encoding="utf-8")
+            run_py = pkg / "run.py"
+            run_py.write_text("", encoding="utf-8")
+            launcher = [sys.executable, "-I", run_py]
+            calls = []
+
+            def fake_invoke(*args, timeout=None):
+                calls.append(args)
+                if list(args[:3]) == launcher and len(args) == 4 and args[3] == "--mercury":
+                    return subprocess.CompletedProcess(args, 0, self.VALID_OUTPUT, "")
+                return subprocess.CompletedProcess(args, 2, "", "usage\n")
+
+            check.verify_mercury_demo(launcher, pkg, fake_invoke)
+            # 12 conflicts + 1 happy = 13
+            self.assertEqual(len(calls), 13)
+
+    def test_rejects_bad_mercury_output_and_symlink_frames(self):
+        for name, out, err, code in (
+            ("nonzero_exit", self.VALID_OUTPUT, "", 1),
+            ("panic", self.VALID_OUTPUT, "panic: boom\n", 0),
+            ("crlf", self.VALID_OUTPUT.replace("\n", "\r\n"), "", 0),
+            ("not_final", self.VALID_OUTPUT + "extra\n", "", 0),
+            ("duplicate", self.VALID_OUTPUT + "MERCURY_OK\n", "", 0),
+            ("pseudo_suffix", "MERCURY_OK_EXTRA\n", "", 0),
+        ):
+            with self.subTest(case=name), self.assertRaises(check.CheckFailure):
+                check.verify_mercury_demo_output(out, err, code)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            (pkg / "roma-room").write_text("#!/bin/sh\n", encoding="utf-8")
+            (pkg / "janus-room").write_text("#!/bin/sh\n", encoding="utf-8")
+            outside = pkg / "frames.json"
+            outside.write_text("{}", encoding="utf-8")
+            frames = pkg / "contract" / "docs" / "client-frames.json"
+            frames.parent.mkdir(parents=True)
+            frames.symlink_to(outside)
+            with self.assertRaises(check.CheckFailure):
+                check.verify_mercury_demo([sys.executable, "-I", pkg / "run.py"], pkg, lambda *a, **kw: None)
+
+
+class VerifyPlayerProgressionTests(unittest.TestCase):
+    def test_accepts_zero_and_legal_nonzero_warnings(self):
+        check.verify_player_progression_output("PROGRESSION WARNINGS 0\n", "", 0)
+        nonzero = (
+            "升级材料上限不足 hero=1 from=1 to=2 item=3 need=20 max=19\n"
+            "升级材料上限不足 hero=2 from=2 to=3 item=3 need=50 max=19\n"
+            "PROGRESSION WARNINGS 2\n"
+        )
+        check.verify_player_progression_output(nonzero, "", 0)
+
+    def test_rejects_bad_progression_output_and_extra_args(self):
+        bad_cases = (
+            ("nonzero_exit", "PROGRESSION WARNINGS 0\n", "", 1),
+            ("panic", "PROGRESSION WARNINGS 0\n", "panic: boom\n", 0),
+            ("pseudo_suffix", "PROGRESSION WARNINGS 0 OK\n", "", 0),
+            ("leading_zero", "PROGRESSION WARNINGS 00\n", "", 0),
+            ("negative", "PROGRESSION WARNINGS -1\n", "", 0),
+            ("count_mismatch", "PROGRESSION WARNINGS 1\n", "", 0),
+            ("extra_warning", "升级材料上限不足 hero=1 from=1 to=2 item=3 need=20 max=19\nPROGRESSION WARNINGS 0\n", "", 0),
+            ("bad_warning_line", "unexpected\nPROGRESSION WARNINGS 1\n", "", 0),
+            ("trailing_line", "PROGRESSION WARNINGS 0\nextra\n", "", 0),
+            ("crlf", "PROGRESSION WARNINGS 0\r\n", "", 0),
+            ("missing_newline", "PROGRESSION WARNINGS 0", "", 0),
+        )
+        for name, out, err, code in bad_cases:
+            with self.subTest(case=name), self.assertRaises(check.CheckFailure):
+                check.verify_player_progression_output(out, err, code)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "roma-player"
+            binary.write_text("#!/bin/sh\n", encoding="utf-8")
+            calls = []
+
+            def ok_invoke(*args, timeout=None):
+                calls.append(args)
+                if len(args) == 2:
+                    return subprocess.CompletedProcess(args, 0, "PROGRESSION WARNINGS 0\n", "")
+                return subprocess.CompletedProcess(args, 1, "", "usage\n")
+
+            check.verify_player_progression(binary, ok_invoke)
+            self.assertEqual(
+                calls,
+                [
+                    (binary, "--check-progression"),
+                    (binary, "--check-progression", "--unexpected"),
+                    (binary, "--check-progression", "extra"),
+                    (binary, "--check-progression", "--admin"),
+                ],
+            )
+
+            def bad_extra_invoke(*args, timeout=None):
+                if len(args) == 2:
+                    return subprocess.CompletedProcess(args, 0, "PROGRESSION WARNINGS 0\n", "")
+                return subprocess.CompletedProcess(args, 1, "PROGRESSION WARNINGS 0\n", "usage\n")
+
+            with self.assertRaises(check.CheckFailure):
+                check.verify_player_progression(binary, bad_extra_invoke)
+
+
+class ScopeIsolationTests(unittest.TestCase):
+    def test_r55_and_r54_do_not_invoke_new_full_only_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            ok = subprocess.CompletedProcess((), 0, "ok\n", "")
+            with (
+                mock.patch.object(check, "verify_deploy_config_bundle"),
+                mock.patch.object(check, "verify_deploy_config_check"),
+                mock.patch.object(check, "_run_registry_demo_check"),
+                mock.patch.object(check, "verify_contract_bundle") as m_contract,
+                mock.patch.object(check, "verify_startup_check") as m_startup,
+                mock.patch.object(check, "verify_player_progression") as m_prog,
+                mock.patch.object(check, "verify_guild_health") as m_gh,
+                mock.patch.object(check, "verify_mercury_demo") as m_merc,
+            ):
+                check.check(pkg, scope="r55")
+                for m in (m_contract, m_startup, m_prog, m_gh, m_merc):
+                    m.assert_not_called()
+
+            def fake_run(args, **kwargs):
+                name = Path(args[0]).name if args else ""
+                if name == "janus-registration":
+                    if len(args) == 6 and args[-2] != args[-1]:
+                        return subprocess.CompletedProcess(args, 0, "健康端点 192.0.2.8:18000 · etcd 地址 2 个\n", "")
+                    return subprocess.CompletedProcess(args, 1, "", "dup\n")
+                if name == "lares-notice":
+                    if len(args) == 1:
+                        return subprocess.CompletedProcess(
+                            args,
+                            0,
+                            "未就绪时 HTTP 公告查询与 gRPC 管理读均被拒绝\n"
+                            "健康探测恢复后 HTTP 公告查询与 gRPC 管理读均成功\n"
+                            "公告空表、查询失败与恢复核对通过\n"
+                            "日志脱敏核对通过\n"
+                            "关闭连接后状态为 drained\n"
+                            "NOTICE_OK\n",
+                            "",
+                        )
+                    return subprocess.CompletedProcess(args, 1, "", "usage\n")
+                if "--service" in args or "--inspect" in args or "--inspec" in args:
+                    if str(args[-1]) == "missing.json":
+                        return subprocess.CompletedProcess(args, 1, "", "配置错误\n")
+                    if len(args) == 5 and Path(args[-1]).name == "service.example.json" and args[-2] in ("--service", "--inspect"):
+                        return subprocess.CompletedProcess(args, 1, "", "PANTHEON_OWNER_\n")
+                    return subprocess.CompletedProcess(args, 2, "", "usage\n")
+                return ok
+
+            with (
+                mock.patch.object(check, "run_subprocess", side_effect=fake_run),
+                mock.patch.object(check, "verify_deploy_config_bundle"),
+                mock.patch.object(check, "verify_deploy_config_check"),
+                mock.patch.object(check, "verify_account_templates"),
+                mock.patch.object(check, "_run_registry_demo_check"),
+                mock.patch.object(check, "_run_admin_and_routes_checks"),
+                mock.patch.object(check, "_run_room_check"),
+                mock.patch.object(check, "verify_notice_schema_cli") as m_ns,
+                mock.patch.object(check, "verify_registry_cli") as m_reg,
+                mock.patch.object(check, "verify_contract_bundle") as m_contract,
+                mock.patch.object(check, "verify_startup_check") as m_startup,
+                mock.patch.object(check, "verify_player_progression") as m_prog,
+                mock.patch.object(check, "verify_guild_health") as m_gh,
+                mock.patch.object(check, "verify_mercury_demo") as m_merc,
+            ):
+                check.check(pkg, scope="r54")
+                for m in (m_ns, m_reg, m_contract, m_startup, m_prog, m_gh, m_merc):
+                    m.assert_not_called()
 
 
 if __name__ == "__main__":

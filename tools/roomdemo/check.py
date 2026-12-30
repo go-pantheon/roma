@@ -1,6 +1,7 @@
 """Black-box checks against an unpacked release. No server or client fixtures."""
 import argparse
 from datetime import datetime
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -60,6 +61,52 @@ _PLAYER_HTTP_ADMIN_ROUTES = (
     "POST /admin/storage/items/add",
 )
 _PLAYER_START_FAILURE_LINE = "演示失败 · 服务未确认玩家登录"
+_CONTRACT_FILES = (
+    "docs/client-frames.json",
+    "docs/client-frames.md",
+    "module/modules.proto",
+    "packet/packet.proto",
+    "sequence/announcement.proto",
+    "sequence/guild.proto",
+)
+_CONTRACT_DIRS = frozenset({"docs", "module", "packet", "sequence"})
+_SHA256_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([^\r\n]+)$")
+_STARTUP_TARGETS = (
+    "player",
+    "room",
+    "settle",
+    "broadcaster",
+    "gate",
+    "account",
+    "notice",
+    "mercury",
+)
+_PROGRESSION_WARNING_LINE_RE = re.compile(
+    r"^升级材料上限不足 hero=[1-9][0-9]* from=(?:0|[1-9][0-9]*) to=[1-9][0-9]* "
+    r"item=[1-9][0-9]* need=[1-9][0-9]* max=(?:0|[1-9][0-9]*)$"
+)
+_PROGRESSION_SUMMARY_RE = re.compile(r"^PROGRESSION WARNINGS (0|[1-9][0-9]*)$")
+
+
+class CheckFailure(RuntimeError):
+    """Sanitized verification failure without echoing raw child output or paths."""
+
+    def __init__(self, check_name, reason):
+        self.check_name = check_name
+        self.reason = reason
+        super().__init__(f"check failed: {check_name} ({reason})")
+
+
+def run_subprocess(args, *, cwd, env, timeout=120, input_text=None):
+    """Run subprocess capturing raw bytes so CRLF/CR are preserved before checks."""
+    kwargs = {"input": input_text.encode("utf-8")} if input_text is not None else {"stdin": subprocess.DEVNULL}
+    raw = subprocess.run(args, cwd=cwd, env=env, capture_output=True, timeout=timeout, **kwargs)
+    try:
+        stdout = (raw.stdout or b"").decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CheckFailure("subprocess", "stdout is not valid utf-8") from exc
+    stderr = (raw.stderr or b"").decode("utf-8", errors="replace")
+    return subprocess.CompletedProcess(raw.args, raw.returncode, stdout, stderr)
 
 
 def _expected_pack_load_error_lines(catalog_dir, reason):
@@ -234,25 +281,279 @@ def verify_registry_demo_markers(stdout):
 
 
 def verify_player_delivery_output(stdout, stderr, returncode):
-    if returncode != 0 or "panic:" in stderr:
-        raise RuntimeError(f"player --delivery failed: exit={returncode}")
+    if returncode != 0:
+        raise CheckFailure("player_delivery", "nonzero exit code")
+    if "panic:" in stderr:
+        raise CheckFailure("player_delivery", "panic detected in stderr")
     if not stdout or "\r" in stdout or not stdout.endswith("\n"):
-        raise RuntimeError("player --delivery stdout must use LF line endings and end with newline")
+        raise CheckFailure("player_delivery", "stdout must use LF line endings and end with newline")
     lines = stdout[:-1].split("\n")
-    if lines.count("DELIVERY_OK") != 1:
-        raise RuntimeError(f"player --delivery missing standalone marker 'DELIVERY_OK': {lines[-5:]!r}")
+    if len(lines) < 2:
+        raise CheckFailure("player_delivery", "missing required trailing dual markers")
+    if lines.count("DELIVERY_DIAG_OK") != 1 or lines.count("DELIVERY_OK") != 1:
+        raise CheckFailure("player_delivery", "markers must each appear exactly once")
+    if lines[-2] != "DELIVERY_DIAG_OK" or lines[-1] != "DELIVERY_OK":
+        raise CheckFailure("player_delivery", "final two lines must be DELIVERY_DIAG_OK then DELIVERY_OK")
 
 
 def verify_player_delivery(player_bin, invoke):
     if not player_bin.is_file():
-        raise RuntimeError(f"missing packaged binary: {player_bin.name}")
+        raise CheckFailure("player_delivery", "missing packaged binary")
     res = invoke(player_bin, "--delivery", timeout=120)
     verify_player_delivery_output(res.stdout, res.stderr, res.returncode)
     for extra in (("--unexpected",), ("extra",)):
         bad = invoke(player_bin, "--delivery", *extra, timeout=15)
         if (bad.returncode == 0 or bad.stdout or not bad.stderr or
-                "panic:" in bad.stderr or "DELIVERY_OK" in bad.stdout):
-            raise RuntimeError(f"unexpected player --delivery arguments accepted {extra!r}: exit={bad.returncode}")
+                "panic:" in bad.stderr or
+                "DELIVERY_OK" in bad.stdout or "DELIVERY_DIAG_OK" in bad.stdout):
+            raise CheckFailure("player_delivery", "unexpected arguments accepted")
+
+
+def verify_contract_bundle(package):
+    contract_dir = package / "contract"
+    if not contract_dir.is_dir() or contract_dir.is_symlink():
+        raise CheckFailure("contract", "missing or invalid contract directory")
+    contract_root = contract_dir.resolve()
+    sums_path = contract_dir / "SHA256SUMS"
+    if not sums_path.is_file() or sums_path.is_symlink():
+        raise CheckFailure("contract", "missing or invalid SHA256SUMS")
+    raw_sums = sums_path.read_bytes()
+    if not raw_sums or b"\r" in raw_sums or not raw_sums.endswith(b"\n"):
+        raise CheckFailure("contract", "SHA256SUMS must use LF line endings and end with newline")
+    try:
+        sums_text = raw_sums[:-1].decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CheckFailure("contract", "SHA256SUMS is not valid utf-8") from exc
+    if not sums_text:
+        raise CheckFailure("contract", "SHA256SUMS is empty")
+
+    entries = []
+    seen = set()
+    for line in sums_text.split("\n"):
+        match = _SHA256_LINE_RE.fullmatch(line)
+        if match is None:
+            raise CheckFailure("contract", "malformed SHA256SUMS entry")
+        digest, rel = match.group(1), match.group(2)
+        if rel.startswith("/") or "\\" in rel:
+            raise CheckFailure("contract", "unsafe path in SHA256SUMS")
+        parts = rel.split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            raise CheckFailure("contract", "unsafe path segment in SHA256SUMS")
+        if rel in seen:
+            raise CheckFailure("contract", "duplicate entry in SHA256SUMS")
+        seen.add(rel)
+        entries.append((digest, rel))
+
+    if [rel for _, rel in entries] != list(_CONTRACT_FILES):
+        raise CheckFailure("contract", "SHA256SUMS file list or order mismatch")
+
+    disk_files = set()
+    stack = [contract_dir]
+    while stack:
+        current = stack.pop()
+        for child in current.iterdir():
+            if child.is_symlink():
+                raise CheckFailure("contract", "symlink forbidden in contract directory")
+            resolved = child.resolve()
+            if not resolved.is_relative_to(contract_root):
+                raise CheckFailure("contract", "contract entry escapes contract root")
+            rel = child.relative_to(contract_dir).as_posix()
+            if child.is_dir():
+                if rel not in _CONTRACT_DIRS:
+                    raise CheckFailure("contract", "unexpected subdirectory in contract directory")
+                stack.append(child)
+            elif child.is_file():
+                disk_files.add(rel)
+            else:
+                raise CheckFailure("contract", "unsupported entry type in contract directory")
+
+    expected_disk = set(_CONTRACT_FILES) | {"SHA256SUMS"}
+    if disk_files != expected_disk:
+        raise CheckFailure("contract", "contract directory files mismatch")
+
+    for expected_digest, rel in entries:
+        target = contract_dir / rel
+        if not target.is_file() or target.is_symlink():
+            raise CheckFailure("contract", "missing or invalid contract file")
+        for parent in target.parents:
+            if parent == contract_dir:
+                break
+            if parent.is_symlink():
+                raise CheckFailure("contract", "symlink forbidden in contract path")
+        if not target.resolve().is_relative_to(contract_root):
+            raise CheckFailure("contract", "contract file escapes contract root")
+        actual_digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        if actual_digest != expected_digest:
+            raise CheckFailure("contract", "contract file sha256 mismatch")
+
+
+def verify_startup_check_output(stdout, stderr, returncode):
+    if returncode != 0:
+        raise CheckFailure("startup", "nonzero exit code")
+    if "panic:" in stderr or "Traceback" in stderr:
+        raise CheckFailure("startup", "panic or traceback detected in stderr")
+    if not stdout or "\r" in stdout or not stdout.endswith("\n"):
+        raise CheckFailure("startup", "stdout must use LF line endings and end with newline")
+    lines = stdout[:-1].split("\n")
+    expected = tuple(f"startup ok: {target}" for target in _STARTUP_TARGETS) + ("STARTUP_OK",)
+    if tuple(lines) != expected:
+        raise CheckFailure("startup", "output targets or final STARTUP_OK mismatch")
+
+
+def verify_startup_check(package, invoke):
+    startup_dir = package / "startup"
+    if not startup_dir.is_dir() or startup_dir.is_symlink():
+        raise CheckFailure("startup", "missing or invalid startup directory")
+    script = startup_dir / "check.py"
+    if not script.is_file() or script.is_symlink():
+        raise CheckFailure("startup", "missing or invalid startup check script")
+    for target in _STARTUP_TARGETS:
+        binary = startup_dir / target
+        if not binary.is_file() or binary.is_symlink():
+            raise CheckFailure("startup", "missing or invalid startup binary")
+    res = invoke(sys.executable, "-B", script, timeout=120)
+    verify_startup_check_output(res.stdout, res.stderr, res.returncode)
+    bad = invoke(sys.executable, "-B", script, "--unexpected", timeout=15)
+    if (bad.returncode == 0 or bad.stdout or not bad.stderr or
+            "Traceback" in bad.stderr or "panic:" in bad.stderr):
+        raise CheckFailure("startup", "unexpected arguments accepted")
+
+
+def verify_guild_health_output(stdout, stderr, returncode):
+    if returncode != 0:
+        raise CheckFailure("guild_health", "nonzero exit code")
+    if "panic:" in stderr or "Traceback" in stderr:
+        raise CheckFailure("guild_health", "panic or traceback detected in stderr")
+    if not stdout or "\r" in stdout or not stdout.endswith("\n"):
+        raise CheckFailure("guild_health", "stdout must use LF line endings and end with newline")
+    lines = stdout[:-1].split("\n")
+    banner = "本地公会 72 · 专库独立健康、降级隔离与恢复演示"
+    done_line = "完成 · 公会 72 · 专库降级隔离、同连接房间保活与恢复核对通过"
+    if len(lines) < 3:
+        raise CheckFailure("guild_health", "output missing required milestones")
+    if (lines[0] != banner or lines.count(banner) != 1 or
+            lines[-2] != done_line or lines.count(done_line) != 1 or
+            lines[-1] != "GUILD_HEALTH_OK" or lines.count("GUILD_HEALTH_OK") != 1):
+        raise CheckFailure("guild_health", "output milestones or final GUILD_HEALTH_OK mismatch")
+
+
+def verify_guild_health(launcher, package, invoke):
+    roma_bin = package / "roma-room"
+    janus_bin = package / "janus-room"
+    if not roma_bin.is_file() or not janus_bin.is_file():
+        raise CheckFailure("guild_health", "missing packaged binary")
+    example = package / "service.example.json"
+    for flags in (
+        ("--room", "72"),
+        ("--idle",),
+        ("--player",),
+        ("--player-idle",),
+        ("--unlock",),
+        ("--admin",),
+        ("--inventory",),
+        ("--broadcast",),
+        ("--guild",),
+        ("--mercury",),
+        ("--service", example),
+        ("--inspect", example),
+    ):
+        conflict = invoke(*launcher, "--guild-health", *flags, timeout=15)
+        if conflict.returncode != 2 or conflict.stdout or not conflict.stderr:
+            raise CheckFailure("guild_health", "conflicting mode accepted")
+    res = invoke(*launcher, "--guild-health", timeout=120)
+    verify_guild_health_output(res.stdout, res.stderr, res.returncode)
+    for bad_args in (
+        ("--guild-health",),
+        ("--guild-health", "--addr", "192.0.2.1:9100", "--boot", "b"),
+        ("--guild-health", "--addr", "127.0.0.1:1", "--boot", "b", "extra"),
+    ):
+        bad = invoke(janus_bin, *bad_args, timeout=15)
+        if (bad.returncode == 0 or bad.stdout or not bad.stderr or
+                "panic:" in bad.stderr or "GUILD_HEALTH_OK" in bad.stdout):
+            raise CheckFailure("guild_health", "unexpected janus arguments accepted")
+    for bad_args in (
+        ("--guild-health", "--unexpected"),
+        ("--guild-health", "extra"),
+        ("--guild-health", "--guild"),
+    ):
+        bad = invoke(roma_bin, *bad_args, timeout=15)
+        if (bad.returncode == 0 or bad.stdout or not bad.stderr or
+                "panic:" in bad.stderr or "READY" in bad.stdout or "GUILD_" in bad.stdout):
+            raise CheckFailure("guild_health", "unexpected roma arguments accepted")
+
+
+def verify_mercury_demo_output(stdout, stderr, returncode):
+    if returncode != 0:
+        raise CheckFailure("mercury", "nonzero exit code")
+    if "panic:" in stderr or "Traceback" in stderr:
+        raise CheckFailure("mercury", "panic or traceback detected in stderr")
+    if not stdout or "\r" in stdout or not stdout.endswith("\n"):
+        raise CheckFailure("mercury", "stdout must use LF line endings and end with newline")
+    lines = stdout[:-1].split("\n")
+    if lines[-1] != "MERCURY_OK" or lines.count("MERCURY_OK") != 1:
+        raise CheckFailure("mercury", "missing final standalone MERCURY_OK")
+
+
+def verify_mercury_demo(launcher, package, invoke):
+    roma_bin = package / "roma-room"
+    janus_bin = package / "janus-room"
+    frames = package / "contract" / "docs" / "client-frames.json"
+    if not roma_bin.is_file() or not janus_bin.is_file():
+        raise CheckFailure("mercury", "missing packaged binary")
+    if not frames.is_file() or frames.is_symlink():
+        raise CheckFailure("mercury", "missing or invalid contract client-frames.json")
+    example = package / "service.example.json"
+    for flags in (
+        ("--room", "72"),
+        ("--idle",),
+        ("--player",),
+        ("--player-idle",),
+        ("--unlock",),
+        ("--admin",),
+        ("--inventory",),
+        ("--broadcast",),
+        ("--guild",),
+        ("--guild-health",),
+        ("--service", example),
+        ("--inspect", example),
+    ):
+        conflict = invoke(*launcher, "--mercury", *flags, timeout=15)
+        if conflict.returncode != 2 or conflict.stdout or not conflict.stderr:
+            raise CheckFailure("mercury", "conflicting mode accepted")
+    res = invoke(*launcher, "--mercury", timeout=60)
+    verify_mercury_demo_output(res.stdout, res.stderr, res.returncode)
+
+
+def verify_player_progression_output(stdout, stderr, returncode):
+    if returncode != 0:
+        raise CheckFailure("player_progression", "nonzero exit code")
+    if "panic:" in stderr:
+        raise CheckFailure("player_progression", "panic detected in stderr")
+    if not stdout or "\r" in stdout or not stdout.endswith("\n"):
+        raise CheckFailure("player_progression", "stdout must use LF line endings and end with newline")
+    lines = stdout[:-1].split("\n")
+    summary_match = _PROGRESSION_SUMMARY_RE.fullmatch(lines[-1])
+    if summary_match is None:
+        raise CheckFailure("player_progression", "missing valid final PROGRESSION WARNINGS line")
+    count = int(summary_match.group(1))
+    warning_lines = lines[:-1]
+    if len(warning_lines) != count:
+        raise CheckFailure("player_progression", "warning line count mismatch")
+    for line in warning_lines:
+        if _PROGRESSION_WARNING_LINE_RE.fullmatch(line) is None:
+            raise CheckFailure("player_progression", "malformed progression warning line")
+
+
+def verify_player_progression(player_bin, invoke):
+    if not player_bin.is_file():
+        raise CheckFailure("player_progression", "missing packaged binary")
+    res = invoke(player_bin, "--check-progression", timeout=60)
+    verify_player_progression_output(res.stdout, res.stderr, res.returncode)
+    for extra in (("--unexpected",), ("extra",), ("--admin",)):
+        bad = invoke(player_bin, "--check-progression", *extra, timeout=15)
+        if (bad.returncode == 0 or bad.stdout or not bad.stderr or
+                "panic:" in bad.stderr or "PROGRESSION WARNINGS" in bad.stdout):
+            raise CheckFailure("player_progression", "unexpected arguments accepted")
 
 
 def verify_gate_downlink_output(stdout, stderr, returncode):
@@ -626,9 +927,8 @@ def _run_registry_demo_check(package, invoke):
 def check(package, *, scope="full"):
     with tempfile.TemporaryDirectory() as empty:
         def invoke(*args, timeout=120, input_text=None):
-            kwargs = {"input": input_text} if input_text is not None else {"stdin": subprocess.DEVNULL}
-            return subprocess.run(args, cwd=empty, env={"HOME": empty, "PATH": empty},
-                                  capture_output=True, encoding="utf-8", timeout=timeout, **kwargs)
+            return run_subprocess(args, cwd=empty, env={"HOME": empty, "PATH": empty},
+                                  timeout=timeout, input_text=input_text)
 
         if scope == "r55":
             verify_deploy_config_bundle(package, invoke)
@@ -679,6 +979,12 @@ def check(package, *, scope="full"):
             verify_registry_cli(package / "roma-registry", "ROMA_REGISTRY_OK", invoke)
             verify_registry_cli(package / "lares-registry", "LARES_REGISTRY_OK", invoke)
             print("roma and lares multi-endpoint registry checks OK")
+
+            verify_contract_bundle(package)
+            print("authoritative contract 6-file manifest and SHA256 checks OK")
+
+            verify_startup_check(package, invoke)
+            print("startup 8-target classification and Room decoupling checks OK")
 
         _run_registry_demo_check(package, invoke)
         launcher = [sys.executable, "-I", package / "run.py"]
@@ -740,8 +1046,11 @@ def check(package, *, scope="full"):
 
         _run_admin_and_routes_checks(launcher, package, invoke)
 
+        verify_player_progression(package / "roma-player", invoke)
+        print("player progression reachability check OK")
+
         verify_player_delivery(package / "roma-player", invoke)
-        print("player settlement delivery check OK")
+        print("player settlement delivery dual-marker check OK")
         for _ in range(2):
             result = invoke(*launcher, "--broadcast")
             if (result.returncode or
@@ -782,6 +1091,20 @@ def check(package, *, scope="full"):
                 "完成" in missing_guild.stdout or not missing_guild.stderr):
             raise RuntimeError(f"missing guild binaries accepted: {missing_guild}")
         print("guild cross-server approval, same-ID isolation and cold-recovery checks OK")
+
+        verify_guild_health(launcher, package, invoke)
+        missing_guild_health = invoke(sys.executable, "-I", alone, "--guild-health", timeout=15)
+        if (missing_guild_health.returncode == 0 or "GUILD_HEALTH_OK" in missing_guild_health.stdout or
+                "完成" in missing_guild_health.stdout or not missing_guild_health.stderr):
+            raise CheckFailure("guild_health", "missing binaries accepted")
+        print("guild dedicated-store health degradation, room keepalive and recovery checks OK")
+
+        verify_mercury_demo(launcher, package, invoke)
+        missing_mercury = invoke(sys.executable, "-I", alone, "--mercury", timeout=15)
+        if (missing_mercury.returncode == 0 or "MERCURY_OK" in missing_mercury.stdout or
+                "完成" in missing_mercury.stdout or not missing_mercury.stderr):
+            raise CheckFailure("mercury", "missing binaries accepted")
+        print("mercury contract replay, guild interleaving and desync recovery checks OK")
 
         for flags in (("--player",), ("--idle",), ("--room", "72")):
             result = invoke(*launcher, "--unlock", *flags)
@@ -1057,9 +1380,24 @@ def check(package, *, scope="full"):
         print("invalid IDs and unavailable Room rejected")
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path)
     parser.add_argument("--scope", choices=("full", "r54", "r55"), default="full")
-    parsed = parser.parse_args()
-    check(parsed.package.resolve(), scope=parsed.scope)
+    parsed = parser.parse_args(argv)
+    try:
+        check(parsed.package.resolve(), scope=parsed.scope)
+    except CheckFailure as exc:
+        sys.stderr.write(f"roomdemo check failed: {exc.check_name}: {exc.reason}\n")
+        return 1
+    except subprocess.TimeoutExpired:
+        sys.stderr.write("roomdemo check failed: subprocess timed out\n")
+        return 1
+    except Exception:
+        sys.stderr.write("roomdemo check failed: unexpected verification error\n")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,4 +1,5 @@
 """Unit tests for safe template collection in build.py."""
+import ast
 from pathlib import Path
 import subprocess
 import sys
@@ -7,6 +8,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build
+import check
 
 
 def _init_fake_lares(root: Path):
@@ -87,6 +89,37 @@ class CollectTrackedAccountFilesTests(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 build.collect_tracked_account_files(lares)
+
+
+class RootPackagingTests(unittest.TestCase):
+    def test_root_manifest_bundles_self_contained_check_py(self):
+        self.assertEqual(
+            build.ROOT_FILES,
+            (
+                "run.py",
+                "check.py",
+                "README.md",
+                "SERVICES.md",
+                "service.example.json",
+                "gateway.example.json",
+            ),
+        )
+        checker = build.HERE / "check.py"
+        self.assertTrue(checker.is_file())
+        self.assertFalse(checker.is_symlink())
+        self.assertEqual(tuple(sorted(build.CONTRACT_FILES)), check._CONTRACT_FILES)
+
+        tree = ast.parse(checker.read_text(encoding="utf-8"), filename=str(checker))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".", 1)[0]
+                    self.assertIn(top, sys.stdlib_module_names, f"non-stdlib import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0, f"relative import forbidden in check.py: {node.module}")
+                if node.module:
+                    top = node.module.split(".", 1)[0]
+                    self.assertIn(top, sys.stdlib_module_names, f"non-stdlib import {node.module}")
 
 
 class StartupPackagingTests(unittest.TestCase):

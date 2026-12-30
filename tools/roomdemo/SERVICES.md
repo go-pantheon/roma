@@ -341,3 +341,15 @@ printf '%s\n' '{"uid":42,"store":"GooglePlay","transaction":"<original-transacti
   - **保留依赖不变**：Player（三层镜像载荷、游戏表哈希与缺表拒绝、含 `player-init`）、`settle` 三条命令与 R66 购买方配对、旧 `mercury/cmd`（`roomdemo/startup/mercury`）及独立包共享 `roomdemo/catalog/` 均继续保留对游戏数据表的依赖。
 - **离线双证与防误判边界**：保留 R60 离线双证及五类路径自检（`python3 -B roomdemo/startup/check.py`）——校验 `room` 二进制不含 `roma/gamedata.Load`/`main.loadGameData`/`roma/gen/gamedata` 符号，同时以 `player` 必含 `roma/gamedata.Load` 作阳性对照，并实跑 `-h`/`--help`、参数/模式拒绝以及省略 `-gamedata`（新路径 `-conf <dir>`）和合法/空/缺失/坏奖品四类旧 `-gamedata` 路径至 `stage=schema_verify`。由于 `player` 实际调用 `gamedata.Load` 晚于 `schema.Verify`，**不能仅凭 `stage=schema_verify` 证明 Player 依赖表或 Room 已解耦**，须结合二进制符号双证以及 `deploy/` 离线配置/载荷/启动器自检（`python3 -B roomdemo/registry/config_check.py`、`python3 -B roomdemo/registry/config_bundle.py` 与 `deploy/` 对应测试）共同确认。
 - **回退说明**：Roma 文档回退至 `0356f05`，`deploy/` 按 R67 改前快照还原；若仅本地独立包异常，另建空目录整体回退至 R66 独立包（`roomdemo-r66-darwin-arm64.tar.gz`），勿混用各版程序。
+
+### 本地检查器归并与双标记断言（R68）
+
+- **随包交付与单命令入口**：正式 `build.py` 将纯标准库、包内自足的 `check.py` 一并打包至 `roomdemo/check.py`（不依赖工作区源码、不修改被检包目录、不依赖外层文件）。空目录解包后直接运行 `python3 -B roomdemo/check.py roomdemo`，同时保留原有调用方式与 `--scope r54|r55`（`r54` 与 `r55` 不追加 `full` 范围的新增检查）。
+- **`full` 归并范围与严格断言**：在既有全部本地检查基础上串联五项检查并收紧 `--delivery` 断言：
+  - `contract/SHA256SUMS`：固定 6 文件清单（`docs/client-frames.json`、`docs/client-frames.md`、`module/modules.proto`、`packet/packet.proto`、`sequence/announcement.proto`、`sequence/guild.proto`），严格核对字典序排序、LF 行尾、64 位小写 hex 实际 SHA-256 及磁盘文件精确集合（拒绝缺漏、重复、多余文件/目录、符号链接与路径越界）。
+  - `roomdemo/startup/check.py`：精确核对 8 项 `startup ok: <target>` 与末行 `STARTUP_OK`，并验证拒绝 `--unexpected`。
+  - `--guild-health` 与 `--mercury`：核对互斥冲突、关键里程碑/唯一末行标记（`GUILD_HEALTH_OK` / `MERCURY_OK`）、坏参拒绝及缺少二进制拒报。
+  - `--check-progression`：允许 `PROGRESSION WARNINGS 0` 及合法非零告警数（行数与末行总数精确匹配且格式严格），拒绝伪后缀、前导零、错数与额外参数。
+  - `--delivery`：允许前置业务输出，但末两行必须依次且唯一为 `DELIVERY_DIAG_OK` 与 `DELIVERY_OK`（拒绝单标记、倒序、间隔、重复、伪后缀及 CRLF）。
+- **原始字节换行保护与脱敏失败摘要**：子进程输出先按原始字节捕获再解码，保留 `\r`/`\r\n` 防止伪行尾通过；CLI 失败仅向 `stderr` 输出固定摘要行并退出 `1`，不回显原始异常、子进程输出或路径。
+- **边界与回退**：本项仅为本地离线归并检查器，不新增在线门槛或生产门；外层发行包 `SHA256SUMS` 前后不变性由包外验收核对。Roma 源码回退至 `6160b4c`，独立包异常时另建空目录整体回退至 R67 独立包（`roomdemo-r67-darwin-arm64.tar.gz`），勿混用各版程序。

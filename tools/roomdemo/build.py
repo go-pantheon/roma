@@ -12,6 +12,14 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROMA = HERE.parents[1]
+ROOT_FILES = (
+    "run.py",
+    "check.py",
+    "README.md",
+    "SERVICES.md",
+    "service.example.json",
+    "gateway.example.json",
+)
 CONTRACT_FILES = (
     "packet/packet.proto",
     "module/modules.proto",
@@ -235,8 +243,11 @@ def build(janus, lares, deploy, output, api_client=None):
                  "-o", package / name, source],
                 cwd=repo, env=env, check=True,
             )
-        for name in ["run.py", "README.md", "SERVICES.md", "service.example.json", "gateway.example.json"]:
-            shutil.copyfile(HERE / name, package / name)
+        for name in ROOT_FILES:
+            src = HERE / name
+            if not src.is_file() or src.is_symlink():
+                raise FileNotFoundError(f"missing roomdemo root file: {src}")
+            shutil.copyfile(src, package / name)
         catalog = package / "catalog"
         catalog.mkdir()
         for src in (ROMA / "gen/gamedata/json").glob("*.json"):
