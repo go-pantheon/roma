@@ -503,6 +503,62 @@ class VerifyGuildDemoTests(unittest.TestCase):
                     check.verify_guild_demo(launcher, pkg, fake_invoke)
 
 
+class VerifyDeployConfigBundleTests(unittest.TestCase):
+    VALID_OUTPUT = "multi-service config bundle self-check passed\nBUNDLE_OK\n"
+
+    def test_accepts_valid_bundle_output_and_previews(self):
+        check.verify_deploy_config_bundle_output(self.VALID_OUTPUT, "", 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            reg = pkg / "registry"
+            reg.mkdir()
+            for name in check._REGISTRY_FILES:
+                (reg / name).write_text("# stub\n", encoding="utf-8")
+            calls = []
+
+            def fake_invoke(*args, timeout=None):
+                calls.append((args, timeout))
+                if len(args) == 3:
+                    return subprocess.CompletedProcess(args, 0, self.VALID_OUTPUT, "")
+                if len(args) == 5 and args[3] == "--mode" and args[4] in ("default", "extended"):
+                    return subprocess.CompletedProcess(args, 0, '{"mode": "' + args[4] + '"}\n', "")
+                return subprocess.CompletedProcess(args, 2, "", "usage error\n")
+
+            check.verify_deploy_config_bundle(pkg, fake_invoke)
+            self.assertEqual(len(calls), 4)
+            self.assertEqual(calls[0][0], (sys.executable, "-B", reg / "config_bundle.py"))
+            self.assertEqual(calls[1][0], (sys.executable, "-B", reg / "config_bundle.py", "--mode", "default"))
+            self.assertEqual(calls[2][0], (sys.executable, "-B", reg / "config_bundle.py", "--mode", "extended"))
+            self.assertEqual(calls[3][0], (sys.executable, "-B", reg / "config_bundle.py", "--unexpected"))
+
+    def test_rejects_bad_bundle_output_or_preview(self):
+        for name, out, err, code in (
+            ("nonzero_exit", self.VALID_OUTPUT, "", 1),
+            ("missing_marker", "ok\n", "", 0),
+            ("duplicate_marker", self.VALID_OUTPUT + "BUNDLE_OK\n", "", 0),
+            ("traceback", self.VALID_OUTPUT, "Traceback\n", 0),
+        ):
+            with self.subTest(case=name), self.assertRaises(RuntimeError):
+                check.verify_deploy_config_bundle_output(out, err, code)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            reg = pkg / "registry"
+            reg.mkdir()
+            for name in check._REGISTRY_FILES:
+                (reg / name).write_text("# stub\n", encoding="utf-8")
+
+            def leaked_preview(*args, timeout=None):
+                if len(args) == 3:
+                    return subprocess.CompletedProcess(args, 0, self.VALID_OUTPUT, "")
+                if len(args) == 5 and args[4] == "default":
+                    return subprocess.CompletedProcess(args, 0, "-----" + "BEGIN PRIVATE KEY" + "-----\n", "")
+                return subprocess.CompletedProcess(args, 2, "", "usage\n")
+
+            with self.assertRaises(RuntimeError):
+                check.verify_deploy_config_bundle(pkg, leaked_preview)
+
+
 class VerifyDeployConfigCheckTests(unittest.TestCase):
     VALID_OUTPUT = (
         "双不可变 Secret 挂载与精确键集校验通过\n"

@@ -394,6 +394,7 @@ _REGISTRY_FILES = (
     "startup.py",
     "apps.py",
     "config_check.py",
+    "config_bundle.py",
 )
 _ACCOUNT_TEMPLATE_FILES = ("config.yaml", "registry.yaml", "secret.yaml")
 _ACCOUNT_SENSITIVE_KEYS = frozenset({
@@ -407,6 +408,37 @@ _ACCOUNT_SENSITIVE_KEYS = frozenset({
 })
 _ACCOUNT_REQUIRED_PLACEHOLDER_KEYS = frozenset({"token_key", "session_key", "platform_key"})
 _ACCOUNT_YAML_KV = re.compile(r"^\s*([A-Za-z0-9_]+)\s*:\s*(.*)$")
+
+
+def verify_deploy_config_bundle_output(stdout, stderr, returncode):
+    if returncode != 0 or "panic:" in stderr or "Traceback" in stderr:
+        raise RuntimeError(f"deploy config_bundle failed: exit={returncode}")
+    if not stdout or "\r" in stdout or not stdout.endswith("\n"):
+        raise RuntimeError("deploy config_bundle stdout must use LF line endings and end with newline")
+    lines = stdout[:-1].split("\n")
+    if lines[-1] != "BUNDLE_OK" or lines.count("BUNDLE_OK") != 1:
+        raise RuntimeError(f"deploy config_bundle missing final standalone 'BUNDLE_OK': {lines[-5:]!r}")
+
+
+def verify_deploy_config_bundle(package, invoke):
+    registry_dir = package / "registry"
+    for name in _REGISTRY_FILES:
+        path = registry_dir / name
+        if not path.is_file() or path.is_symlink():
+            raise RuntimeError(f"missing packaged registry file: {name}")
+    script = registry_dir / "config_bundle.py"
+    res = invoke(sys.executable, "-B", script, timeout=60)
+    verify_deploy_config_bundle_output(res.stdout, res.stderr, res.returncode)
+    for mode in ("default", "extended"):
+        preview = invoke(sys.executable, "-B", script, "--mode", mode, timeout=60)
+        if (preview.returncode != 0 or not preview.stdout or not preview.stdout.strip() or
+                "\r" in preview.stdout or "Traceback" in preview.stderr or "panic:" in preview.stderr or
+                "-----BEGIN " in preview.stdout):
+            raise RuntimeError(f"deploy config_bundle --mode {mode} preview failed: exit={preview.returncode}")
+    bad = invoke(sys.executable, "-B", script, "--unexpected", timeout=15)
+    if (bad.returncode == 0 or "BUNDLE_OK" in bad.stdout or
+            not bad.stderr or "Traceback" in bad.stderr or "panic:" in bad.stderr):
+        raise RuntimeError(f"unexpected deploy config_bundle arguments accepted: exit={bad.returncode}")
 
 
 def verify_deploy_config_check_output(stdout, stderr, returncode):
@@ -564,12 +596,48 @@ def _run_admin_and_routes_checks(launcher, package, invoke):
     print("player HTTP admin routes closed-set check OK")
 
 
+def _run_registry_demo_check(package, invoke):
+    registry_dir = package / "registry"
+    registry_script = registry_dir / "registry_demo.py"
+    # Use -B (not -I) so flat sibling imports inside roomdemo/registry resolve cleanly.
+    registry = invoke(sys.executable, "-B", registry_script)
+    for marker in (
+        "正式状态转换与校验均由 controller.py 和 registration.py 执行",
+        "两代正常启停与同名重启通过：7 节点（含 broadcaster-0/notice-0）",
+        "两代进程身份完全隔离",
+        "写前预检拒绝通过：不支持布局/槽位、缺失广播来源名单及公告建表前提均在启动写前阻断",
+        "外来标记拒绝通过：外来 pending 标记在预检拒启且原样保留，外来广播投票在注册核验拒绝并阻断清理",
+        "错代拒绝通过：排空回执代次不匹配立即中止，0 次清理事务，7 条 pending 完整保留",
+        "未排空拒绝通过：在途未归零且 readyz 未关闭时立即中止，0 次清理事务，7 条 pending 完整保留",
+        "业务失败拒绝通过：released 完成后业务核账返回未知立即中止，0 次清理事务，7 条 pending 完整保留",
+        "清理后丢回复重建阻断通过：单次提交丢回复后持久化意图生效，重建控制器仅允许只读 status 查询，阻断重发与重启",
+    ):
+        if registry.returncode or marker not in registry.stdout:
+            raise RuntimeError(f"registry controller demo missing {marker!r}: {registry}")
+    if registry.returncode:
+        raise RuntimeError(f"registry controller demo failed: {registry}")
+    verify_registry_demo_markers(registry.stdout)
+    bad_registry = invoke(sys.executable, "-B", registry_script, "--unexpected")
+    if bad_registry.returncode != 2 or bad_registry.stdout or not bad_registry.stderr:
+        raise RuntimeError(f"unexpected registry demo arguments accepted: {bad_registry}")
+    print("registry controller lifecycle, isolation and refusal checks OK")
+
+
 def check(package, *, scope="full"):
     with tempfile.TemporaryDirectory() as empty:
         def invoke(*args, timeout=120, input_text=None):
             kwargs = {"input": input_text} if input_text is not None else {"stdin": subprocess.DEVNULL}
             return subprocess.run(args, cwd=empty, env={"HOME": empty, "PATH": empty},
                                   capture_output=True, encoding="utf-8", timeout=timeout, **kwargs)
+
+        if scope == "r55":
+            verify_deploy_config_bundle(package, invoke)
+            print("deploy multi-service config bundle self-check and redacted previews OK")
+            verify_deploy_config_check(package, invoke)
+            print("deploy dual-secret config self-check OK")
+            _run_registry_demo_check(package, invoke)
+            print("R55 targeted scope checks OK")
+            return
 
         config = [package / "janus-registration", package / "gateway.example.json", "192.0.2.8", "42"]
         ep = "etcd-a:2379"
@@ -595,6 +663,9 @@ def check(package, *, scope="full"):
             raise RuntimeError(f"unexpected notice demo arguments accepted: {bad_notice}")
         print("lares notice admission, log sanitization and drain OK")
 
+        verify_deploy_config_bundle(package, invoke)
+        print("deploy multi-service config bundle self-check and redacted previews OK")
+
         verify_deploy_config_check(package, invoke)
         print("deploy dual-secret config self-check OK")
 
@@ -609,30 +680,7 @@ def check(package, *, scope="full"):
             verify_registry_cli(package / "lares-registry", "LARES_REGISTRY_OK", invoke)
             print("roma and lares multi-endpoint registry checks OK")
 
-        registry_dir = package / "registry"
-        registry_script = registry_dir / "registry_demo.py"
-        # Use -B (not -I) so flat sibling imports inside roomdemo/registry resolve cleanly.
-        registry = invoke(sys.executable, "-B", registry_script)
-        for marker in (
-            "正式状态转换与校验均由 controller.py 和 registration.py 执行",
-            "两代正常启停与同名重启通过：7 节点（含 broadcaster-0/notice-0）",
-            "两代进程身份完全隔离",
-            "写前预检拒绝通过：不支持布局/槽位、缺失广播来源名单及公告建表前提均在启动写前阻断",
-            "外来标记拒绝通过：外来 pending 标记在预检拒启且原样保留，外来广播投票在注册核验拒绝并阻断清理",
-            "错代拒绝通过：排空回执代次不匹配立即中止，0 次清理事务，7 条 pending 完整保留",
-            "未排空拒绝通过：在途未归零且 readyz 未关闭时立即中止，0 次清理事务，7 条 pending 完整保留",
-            "业务失败拒绝通过：released 完成后业务核账返回未知立即中止，0 次清理事务，7 条 pending 完整保留",
-            "清理后丢回复重建阻断通过：单次提交丢回复后持久化意图生效，重建控制器仅允许只读 status 查询，阻断重发与重启",
-        ):
-            if registry.returncode or marker not in registry.stdout:
-                raise RuntimeError(f"registry controller demo missing {marker!r}: {registry}")
-        if registry.returncode:
-            raise RuntimeError(f"registry controller demo failed: {registry}")
-        verify_registry_demo_markers(registry.stdout)
-        bad_registry = invoke(sys.executable, "-B", registry_script, "--unexpected")
-        if bad_registry.returncode != 2 or bad_registry.stdout or not bad_registry.stderr:
-            raise RuntimeError(f"unexpected registry demo arguments accepted: {bad_registry}")
-        print("registry controller lifecycle, isolation and refusal checks OK")
+        _run_registry_demo_check(package, invoke)
         launcher = [sys.executable, "-I", package / "run.py"]
         example = package / "service.example.json"
         for mode in ("--service", "--inspect"):
@@ -1012,6 +1060,6 @@ def check(package, *, scope="full"):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path)
-    parser.add_argument("--scope", choices=("full", "r54"), default="full")
+    parser.add_argument("--scope", choices=("full", "r54", "r55"), default="full")
     parsed = parser.parse_args()
     check(parsed.package.resolve(), scope=parsed.scope)

@@ -49,7 +49,7 @@ kcp://H:7003
 
 包内 `roomdemo/account/configs.tmpl/{config.yaml,registry.yaml,secret.yaml}` 仅包含受 Git 跟踪的安全示例占位模板，不包含任何真实密钥或本地连接信息；开发者须自行提供 PostgreSQL、Redis、etcd 地址及 AES 密钥凭据。Account 服务在默认 `verify` 模式下经 `Scan → serve` 校验健康端口、可注册业务地址（`8100`/`9100`）与全部必填配置，缺项即拒绝启动；`PANTHEON_SCHEMA_MODE=init` 一次性建表流程保持不变。
 
-关于 `deploy/` 为 Room 与 Player 拆分双不可变 Secret（`Secret/{name}` 仅含唯一 `config.json` 直接只读挂载 `/conf`、`Secret/{name}-uuids` 仅含 `user_uuid`/`spaces_uuid` 通过 `secretKeyRef` 注入），可运行包内 `python3 -B roomdemo/registry/config_check.py` 执行离线部署配置自检（末行输出 `CONFIG_OK`）。
+关于 `deploy/` 为 Room 与 Player 拆分双不可变 Secret（`Secret/{name}` 仅含唯一 `config.json` 直接只读挂载 `/conf`、`Secret/{name}-uuids` 仅含 `user_uuid`/`spaces_uuid` 通过 `secretKeyRef` 注入），可运行包内 `python3 -B roomdemo/registry/config_check.py` 执行离线部署配置自检（末行输出 `CONFIG_OK`）；如需离线生成与校验默认四服务或显式 `sim/smoke` 六服务（含 Notice/Broadcaster 及 R49–R53 跨侧配置契约）脱敏预览，可运行 `python3 -B roomdemo/registry/config_bundle.py`（末行输出 `BUNDLE_OK`，支持 `--mode default` / `--mode extended`）。
 
 | 字段 | 类型 | 约束 |
 | --- | --- | --- |

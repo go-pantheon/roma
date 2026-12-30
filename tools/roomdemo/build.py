@@ -21,6 +21,7 @@ REGISTRY_FILES = (
     "startup.py",
     "apps.py",
     "config_check.py",
+    "config_bundle.py",
 )
 ACCOUNT_README = "app/account/README.md"
 ACCOUNT_TEMPLATE_DIR = "app/account/configs.tmpl"
