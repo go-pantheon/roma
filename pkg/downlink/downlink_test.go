@@ -101,6 +101,82 @@ func unsetEnvForTest(t *testing.T, key string) error {
 	return os.Unsetenv(key)
 }
 
+func TestResolveBroadcastDiscoveryAndConfig(t *testing.T) {
+	t.Parallel()
+
+	lookupOf := func(m map[string]string) func(string) (string, bool) {
+		return func(key string) (string, bool) {
+			v, ok := m[key]
+			return v, ok
+		}
+	}
+
+	enabled, err := ResolveBroadcastDiscovery(lookupOf(nil))
+	require.NoError(t, err)
+	require.False(t, enabled)
+
+	enabled, err = ResolveBroadcastDiscovery(lookupOf(map[string]string{BroadcastDiscoveryEnv: "1"}))
+	require.NoError(t, err)
+	require.True(t, enabled)
+
+	for _, bad := range []string{"", " ", "0", "true", "false", " 1", "1 ", "01", "2"} {
+		_, err := ResolveBroadcastDiscovery(lookupOf(map[string]string{BroadcastDiscoveryEnv: bad}))
+		require.Errorf(t, err, "expected ResolveBroadcastDiscovery(%q) to fail", bad)
+	}
+
+	cfg, err := ResolveBroadcastConfig(lookupOf(nil))
+	require.NoError(t, err)
+	require.Equal(t, BroadcastModeRedis, cfg.Mode)
+	require.Nil(t, cfg.Gates)
+
+	cfg, err = ResolveBroadcastConfig(lookupOf(map[string]string{BroadcastDiscoveryEnv: "1"}))
+	require.NoError(t, err)
+	require.Equal(t, BroadcastModeDiscovery, cfg.Mode)
+	require.Nil(t, cfg.Gates)
+
+	cfg, err = ResolveBroadcastConfig(lookupOf(map[string]string{BroadcastGatesEnv: "10.0.0.1:9001,10.0.0.2:9002"}))
+	require.NoError(t, err)
+	require.Equal(t, BroadcastModeStatic, cfg.Mode)
+	require.Equal(t, []string{"10.0.0.1:9001", "10.0.0.2:9002"}, cfg.Gates)
+
+	for _, badEnv := range []map[string]string{
+		{BroadcastDiscoveryEnv: ""},
+		{BroadcastDiscoveryEnv: "0"},
+		{BroadcastDiscoveryEnv: "true"},
+		{BroadcastDiscoveryEnv: "1", BroadcastGatesEnv: "127.0.0.1:9001"},
+		{BroadcastDiscoveryEnv: "1", BroadcastGatesEnv: ""},
+		{BroadcastDiscoveryEnv: "0", BroadcastGatesEnv: "127.0.0.1:9001"},
+		{BroadcastGatesEnv: ""},
+	} {
+		_, err := ResolveBroadcastConfig(lookupOf(badEnv))
+		require.Errorf(t, err, "expected ResolveBroadcastConfig(%v) to fail", badEnv)
+	}
+}
+
+//nolint:paralleltest // modifies process environment via t.Setenv.
+func TestLoadBroadcastConfigFromEnv(t *testing.T) {
+	t.Run("redis default when both unset", func(t *testing.T) {
+		require.NoError(t, unsetEnvForTest(t, BroadcastDiscoveryEnv))
+		require.NoError(t, unsetEnvForTest(t, BroadcastGatesEnv))
+		cfg, err := LoadBroadcastConfigFromEnv()
+		require.NoError(t, err)
+		require.Equal(t, BroadcastModeRedis, cfg.Mode)
+	})
+	t.Run("discovery enabled", func(t *testing.T) {
+		require.NoError(t, unsetEnvForTest(t, BroadcastGatesEnv))
+		t.Setenv(BroadcastDiscoveryEnv, "1")
+		cfg, err := LoadBroadcastConfigFromEnv()
+		require.NoError(t, err)
+		require.Equal(t, BroadcastModeDiscovery, cfg.Mode)
+	})
+	t.Run("coexistence rejected", func(t *testing.T) {
+		t.Setenv(BroadcastDiscoveryEnv, "1")
+		t.Setenv(BroadcastGatesEnv, "127.0.0.1:9001")
+		_, err := LoadBroadcastConfigFromEnv()
+		require.Error(t, err)
+	})
+}
+
 func TestValidateAnnouncement(t *testing.T) {
 	t.Parallel()
 

@@ -86,7 +86,10 @@ func (r *PubDomain) BroadcastWithReport(ctx context.Context, color string, sid i
 	if err != nil {
 		return downlink.Report{}, fmt.Errorf("%w: %w", ErrInvalidAnnouncement, err)
 	}
-	report := r.dispatcher.Broadcast(ctx, color, sid, body)
+	report, err := r.dispatcher.BroadcastWithError(ctx, color, sid, body)
+	if err != nil {
+		return downlink.Report{}, err
+	}
 	if !report.AllAccepted() {
 		return report, errors.New("direct gate broadcast incomplete")
 	}

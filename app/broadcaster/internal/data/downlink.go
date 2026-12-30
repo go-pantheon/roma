@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	v1 "github.com/go-pantheon/roma/gen/api/server/broadcaster/service/push/v1"
@@ -17,24 +18,32 @@ type gateTarget struct {
 	cc   *grpc.ClientConn
 }
 
-// GateDispatcher fans out validated public announcements directly to a static
-// ordered set of trusted Janus gate gRPC endpoints, once per gate, with no retry.
+// GateDispatcher fans out validated public announcements directly to either a
+// static ordered set of trusted Janus gate gRPC endpoints or a per-batch
+// consistent etcd discovery snapshot, once per gate, with no retry.
 type GateDispatcher struct {
-	targets []gateTarget
-	timeout time.Duration
+	targets   []gateTarget
+	discovery *gateDiscovery
+	timeout   time.Duration
+	closed    atomic.Bool
 }
 
-// NewGateDispatcherFromEnv constructs a GateDispatcher when PANTHEON_BROADCAST_GATES
-// is set. When unset, it returns (nil, noop, nil) so legacy Redis broadcast remains active.
+// NewGateDispatcherFromEnv constructs a static GateDispatcher when
+// PANTHEON_BROADCAST_GATES is set. When neither static nor discovery is set,
+// it returns (nil, noop, nil) so legacy Redis broadcast remains active.
 func NewGateDispatcherFromEnv() (*GateDispatcher, func(), error) {
-	gates, err := downlink.LoadGatesFromEnv()
+	cfg, err := downlink.LoadBroadcastConfigFromEnv()
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(gates) == 0 {
+	switch cfg.Mode {
+	case downlink.BroadcastModeRedis:
 		return nil, func() {}, nil
+	case downlink.BroadcastModeStatic:
+		return NewGateDispatcher(cfg.Gates)
+	default:
+		return nil, nil, errors.New("broadcast discovery requires etcd snapshot source and scope")
 	}
-	return NewGateDispatcher(gates)
 }
 
 // NewGateDispatcher validates static IPv4:port targets and prepares direct
@@ -73,9 +82,9 @@ func NewGateDispatcher(gates []string, opts ...grpc.DialOption) (*GateDispatcher
 	}, cleanup, nil
 }
 
-// Enabled reports whether direct gate broadcast mode is active.
+// Enabled reports whether direct gate broadcast mode (static or discovery) is active.
 func (d *GateDispatcher) Enabled() bool {
-	return d != nil && len(d.targets) > 0
+	return d != nil && (len(d.targets) > 0 || d.discovery != nil)
 }
 
 // SetTimeout overrides the per-gate bounded call timeout (for testing).
@@ -85,11 +94,21 @@ func (d *GateDispatcher) SetTimeout(timeout time.Duration) {
 	}
 }
 
-// Broadcast invokes Janus PushService.Push once per configured gate with a
-// bounded per-gate timeout, preserving exact configured gate order.
+// Broadcast invokes Janus PushService.Push once per target gate with a bounded
+// per-gate timeout, preserving deterministic gate order.
 func (d *GateDispatcher) Broadcast(ctx context.Context, color string, sid int64, body *v1.PushBody) downlink.Report {
+	report, _ := d.BroadcastWithError(ctx, color, sid, body)
+	return report
+}
+
+// BroadcastWithError performs one direct gate broadcast batch and returns any
+// pre-delivery domain or discovery snapshot failure without a partial report.
+func (d *GateDispatcher) BroadcastWithError(ctx context.Context, color string, sid int64, body *v1.PushBody) (downlink.Report, error) {
 	if !d.Enabled() {
-		return downlink.Report{}
+		return downlink.Report{}, nil
+	}
+	if d.discovery != nil {
+		return d.broadcastDiscovery(ctx, color, sid, body)
 	}
 	timeout := d.timeout
 	if timeout <= 0 {
@@ -107,5 +126,5 @@ func (d *GateDispatcher) Broadcast(ctx context.Context, color string, sid int64,
 		}(i, target)
 	}
 	wg.Wait()
-	return downlink.Report{Results: results}
+	return downlink.Report{Results: results}, nil
 }

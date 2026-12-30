@@ -181,6 +181,88 @@ data:
 			forbidden: []string{"hidden-sid-color", "broadcaster-0", "PANTHEON_SID", "07", "panic"},
 		},
 		{
+			name: "invalid_broadcast_discovery_empty",
+			args: []string{"-conf", "../../configs.tmpl"},
+			env: []string{
+				"PANTHEON_SCHEMA_MODE=verify",
+				"PANTHEON_NODE=broadcaster-0",
+				"PANTHEON_POD_IP=10.42.0.2",
+				"PANTHEON_COLOR=hidden-disc-color",
+				"PANTHEON_REDIS_ADDR=127.0.0.1:6379",
+				"PANTHEON_ETCD_ENDPOINT=127.0.0.1:2379",
+				"PANTHEON_BROADCAST_DISCOVERY=",
+			},
+			wantCode:  1,
+			wantStage: startup.StageConfigRequired,
+			forbidden: []string{"hidden-disc-color", "broadcaster-0", "PANTHEON_BROADCAST_DISCOVERY", "panic"},
+		},
+		{
+			name: "invalid_broadcast_discovery_value",
+			args: []string{"-conf", "../../configs.tmpl"},
+			env: []string{
+				"PANTHEON_SCHEMA_MODE=verify",
+				"PANTHEON_NODE=broadcaster-0",
+				"PANTHEON_POD_IP=10.42.0.2",
+				"PANTHEON_COLOR=hidden-disc-val",
+				"PANTHEON_REDIS_ADDR=127.0.0.1:6379",
+				"PANTHEON_ETCD_ENDPOINT=127.0.0.1:2379",
+				"PANTHEON_BROADCAST_DISCOVERY=true",
+			},
+			wantCode:  1,
+			wantStage: startup.StageConfigRequired,
+			forbidden: []string{"hidden-disc-val", "broadcaster-0", "PANTHEON_BROADCAST_DISCOVERY", "panic"},
+		},
+		{
+			name: "broadcast_discovery_and_static_coexist",
+			args: []string{"-conf", "../../configs.tmpl"},
+			env: []string{
+				"PANTHEON_SCHEMA_MODE=verify",
+				"PANTHEON_NODE=broadcaster-0",
+				"PANTHEON_POD_IP=10.42.0.2",
+				"PANTHEON_COLOR=hidden-coexist-color",
+				"PANTHEON_REDIS_ADDR=127.0.0.1:6379",
+				"PANTHEON_ETCD_ENDPOINT=127.0.0.1:2379",
+				"PANTHEON_BROADCAST_DISCOVERY=1",
+				"PANTHEON_BROADCAST_GATES=127.0.0.1:9100",
+			},
+			wantCode:  1,
+			wantStage: startup.StageConfigRequired,
+			forbidden: []string{"hidden-coexist-color", "127.0.0.1:9100", "PANTHEON_BROADCAST_GATES", "panic"},
+		},
+		{
+			name: "broadcast_discovery_invalid_label_color",
+			args: []string{"-conf", "../../configs.tmpl"},
+			env: []string{
+				"PANTHEON_SCHEMA_MODE=verify",
+				"PANTHEON_NODE=broadcaster-0",
+				"PANTHEON_POD_IP=10.42.0.2",
+				"PANTHEON_COLOR=BadColor_R76",
+				"PANTHEON_REDIS_ADDR=127.0.0.1:6379",
+				"PANTHEON_ETCD_ENDPOINT=127.0.0.1:2379",
+				"PANTHEON_BROADCAST_DISCOVERY=1",
+			},
+			wantCode:  1,
+			wantStage: startup.StageConfigRequired,
+			forbidden: []string{"BadColor_R76", "broadcaster-0", "panic"},
+		},
+		{
+			name: "broadcast_discovery_invalid_label_profile",
+			args: []string{"-conf", "../../configs.tmpl"},
+			env: []string{
+				"PANTHEON_SCHEMA_MODE=verify",
+				"PANTHEON_NODE=broadcaster-0",
+				"PANTHEON_POD_IP=10.42.0.2",
+				"PANTHEON_PROFILE=-BadProfile",
+				"PANTHEON_COLOR=blue",
+				"PANTHEON_REDIS_ADDR=127.0.0.1:6379",
+				"PANTHEON_ETCD_ENDPOINT=127.0.0.1:2379",
+				"PANTHEON_BROADCAST_DISCOVERY=1",
+			},
+			wantCode:  1,
+			wantStage: startup.StageConfigRequired,
+			forbidden: []string{"-BadProfile", "broadcaster-0", "panic"},
+		},
+		{
 			name: "dependency_init_after_xlog",
 			args: []string{"-conf", "../../configs.tmpl"},
 			env: []string{
@@ -634,6 +716,30 @@ func TestInvalidBroadcastGatesRejectsStartup(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+//nolint:paralleltest // mutates process environment via t.Setenv.
+func TestInvalidBroadcastDiscoveryRejectsStartup(t *testing.T) {
+	t.Setenv("PANTHEON_SCHEMA_MODE", "verify")
+	for _, bad := range []string{"", " ", "0", "true", " 1"} {
+		t.Run("val="+bad, func(t *testing.T) {
+			t.Setenv("PANTHEON_BROADCAST_DISCOVERY", bad)
+			err := run("../../configs.tmpl")
+			require.Error(t, err)
+			stage, ok := startup.StageOf(err)
+			require.True(t, ok)
+			require.Equal(t, startup.StageConfigRequired, stage)
+		})
+	}
+	t.Run("coexist_with_static_gates", func(t *testing.T) {
+		t.Setenv("PANTHEON_BROADCAST_DISCOVERY", "1")
+		t.Setenv("PANTHEON_BROADCAST_GATES", "127.0.0.1:9001")
+		err := run("../../configs.tmpl")
+		require.Error(t, err)
+		stage, ok := startup.StageOf(err)
+		require.True(t, ok)
+		require.Equal(t, startup.StageConfigRequired, stage)
+	})
 }
 
 //nolint:paralleltest // newApp sets the process-wide gRPC endpoint.

@@ -52,7 +52,7 @@ func initApp(srv *conf.Server, label *conf.Label, registry *conf.Registry, dataC
 		cleanup()
 		return nil, nil, err
 	}
-	gateDispatcher, cleanup5, err := data.NewGateDispatcherFromEnv()
+	gateDispatcher, cleanup5, err := data.NewGateDispatcherForBroadcaster(client, label, scope)
 	if err != nil {
 		cleanup4()
 		cleanup3()

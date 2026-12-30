@@ -21,8 +21,9 @@ import (
 )
 
 const (
-	BroadcastGatesEnv = "PANTHEON_BROADCAST_GATES"
-	MaxGates          = 16
+	BroadcastGatesEnv     = "PANTHEON_BROADCAST_GATES"
+	BroadcastDiscoveryEnv = "PANTHEON_BROADCAST_DISCOVERY"
+	MaxGates              = 16
 
 	AnnouncementMod      int32 = int32(climod.ModuleID_Announcement)
 	AnnouncementSeq      int32 = int32(cliseq.AnnouncementSeq_PublicNotice)
@@ -123,6 +124,75 @@ func ParseReport(md metadata.MD, rpcErr error) (Report, error) {
 		return Report{}, unavailable
 	}
 	return report, rpcErr
+}
+
+// BroadcastMode selects how Broadcaster delivers Broadcast announcements.
+type BroadcastMode int
+
+const (
+	BroadcastModeRedis BroadcastMode = iota
+	BroadcastModeStatic
+	BroadcastModeDiscovery
+)
+
+// BroadcastConfig holds the validated Broadcaster direct-delivery env settings.
+type BroadcastConfig struct {
+	Mode  BroadcastMode
+	Gates []string
+}
+
+// LoadBroadcastDiscoveryFromEnv reads PANTHEON_BROADCAST_DISCOVERY.
+// Unset returns (false, nil); only exact "1" returns (true, nil); any other
+// explicit value (including "", "0", "true", or whitespace) returns an error.
+func LoadBroadcastDiscoveryFromEnv() (bool, error) {
+	return ResolveBroadcastDiscovery(os.LookupEnv)
+}
+
+// ResolveBroadcastDiscovery resolves PANTHEON_BROADCAST_DISCOVERY using lookup.
+func ResolveBroadcastDiscovery(lookup func(string) (string, bool)) (bool, error) {
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	raw, ok := lookup(BroadcastDiscoveryEnv)
+	if !ok {
+		return false, nil
+	}
+	if raw == "1" {
+		return true, nil
+	}
+	return false, fmt.Errorf("invalid %s: must be unset or 1", BroadcastDiscoveryEnv)
+}
+
+// LoadBroadcastConfigFromEnv validates PANTHEON_BROADCAST_GATES and
+// PANTHEON_BROADCAST_DISCOVERY together, rejecting coexistence or invalid values.
+func LoadBroadcastConfigFromEnv() (BroadcastConfig, error) {
+	return ResolveBroadcastConfig(os.LookupEnv)
+}
+
+// ResolveBroadcastConfig validates static and discovery broadcast env variables.
+func ResolveBroadcastConfig(lookup func(string) (string, bool)) (BroadcastConfig, error) {
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	discovery, err := ResolveBroadcastDiscovery(lookup)
+	if err != nil {
+		return BroadcastConfig{}, err
+	}
+	rawGates, hasGates := lookup(BroadcastGatesEnv)
+	if hasGates {
+		if discovery {
+			return BroadcastConfig{}, fmt.Errorf("invalid broadcast config: %s and %s cannot both be set", BroadcastGatesEnv, BroadcastDiscoveryEnv)
+		}
+		gates, err := ParseGates(rawGates)
+		if err != nil {
+			return BroadcastConfig{}, err
+		}
+		return BroadcastConfig{Mode: BroadcastModeStatic, Gates: gates}, nil
+	}
+	if discovery {
+		return BroadcastConfig{Mode: BroadcastModeDiscovery}, nil
+	}
+	return BroadcastConfig{Mode: BroadcastModeRedis}, nil
 }
 
 // LoadGatesFromEnv reads PANTHEON_BROADCAST_GATES.

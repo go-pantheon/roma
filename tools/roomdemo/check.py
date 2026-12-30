@@ -904,15 +904,26 @@ def verify_player_progression(player_bin, invoke):
 
 
 _DOWNLINK_MARKERS = ("DOWNLINK_OK", "DOWNLINK_SLOW_OK", "DOWNLINK_TRANSPORT_OK")
+_DOWNLINK_DISCOVERY_MARKER = "DOWNLINK_DISCOVERY_OK"
+_ALL_DOWNLINK_MARKERS = (*_DOWNLINK_MARKERS, _DOWNLINK_DISCOVERY_MARKER)
+_ALL_BROADCAST_DOWNLINK_MARKERS = (
+    "DOWNLINK_SENT",
+    "DOWNLINK_PARTIAL",
+    "DOWNLINK_SLOW_PARTIAL",
+    "DISCOVERY_SENT",
+    *_ALL_DOWNLINK_MARKERS,
+)
 
 
 def verify_gate_downlink_output(stdout, stderr, returncode):
     if returncode != 0 or "panic:" in stderr:
         raise RuntimeError(f"janus --downlink failed: exit={returncode}")
-    if any(marker in stderr for marker in _DOWNLINK_MARKERS):
+    if any(marker in stderr for marker in _ALL_BROADCAST_DOWNLINK_MARKERS):
         raise RuntimeError("janus --downlink stderr unexpectedly contained success marker")
     if not stdout or "\r" in stdout or not stdout.endswith("\n"):
         raise RuntimeError("janus --downlink stdout must use LF line endings and end with newline")
+    if _DOWNLINK_DISCOVERY_MARKER in stdout or "DISCOVERY_SENT" in stdout:
+        raise RuntimeError("janus --downlink stdout unexpectedly contained discovery marker")
     lines = stdout[:-1].split("\n")
     slow_hits = [idx for idx, line in enumerate(lines) if "DOWNLINK_SLOW_OK" in line]
     if len(slow_hits) != 1 or lines[slow_hits[0]] != "DOWNLINK_SLOW_OK":
@@ -942,7 +953,7 @@ def verify_gate_downlink(janus_bin, broadcast_bin, invoke):
         bad_combined = (bad.stdout or "") + (bad.stderr or "")
         if (bad.returncode == 0 or bad.stdout or not bad.stderr or
                 "panic:" in bad.stderr or
-                any(marker in bad_combined for marker in _DOWNLINK_MARKERS)):
+                any(marker in bad_combined for marker in _ALL_BROADCAST_DOWNLINK_MARKERS)):
             raise RuntimeError(f"unexpected janus --downlink arguments accepted {extra!r}: exit={bad.returncode}")
     for bad_args in (
         ("--downlink",),
@@ -959,11 +970,72 @@ def verify_gate_downlink(janus_bin, broadcast_bin, invoke):
         bad_combined = (bad.stdout or "") + (bad.stderr or "")
         if (bad.returncode == 0 or bad.stdout or not bad.stderr or
                 "panic:" in bad.stderr or
-                any(marker in bad_combined for marker in (
-                    "DOWNLINK_SENT", "DOWNLINK_PARTIAL", "DOWNLINK_SLOW_PARTIAL", *_DOWNLINK_MARKERS
-                ))):
+                any(marker in bad_combined for marker in _ALL_BROADCAST_DOWNLINK_MARKERS)):
             raise RuntimeError(
                 f"unexpected roma-broadcast downlink arguments accepted {bad_args!r}: exit={bad.returncode}"
+            )
+
+
+def verify_gate_downlink_discovery_output(stdout, stderr, returncode):
+    if returncode != 0 or "panic:" in stderr:
+        raise RuntimeError(f"janus --downlink-discovery failed: exit={returncode}")
+    if any(marker in stderr for marker in _ALL_BROADCAST_DOWNLINK_MARKERS):
+        raise RuntimeError("janus --downlink-discovery stderr unexpectedly contained success marker")
+    if not stdout or "\r" in stdout or not stdout.endswith("\n"):
+        raise RuntimeError("janus --downlink-discovery stdout must use LF line endings and end with newline")
+    lines = stdout[:-1].split("\n")
+    if lines != [_DOWNLINK_DISCOVERY_MARKER]:
+        raise RuntimeError(
+            f"janus --downlink-discovery stdout must be exact standalone '{_DOWNLINK_DISCOVERY_MARKER}': "
+            f"{lines[-5:]!r}"
+        )
+
+
+def verify_gate_downlink_discovery(janus_bin, broadcast_bin, invoke):
+    if not janus_bin.is_file():
+        raise RuntimeError(f"missing packaged binary: {janus_bin.name}")
+    if not broadcast_bin.is_file():
+        raise RuntimeError(f"missing packaged binary: {broadcast_bin.name}")
+    res = invoke(janus_bin, "--downlink-discovery", timeout=120)
+    verify_gate_downlink_discovery_output(res.stdout, res.stderr, res.returncode)
+    for bad_args in (
+        ("--downlink-discovery", "--unexpected"),
+        ("--downlink-discovery", "extra"),
+        ("--downlink-discovery", "--downlink-discovery"),
+        ("--downlink-discovery", "--downlink"),
+        ("--downlink", "--downlink-discovery"),
+        ("--downlink-discovery=1",),
+        ("--downlink=1",),
+        ("--downlink", "--downlink"),
+    ):
+        bad = invoke(janus_bin, *bad_args, timeout=15)
+        bad_combined = (bad.stdout or "") + (bad.stderr or "")
+        if (bad.returncode == 0 or bad.stdout or not bad.stderr or
+                "panic:" in bad.stderr or
+                any(marker in bad_combined for marker in _ALL_BROADCAST_DOWNLINK_MARKERS)):
+            raise RuntimeError(
+                f"unexpected janus downlink-discovery arguments accepted {bad_args!r}: exit={bad.returncode}"
+            )
+    for bad_args in (
+        ("--downlink-discovery",),
+        ("--downlink-discovery", "127.0.0.1:1001", "127.0.0.1:1002"),
+        ("--downlink-discovery", "127.0.0.1:1001", "127.0.0.1:1002", "127.0.0.1:1003", "127.0.0.1:1004"),
+        ("--downlink-discovery", "127.0.0.1:1001", "127.0.0.1:1001", "127.0.0.1:1003"),
+        ("--downlink-discovery", "192.0.2.1:9100", "127.0.0.1:1002", "127.0.0.1:1003"),
+        ("--downlink-discovery", "127.0.0.1:0", "127.0.0.1:1002", "127.0.0.1:1003"),
+        ("--downlink-discovery", "127.0.0.1:09100", "127.0.0.1:1002", "127.0.0.1:1003"),
+        ("--downlink-discovery=127.0.0.1:1001", "127.0.0.1:1002", "127.0.0.1:1003"),
+        ("--downlink-discovery", "--downlink-discovery", "127.0.0.1:1001", "127.0.0.1:1002", "127.0.0.1:1003"),
+        ("--downlink-discovery", "--downlink", "127.0.0.1:1001", "127.0.0.1:1002", "127.0.0.1:1003"),
+        ("--downlink-discovery", "127.0.0.1:1001,127.0.0.1:1002,127.0.0.1:1003"),
+    ):
+        bad = invoke(broadcast_bin, *bad_args, timeout=15)
+        bad_combined = (bad.stdout or "") + (bad.stderr or "")
+        if (bad.returncode == 0 or bad.stdout or not bad.stderr or
+                "panic:" in bad.stderr or
+                any(marker in bad_combined for marker in _ALL_BROADCAST_DOWNLINK_MARKERS)):
+            raise RuntimeError(
+                f"unexpected roma-broadcast downlink-discovery arguments accepted {bad_args!r}: exit={bad.returncode}"
             )
 
 
@@ -976,6 +1048,7 @@ def verify_janus_help(janus_bin, invoke):
         raise RuntimeError(f"janus-room --help failed: exit={res.returncode}")
     for forbidden in (
         "GUILD_OK", "DOWNLINK_OK", "DOWNLINK_SLOW_OK", "DOWNLINK_TRANSPORT_OK",
+        "DOWNLINK_DISCOVERY_OK", "DISCOVERY_SENT",
         "SID_OK", "MULTI_SID_OK", "PLAYER OK", "DONE ", "RESUMED ",
     ):
         if forbidden in combined:
@@ -1460,12 +1533,22 @@ def check(package, *, scope="full"):
         missing_sibling = invoke(lonely_janus, "--downlink", timeout=15)
         missing_combined = (missing_sibling.stdout or "") + (missing_sibling.stderr or "")
         if (missing_sibling.returncode == 0 or
-                "DOWNLINK_OK" in missing_combined or
-                "DOWNLINK_SLOW_OK" in missing_combined or
-                "DOWNLINK_TRANSPORT_OK" in missing_combined or
+                any(marker in missing_combined for marker in _ALL_BROADCAST_DOWNLINK_MARKERS) or
                 "panic:" in missing_sibling.stderr or not missing_sibling.stderr):
             raise RuntimeError(f"janus --downlink without sibling roma-broadcast accepted: {missing_sibling}")
         print("dual-gateway direct broadcast downlink, isolation, partial-failure, slow-peer and multi-transport checks OK")
+
+        verify_gate_downlink_discovery(package / "janus-room", package / "roma-broadcast", invoke)
+        missing_discovery_sibling = invoke(lonely_janus, "--downlink-discovery", timeout=15)
+        missing_discovery_combined = (missing_discovery_sibling.stdout or "") + (missing_discovery_sibling.stderr or "")
+        if (missing_discovery_sibling.returncode == 0 or
+                missing_discovery_sibling.stdout or
+                any(marker in missing_discovery_combined for marker in _ALL_BROADCAST_DOWNLINK_MARKERS) or
+                "panic:" in missing_discovery_sibling.stderr or not missing_discovery_sibling.stderr):
+            raise RuntimeError(
+                f"janus --downlink-discovery without sibling roma-broadcast accepted: {missing_discovery_sibling}"
+            )
+        print("dual-gateway dynamic discovery broadcast downlink checks OK")
 
         verify_janus_help(package / "janus-room", invoke)
         print("janus-room --help exit 0 OK")

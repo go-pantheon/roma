@@ -7,6 +7,7 @@ import (
 
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/app/broadcaster/domain"
+	"github.com/go-pantheon/roma/app/broadcaster/internal/data"
 	v1 "github.com/go-pantheon/roma/gen/api/server/broadcaster/service/push/v1"
 	"github.com/go-pantheon/roma/pkg/downlink"
 	"github.com/go-pantheon/roma/pkg/multicast"
@@ -67,6 +68,15 @@ func (uc *BroadcasterUsecase) BroadcastWithReport(ctx context.Context, color str
 	if err != nil {
 		if errors.Is(err, domain.ErrInvalidAnnouncement) {
 			return report, status.Error(codes.InvalidArgument, err.Error())
+		}
+		if errors.Is(err, data.ErrDiscoveryDomainMismatch) {
+			return downlink.Report{}, status.Error(codes.PermissionDenied, err.Error())
+		}
+		if errors.Is(err, data.ErrDiscoverySnapshot) {
+			return downlink.Report{}, status.Error(codes.Unavailable, "gate discovery unavailable")
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return downlink.Report{}, status.FromContextError(err).Err()
 		}
 		return report, xerrors.APIDBFailed(err.Error()).WithCause(err)
 	}

@@ -55,6 +55,10 @@ func main() {
 	}
 }
 
+func usageError() error {
+	return errors.New("用法：roma-broadcast [--downlink <ip1:port1,ip2:port2> | --downlink-partial <ip1:port1,ip2:port3> | --downlink-slow <ip1:port1,ip2:port2> | --downlink-discovery <ip1:port1> <ip2:port2> <ip3:port3>]")
+}
+
 func run(ctx context.Context, args []string, out io.Writer) error {
 	if len(args) == 2 {
 		switch args[0] {
@@ -64,10 +68,15 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			return runDownlink(ctx, args[1], downlinkPartial, out)
 		case "--downlink-slow":
 			return runDownlink(ctx, args[1], downlinkSlow, out)
+		default:
+			return usageError()
 		}
 	}
+	if len(args) == 4 && args[0] == "--downlink-discovery" {
+		return runDownlinkDiscovery(ctx, args[1:], out)
+	}
 	if len(args) != 0 {
-		return errors.New("用法：roma-broadcast [--downlink <ip1:port1,ip2:port2> | --downlink-partial <ip1:port1,ip2:port3> | --downlink-slow <ip1:port1,ip2:port2>]")
+		return usageError()
 	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()

@@ -25,6 +25,7 @@ import (
 	"github.com/go-pantheon/fabrica-util/xtime"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/conf"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/core"
+	"github.com/go-pantheon/roma/app/broadcaster/internal/data"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/server"
 	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/downlink"
@@ -179,7 +180,8 @@ func run(path string) (err error) {
 	if _, err := admission.SchemaMode(false); err != nil {
 		return startup.Fail(startup.StageMode, err)
 	}
-	if _, err := downlink.LoadGatesFromEnv(); err != nil {
+	broadcastCfg, err := downlink.LoadBroadcastConfigFromEnv()
+	if err != nil {
 		return startup.Fail(startup.StageConfigRequired, err)
 	}
 	startup.InstallSafeRedisLogger()
@@ -194,6 +196,11 @@ func run(path string) (err error) {
 	}
 	if err := validateBroadcasterBootstrap(&bc, &rc); err != nil {
 		return startup.Fail(startup.StageConfigRequired, err)
+	}
+	if broadcastCfg.Mode == downlink.BroadcastModeDiscovery {
+		if !downlink.ValidateColor(bc.Label.Color) || !data.ValidateDiscoveryProfile(bc.Label.Profile) {
+			return startup.Fail(startup.StageConfigRequired, errors.New("invalid broadcaster discovery label"))
+		}
 	}
 	multiSID, err := startup.MultiSIDEnabled()
 	if err != nil {

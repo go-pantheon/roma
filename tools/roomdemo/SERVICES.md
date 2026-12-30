@@ -139,11 +139,14 @@ R51 在既有订单结算域与 Player 服务间建立基于不可变持久化�
 
 ### 全服公开广播直连网关下行配置
 
-R52 初始扩展全服公开 `Broadcast` 下行通道，R75 进一步统一扩展至 TCP、WS 与 KCP 三传输协议，使 Broadcaster 在受信隔离内网内可按静态网关清单直连 Janus 既有 gRPC `PushService.Push`，将公开公告推送至匹配的已认证存活会话（TCP/WS/KCP 共用同一 `Service`）。默认未启用时沿用原 Redis `gate.broadcast.message` 发布，单推 `Push`、多播 `Multicast` 与玩家绑定流不变。
+R52 初始扩展全服公开 `Broadcast` 下行通道，R75 统一扩展至 TCP、WS 与 KCP 三传输协议（共用同一 `Service`），R76 在保留静态网关清单的同时新增每批一致快照动态网关发现模式（`PANTHEON_BROADCAST_DISCOVERY=1`，与静态 `PANTHEON_BROADCAST_GATES` 互斥）。两项均未启用时沿用原 Redis `gate.broadcast.message` 发布，单推 `Push`、多播 `Multicast` 与玩家绑定流不变。
 
 - **双端开关与受信隔离网**：
-  - Broadcaster 通过环境变量 `PANTHEON_BROADCAST_GATES` 启用（逗号分隔的 1–16 个互不重复的受信静态 `IPv4:port`）；显式空白或格式错误拒绝启动。启用期间，仅 Broadcaster 原授权 gRPC `Broadcast` 走直连模式（按配置顺序逐网关单次有界调用，禁用 gRPC 自动重试与代理，无业务重试，不回落 Redis）；HTTP `Broadcast` 在启用期间明确返回 501 拒绝，避免丢失按网关尾部回执。
-  - Janus 通过环境变量 `PANTHEON_GATE_BROADCAST_CALLERS` 配置允许调用 gRPC `PushService.Push` 的精确直连 IPv4 白名单（逗号分隔、无空白、互不重复）；默认禁用，显式空白或格式错误拒绝启动。校验仅采信实际网络对端 IPv4，不信任任何代理转发头；Janus HTTP Push 永久禁用。两端均运行于受信隔离内网，由上游完成业务鉴权。
+  - Broadcaster 支持两种互斥直连模式（显式空白、非法取值或两项并存均在依赖初始化前拒绝启动；均未设置时沿用 Redis）：
+    - 静态清单模式：`PANTHEON_BROADCAST_GATES`（逗号分隔的 1–16 个互不重复的受信静态 `IPv4:port`），按配置顺序逐网关单次有界直连 Janus gRPC `PushService.Push`（禁用 gRPC 自动重试与代理，无业务重试，不回落 Redis）。
+    - 动态发现模式（R76）：`PANTHEON_BROADCAST_DISCOVERY=1`（默认关闭），每批复用既有 etcd 客户端对 `/microservices/janus.gate.interface/` 做有界全量一致快照读取并按 `boot` 升序稳定排序（上限 16），并发单推（单网关 3 秒超时、禁用代理、无重试）并在批次结束后关闭全部连接；发现异常、空匹配集、冲突、损坏记录或超上限均无有效尾部报告并返回 `downlink.ErrUnavailable`，绝不回落 Redis。动态模式不承诺在发现层按 `SID` 过滤，仅使用本进程 `profile`、`color` 与合法正公告 `SID`；多服模式（`PANTHEON_MULTI_SID=1`）下同时强制路由头 `pantheon-broadcaster-sid` 与公告 `SID` 均等于本进程 `SID`（旧静态模式跨服指定目标 `SID` 语义保持不变）。
+    - 任一直连模式启用期间，Broadcaster HTTP `POST /broadcast` 明确返回 501 拒绝，避免丢失按网关尾部回执；原准入与排空语义保持不变。
+  - Janus 通过环境变量 `PANTHEON_GATE_BROADCAST_CALLERS` 配置允许调用 gRPC `PushService.Push` 的精确直连 IPv4 白名单（逗号分隔、无空白、互不重复）；默认禁用，显式空白或格式错误拒绝启动。校验仅采信实际网络对端 IPv4，不信任任何代理转发头；Janus HTTP Push 永久禁用。两端均运行于受信隔离内网，由上游完成业务鉴权；动态发现模式下，同色不同服网关可能收到推送 RPC（无匹配会话时返回 `empty`，绝不向不同 `SID` 会话投递），因此要求同色网关处于同一受信域并共享一致的调用方 IPv4 白名单。
 - **冻结公开公告 Packet 与匹配语义（R52 首次冻结，R58 正式登记；既有线格式与 gitlink 冻结）**：
   - R52 最初冻结该公开公告单帧契约，R58 已在顶层 `api/api-client`（`d96efe8`）与随包 `roomdemo/contract/`（`packet/packet.proto`、`module/modules.proto`、`sequence/announcement.proto`、`docs/client-frames.{json,md}`）正式登记 `ModuleID.Announcement=7` 与 `AnnouncementSeq.PublicNotice=1`；既有 `Packet` 线格式、模块 `1..6` 及三仓全部 16 个子模块 gitlink 保持冻结不变。
   - 两侧严格校验单条公开公告专用 `Packet`：`mod=7`（不占用客户端既有 `1..6` 或握手）、`seq=1`、`obj=0`、`data_version=0`、`data` 为 `1..1024` 字节合法 UTF-8 纯文本且不含控制字符，其他均拒绝（含私信、多条 `bodies`、非法模块/操作号或控制字符）。
@@ -153,8 +156,11 @@ R52 初始扩展全服公开 `Broadcast` 下行通道，R75 进一步统一扩�
   - Janus 正常执行完成返回 gRPC `OK`，通过单值规范非负整数 trailer `x-pantheon-queued` 与 `x-pantheon-failed` 报告计数：`q>0, f=0, pushed=true` 对应 `queued`；`q=0, f=0, pushed=false` 对应 `empty`；`q>0, f>0, pushed=false` 对应 `partial`；`q=0, f>0, pushed=false` 对应 `failed`。入队前明确拒绝返回 `PermissionDenied` 或 `InvalidArgument` 并附单值 trailer `x-pantheon-rejected=1`；其余错误、状态/计数矛盾或缺失回执一律判为 `unknown`。
   - Broadcaster 通过 gRPC trailer 返回 `x-pantheon-gates=<N>` 与按固定配置顺序逗号分隔的 `x-pantheon-results`（每项取 `queued`、`empty`、`partial`、`failed`、`rejected`、`unknown` 之一）；仅全部为 `queued` 或 `empty` 时返回 `OK`，其余情况均返回非 `OK`。正式调用方应使用 `Publisher.BroadcastWithReport` 解析并校验完整回执；缺失或矛盾仅返回不可确认，不做业务重发，不承诺玩家端实收，也不提供补发。
 - **离线验证与回退顺序**：
-  - 独立发行包提供纯回环验证入口 `./roomdemo/janus-room --downlink`（不新增 CLI 参数，联动同目录 `roma-broadcast --downlink`、`--downlink-partial` 与 `--downlink-slow`，依次输出三个唯一独立 LF 标记 `DOWNLINK_SLOW_OK` → `DOWNLINK_TRANSPORT_OK` → 末行 `DOWNLINK_OK`），用于核对双网关 TCP/WS/KCP 多传输匹配实收、WS 真断连/重连、错色错服（同 Zone 不同 SID）隔离、部分失败不重发及 `gw2` 16 个满队慢端防护，与旧入口 `python3 roomdemo/run.py --broadcast`（默认 Redis 发布路径）独立；不连接真实外部网络，不替代源仓确定性跨协议换代/Origin/端口争用/慢端时序/排空/非法来源或生产网络验收。
-  - **回退顺序**：回退默认 Redis 发布时，必须**先停 Broadcaster 直发（移除 `PANTHEON_BROADCAST_GATES` 并确认切回 Redis 发布），再停 Janus 接收（移除 `PANTHEON_GATE_BROADCAST_CALLERS`）**；R75 回退至 R74 切回 Janus `9e1aa9a` 与 Roma `ed8784d`，更早版本回退基线见 [网关直连广播慢端防护与上游下游恢复（R71）](#网关直连广播慢端防护与上游下游恢复r71) 与 [网关直连广播多传输接入（TCP/WS/KCP）与三标记核对（R75）](#网关直连广播多传输接入tcpwskcp与三标记核对r75)。
+  - 独立发行包提供两个互不替代的纯回环验证入口：
+    - 静态双网关多传输与慢端防护：`./roomdemo/janus-room --downlink`（联动同目录 `roma-broadcast --downlink`、`--downlink-partial` 与 `--downlink-slow`，依次输出三个唯一独立 LF 标记 `DOWNLINK_SLOW_OK` → `DOWNLINK_TRANSPORT_OK` → 末行 `DOWNLINK_OK`），用于核对双网关 TCP/WS/KCP 多传输匹配实收、WS 真断连/重连、错色与错服（同 Zone 不同 SID）对照隔离、部分失败不重发及 `gw2` 16 个满队慢端防护。
+    - 动态网关发现（R76）：`./roomdemo/janus-room --downlink-discovery`（单次联动同目录 `roma-broadcast --downlink-discovery <A> <B> <D>`，7 批演练动态增删、换代、空集、过时不可达与发现异常，清理后仅输出 `DOWNLINK_DISCOVERY_OK\n`）。
+    - 上述入口均与旧入口 `python3 roomdemo/run.py --broadcast`（默认 Redis 发布路径）独立；不连接真实外部网络或生产 etcd，不替代源仓确定性测试或生产网络/发现验收。
+  - **回退顺序**：回退默认 Redis 发布时，必须**先停 Broadcaster 直发（移除 `PANTHEON_BROADCAST_DISCOVERY` / `PANTHEON_BROADCAST_GATES` 并确认切回 Redis 发布），再停 Janus 接收（移除 `PANTHEON_GATE_BROADCAST_CALLERS`）**；R76 回退至 R75 切回 Janus `645a95c` 与 Roma `93e8cfa`，更早版本回退基线见 [网关直连广播慢端防护与上游下游恢复（R71）](#网关直连广播慢端防护与上游下游恢复r71)、[网关直连广播多传输接入（TCP/WS/KCP）与三标记核对（R75）](#网关直连广播多传输接入tcpwskcp与三标记核对r75) 与 [全服公开广播动态网关发现（R76）](#全服公开广播动态网关发现r76)。
 
 ### 公会独立域与 Room 同宿部署配置
 
@@ -431,4 +437,24 @@ printf '%s\n' '{"uid":42,"store":"GooglePlay","transaction":"<original-transacti
   2. 第二步 `roma-broadcast --downlink-partial` 将 `gw2` 替换为未监听端口发送 `"公告二"`，核对 `[queued,unknown]`、无重发以及 `gw1` 剩余 TCP 与 KCP 各实收一次（已断开 WS 零投递）。
   3. 重连 `gw1` WS 后执行第三步 `roma-broadcast --downlink-slow` 发送 `"公告三"`：`gw1` TCP、重连 WS、KCP 三端与 `gw2` 真实 TCP 各实收一次，保留 `gw2` 16 个受控预填满队列慢端 Worker 各尝试一次与 `[queued,partial]` 回执，原错色/错服（同 Zone 不同 SID）对照端全程零投递，证明健康端不受单端慢或断连影响。
 - **三标记严格断言与历史 R71 适用范围**：`./roomdemo/janus-room --downlink` 退出 `0` 时必须按严格顺序输出三个唯一独立 LF 标记 `DOWNLINK_SLOW_OK` → `DOWNLINK_TRANSPORT_OK` → 末行 `DOWNLINK_OK`；任一失败、坏参、缺失兄弟程序 `roma-broadcast` 或 `janus-room --help` 均严禁输出上述任一成功标记。`python3 -B roomdemo/check.py roomdemo` 在默认 `full` 范围强制校验三标记唯一性、独立行、LF 行尾与严格顺序（拒收缺失 `DOWNLINK_TRANSPORT_OK` 的旧 R71 双标记输出、重复、前后缀、倒序、CRLF/非 LF 分隔符与错误路径标记泄露，并保留原有 `janus-room`/`roma-broadcast` 全部坏参负例；`--scope r54|r55` 保持隔离不变）。历史 R71 章节与双标记检查仅适用于回退至 R71–R74 时期。
-- **真实回环、满队边界与回退**：随包 `--downlink` 中 `gw1` 的 TCP/WS/KCP 与 `gw2` 的 TCP 均走真实本机回环握手与原生帧/smux 收发，`gw2` 的 16 个满队慢端仍为受控队列满边界替身（替代 OS 大缓冲灌流量），禁止 P10 与外部网络；跨协议同 UID 换代、非法 WS Origin、端口争用、错域与慢/断清理反例以及确定性 500ms/3s 慢端时序由 Janus 源仓测试覆盖，不以本地回环替代生产网络验收。R75 沿用独立自足 `roomdemo/` 目录交付（不附 `.tar.gz`，不扩展 R76）；源码回退至 R74 基线为 Janus `9e1aa9a`、Roma `ed8784d`（Lares `c50ad66`、`api/api-client` `c1092da`、`api/api-server` `efeec52`），本地交付目录异常时另建空目录整体回退至 R74 自足交付目录，切勿混用各版程序。
+- **真实回环、满队边界与回退**：随包 `--downlink` 中 `gw1` 的 TCP/WS/KCP 与 `gw2` 的 TCP 均走真实本机回环握手与原生帧/smux 收发，`gw2` 的 16 个满队慢端仍为受控队列满边界替身（替代 OS 大缓冲灌流量），禁止 P10 与外部网络；跨协议同 UID 换代、非法 WS Origin、端口争用、错域与慢/断清理反例以及确定性 500ms/3s 慢端时序由 Janus 源仓测试覆盖，不以本地回环替代生产网络验收。R75 阶段沿用独立自足 `roomdemo/` 目录交付（不附 `.tar.gz`，本节覆盖静态直连双网关 2 目标 + 2 对照端与三标记回归，自 R76 起继续完整保留并与独立动态发现入口 `--downlink-discovery` 并行）；R75 源码回退至 R74 基线为 Janus `9e1aa9a`、Roma `ed8784d`（Lares `c50ad66`、`api/api-client` `c1092da`、`api/api-server` `efeec52`），本地交付目录异常时另建空目录整体回退至 R74 自足交付目录，切勿混用各版程序。
+
+### 全服公开广播动态网关发现（R76）
+
+- **冻结方案（B+2 与每批快照）与不变量**：R76 仅涉及 Janus 与 Roma，保留 Janus 真实 6 键（`svc`、`ver`、`node`、`profile`、`color`、`pantheon.boot`）与 6 端点注册、`deploy/`、公开公告下行契约（`mod=7, seq=1, obj=0, data_version=0`，1–1024 字节无控制符 UTF-8 纯文本）及子模块指针不变（Janus `deps/fabrica-net` `247dba6`、Roma `deps/fabrica-net` `7567678`）。通过显式环境变量 `PANTHEON_BROADCAST_DISCOVERY=1` 开启全服公开广播动态网关发现（默认关闭）：显式空值、非法取值或与静态 `PANTHEON_BROADCAST_GATES` 并存均在依赖初始化前拒绝启动；两项均未设置时沿用默认 Redis `gate.broadcast.message`。
+- **作用域、多服约束与信任边界**：
+  - 不承诺在发现层按 `SID` 过滤网关实例。动态发现模式仅匹配当前进程所属 `profile` 与 `color`，且要求公开公告目标 `SID` 为合法正数。
+  - 多服模式（`PANTHEON_MULTI_SID=1`）下，动态发现模式同时强制路由头 `pantheon-broadcaster-sid` 与公告目标 `SID` 均等于 Broadcaster 进程自身 `SID`（旧静态 `PANTHEON_BROADCAST_GATES` 跨服指定目标 `SID` 行为保持不变）。
+  - 因发现层不按 `SID` 过滤，同色不同服网关在动态模式下可能收到直连推送 RPC；无匹配会话时返回 `empty`，绝不会向不同 `SID` 会话投递公告。正式部署须满足同域信任前提，并确保同色网关共享一致的 `PANTHEON_GATE_BROADCAST_CALLERS` 直连 IPv4 白名单。
+- **每批一致快照、并发派发与回执语义**：
+  - 冻结 Roma `data` 层接口 `GateSnapshotSource`（`Get(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error)`，由正式 `*clientv3.Client` 满足）与 `NewDiscoveryGateDispatcher(src GateSnapshotSource, profile, color string, multiSID bool, sid int64) (*GateDispatcher, func(), error)`。
+  - 每批公开广播复用既有 etcd 客户端对 `/microservices/janus.gate.interface/` 前缀加 boot 键执行一次有界全量读取，绝不静默丢弃损坏的目标记录：要求 `lease > 0`、值为 `json.Marshal(registry.ServiceInstance)`，拒绝 `nil`、分页截断或损坏记录，严格校验身份字段与唯一规范 `IPv4:port` gRPC 端点；遇重复、冲突、匹配超过 16 个网关、空集合或超时均无有效尾部报告并返回 `downlink.ErrUnavailable`，绝不回落 Redis；匹配网关按 `boot` 升序稳定排序（最多 16 个）。保留启用期 HTTP `POST /broadcast` 返回 501、准入与排空行为。
+  - 单批内并发向各匹配网关推送（单网关 3 秒超时、禁用代理、无重试、各单推一次），批次结束后关闭本批全部连接；单网关不可达（`unknown`）不阻塞同批健康网关，下一批重新读取新快照。明确区分已摘除注销（下批不再选中）与快照后不可达（本批返回 `unknown`），以及空匹配集合（无有效报告、`ErrUnavailable`）与全部网关返回 `empty`（有效报告、`OK`）。
+- **独立随包核对入口（`--downlink-discovery`）与受控演示边界**：
+  - 新增独立入口 `./roomdemo/janus-room --downlink-discovery`（完整保留 R75 `./roomdemo/janus-room --downlink` 静态三标记入口不变；两模式均仅接受各自规范单开关，拒绝重复、混用及 `=` 赋值变体）。
+  - 复用 Janus 正式回环拓扑：`gw1 = A`（同域不同 UID 的真实加密 TCP + WS 原生帧 + KCP 单 smux 流）、`gw2 = B`（真实 TCP）、错色与错服（同 Zone 不同 SID）两个对照端以及未监听端口 `D`。
+  - `janus-room --downlink-discovery` 单次调用同目录兄弟命令 `./roomdemo/roma-broadcast --downlink-discovery <A> <B> <D>`（严格三个独立且互不相同的 `127.0.0.1:<canonical_port>` 参数，仅代表外部注册事件数据而非投递清单；拒绝缺参、多参、重复、非回环、非规范端口、逗号拼接、混参及 `=` 赋值参数）。
+  - 在单个存活的 `roma-broadcast` 进程内运行真实 `Publisher → Broadcaster → GateDispatcher`，仅用内存原始 `Get` 记录源替代外部 etcd 注册源（`profile=DEV`、`color=blue`、单服 `SID=1`、26 位大写 `A`/`B`/`C`/`D` boot、节点 `gate-a`/`gate-b`/`gate-c`/`gate-d`、`v0.0.1`、6 键与 6 个 `127.0.0.1` 不同端口端点——2 个 http + grpc + tcp + ws `/ws` + kcp，实际仅拨号 grpc，其余为外部注册元数据；正式配置支持不同端口，环回仅限演示并保留既有 IPv4 解析器）。
+  - 连续发起 7 批公开公告（正文依次为 `"发现1"` 至 `"发现7"`，无引号），每批混入合法外色干扰记录（绝不选中），关键批次前刷新 4 秒准入，零业务重试并逐批核对真实回执：① 仅 `A`（`queued`）、② `A + B`（`queued,queued`）、③ 仅 `B`（`queued`）、④ 空集（`ErrUnavailable`）、⑤ `A'`（`C` boot 同 `A` 地址）+ 过时 `D`（`queued,unknown` 且业务失败带完整报告）、⑥ 发现错误（`ErrUnavailable`）、⑦ 仅 `A'`（`queued`）。
+  - 正常清理结束后，`roma-broadcast --downlink-discovery` `stdout` 仅输出 `DISCOVERY_SENT\n`（LF）；`janus-room --downlink-discovery` 核对 `A` 的 TCP/WS/KCP 三端各精确按序收到 `发现1, 发现2, 发现5, 发现7`，`B` 收到 `发现2, 发现3`（摘除后零新包），错色与错服（同 Zone 不同 SID）对照端全程零收包且无重发，任一错误、取消或关闭失败不输出成功标记；清理完成后 `stdout` 仅输出 `DOWNLINK_DISCOVERY_OK\n`（LF）。`python3 -B roomdemo/check.py roomdemo` 在默认 `full` 范围保留原 R75 全部正反例并独立新增 R76 成功行、缺兄弟程序与双端坏参/标记泄露反例（`--scope r54|r55` 保持隔离不变）。
+- **边界与回退**：本地 `--downlink-discovery` 仅以受控内存 `Get` 源替代外部 etcd 注册中心且将演示目标限制于本机回环（不依赖真实 etcd、外网或 P10），不替代真实生产 etcd 集群发现、租约续期与生产网络回执验收。R76 沿用独立自足 `roomdemo/` 目录交付（不附 `.tar.gz`）。正式环境停用动态发现切回默认 Redis 发布时，必须**先停 Broadcaster 直发（移除 `PANTHEON_BROADCAST_DISCOVERY` 并确认切回 Redis），再停 Janus 接收（移除 `PANTHEON_GATE_BROADCAST_CALLERS`）**；源码回退至 R75 基线为 Janus `645a95c`、Roma `93e8cfa`（Lares `c50ad66`、`api/api-client` `c1092da`、`api/api-server` `efeec52`），本地交付目录异常时另建空目录整体回退至 R75 自足交付目录，切勿混用各版程序。

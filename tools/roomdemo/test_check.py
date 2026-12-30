@@ -295,6 +295,9 @@ class VerifyGateDownlinkTests(unittest.TestCase):
             ("stderr_contains_downlink_ok", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "info DOWNLINK_OK\n", 0),
             ("stderr_contains_downlink_slow_ok", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "DOWNLINK_SLOW_OK\n", 0),
             ("stderr_contains_downlink_transport_ok", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "warn DOWNLINK_TRANSPORT_OK\n", 0),
+            ("stderr_contains_downlink_discovery_ok", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "DOWNLINK_DISCOVERY_OK\n", 0),
+            ("stderr_contains_discovery_sent", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "DISCOVERY_SENT\n", 0),
+            ("stdout_contains_downlink_discovery_ok", "DOWNLINK_DISCOVERY_OK\nDOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "", 0),
             ("empty_stdout", "", "", 0),
             ("missing_newline", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK", "", 0),
             ("crlf", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\r\n", "", 0),
@@ -420,6 +423,132 @@ class VerifyGateDownlinkTests(unittest.TestCase):
                     check.verify_gate_downlink(janus, broadcaster, fake_invoke)
 
 
+class VerifyGateDownlinkDiscoveryTests(unittest.TestCase):
+    def test_accepts_standalone_downlink_discovery_ok(self):
+        for stdout, stderr in (
+            ("DOWNLINK_DISCOVERY_OK\n", ""),
+            (
+                "DOWNLINK_DISCOVERY_OK\n",
+                "stop by trigger\nTcpListener use of closed network connection\n",
+            ),
+        ):
+            with self.subTest(stdout=stdout, stderr=stderr):
+                check.verify_gate_downlink_discovery_output(stdout, stderr, 0)
+
+    def test_rejects_bad_downlink_discovery_output(self):
+        cases = (
+            ("nonzero_exit", "DOWNLINK_DISCOVERY_OK\n", "", 1),
+            ("panic_in_stderr", "DOWNLINK_DISCOVERY_OK\n", "panic: boom\n", 0),
+            ("stderr_contains_discovery_ok", "DOWNLINK_DISCOVERY_OK\n", "info DOWNLINK_DISCOVERY_OK\n", 0),
+            ("stderr_contains_discovery_sent", "DOWNLINK_DISCOVERY_OK\n", "DISCOVERY_SENT\n", 0),
+            ("stderr_contains_downlink_ok", "DOWNLINK_DISCOVERY_OK\n", "DOWNLINK_OK\n", 0),
+            ("stderr_contains_downlink_slow_ok", "DOWNLINK_DISCOVERY_OK\n", "DOWNLINK_SLOW_OK\n", 0),
+            ("stderr_contains_downlink_transport_ok", "DOWNLINK_DISCOVERY_OK\n", "DOWNLINK_TRANSPORT_OK\n", 0),
+            ("empty_stdout", "", "", 0),
+            ("missing_newline", "DOWNLINK_DISCOVERY_OK", "", 0),
+            ("crlf", "DOWNLINK_DISCOVERY_OK\r\n", "", 0),
+            ("leading_extra_line", "step 1\nDOWNLINK_DISCOVERY_OK\n", "", 0),
+            ("trailing_extra_line", "DOWNLINK_DISCOVERY_OK\nextra\n", "", 0),
+            ("duplicate_marker", "DOWNLINK_DISCOVERY_OK\nDOWNLINK_DISCOVERY_OK\n", "", 0),
+            ("substring_prefix", "PRE_DOWNLINK_DISCOVERY_OK\n", "", 0),
+            ("substring_suffix", "DOWNLINK_DISCOVERY_OK_EXTRA\n", "", 0),
+            ("space_suffix", "DOWNLINK_DISCOVERY_OK extra\n", "", 0),
+            ("leading_space", " DOWNLINK_DISCOVERY_OK\n", "", 0),
+            ("vt_suffix", "DOWNLINK_DISCOVERY_OK\x0bEXTRA\n", "", 0),
+            ("ls_suffix", "DOWNLINK_DISCOVERY_OK\u2028EXTRA\n", "", 0),
+            ("wrong_r75_markers", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "", 0),
+        )
+        for name, stdout, stderr, code in cases:
+            with self.subTest(case=name), self.assertRaises(RuntimeError):
+                check.verify_gate_downlink_discovery_output(stdout, stderr, code)
+
+    def test_verify_gate_downlink_discovery_invokes_expected_commands_and_rejects_bad_args(self):
+        calls = []
+
+        def fake_invoke(*args, timeout=None):
+            calls.append((args, timeout))
+            if len(args) == 2 and args[1] == "--downlink-discovery" and args[0].name == "janus-room":
+                return subprocess.CompletedProcess(args, 0, "DOWNLINK_DISCOVERY_OK\n", "")
+            return subprocess.CompletedProcess(args, 1, "", "usage error\n")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            janus = Path(tmp) / "janus-room"
+            broadcaster = Path(tmp) / "roma-broadcast"
+            janus.write_text("#!/bin/sh\n", encoding="utf-8")
+            broadcaster.write_text("#!/bin/sh\n", encoding="utf-8")
+            check.verify_gate_downlink_discovery(janus, broadcaster, fake_invoke)
+
+        self.assertEqual(len(calls), 20)
+        self.assertEqual(calls[0][0], (janus, "--downlink-discovery"))
+        self.assertGreaterEqual(calls[0][1], 120)
+        self.assertEqual(
+            [c[0] for c in calls[1:9]],
+            [
+                (janus, "--downlink-discovery", "--unexpected"),
+                (janus, "--downlink-discovery", "extra"),
+                (janus, "--downlink-discovery", "--downlink-discovery"),
+                (janus, "--downlink-discovery", "--downlink"),
+                (janus, "--downlink", "--downlink-discovery"),
+                (janus, "--downlink-discovery=1"),
+                (janus, "--downlink=1"),
+                (janus, "--downlink", "--downlink"),
+            ],
+        )
+        self.assertEqual(
+            [c[0] for c in calls[9:]],
+            [
+                (broadcaster, "--downlink-discovery"),
+                (broadcaster, "--downlink-discovery", "127.0.0.1:1001", "127.0.0.1:1002"),
+                (broadcaster, "--downlink-discovery", "127.0.0.1:1001", "127.0.0.1:1002", "127.0.0.1:1003", "127.0.0.1:1004"),
+                (broadcaster, "--downlink-discovery", "127.0.0.1:1001", "127.0.0.1:1001", "127.0.0.1:1003"),
+                (broadcaster, "--downlink-discovery", "192.0.2.1:9100", "127.0.0.1:1002", "127.0.0.1:1003"),
+                (broadcaster, "--downlink-discovery", "127.0.0.1:0", "127.0.0.1:1002", "127.0.0.1:1003"),
+                (broadcaster, "--downlink-discovery", "127.0.0.1:09100", "127.0.0.1:1002", "127.0.0.1:1003"),
+                (broadcaster, "--downlink-discovery=127.0.0.1:1001", "127.0.0.1:1002", "127.0.0.1:1003"),
+                (broadcaster, "--downlink-discovery", "--downlink-discovery", "127.0.0.1:1001", "127.0.0.1:1002", "127.0.0.1:1003"),
+                (broadcaster, "--downlink-discovery", "--downlink", "127.0.0.1:1001", "127.0.0.1:1002", "127.0.0.1:1003"),
+                (broadcaster, "--downlink-discovery", "127.0.0.1:1001,127.0.0.1:1002,127.0.0.1:1003"),
+            ],
+        )
+
+    def test_verify_gate_downlink_discovery_rejects_missing_binaries_and_accepted_bad_args(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            janus = Path(tmp) / "janus-room"
+            broadcaster = Path(tmp) / "roma-broadcast"
+            with self.assertRaises(RuntimeError):
+                check.verify_gate_downlink_discovery(janus, broadcaster, lambda *a, **kw: None)
+
+            janus.write_text("#!/bin/sh\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                check.verify_gate_downlink_discovery(janus, broadcaster, lambda *a, **kw: None)
+
+            broadcaster.write_text("#!/bin/sh\n", encoding="utf-8")
+            bad_cases = (
+                ("janus_extra_exit_zero", "janus-room", subprocess.CompletedProcess((), 0, "", "usage\n")),
+                ("janus_extra_stdout_discovery", "janus-room", subprocess.CompletedProcess((), 1, "DOWNLINK_DISCOVERY_OK\n", "usage\n")),
+                ("janus_extra_stdout_downlink", "janus-room", subprocess.CompletedProcess((), 1, "DOWNLINK_OK\n", "usage\n")),
+                ("janus_extra_stderr_discovery", "janus-room", subprocess.CompletedProcess((), 1, "", "DOWNLINK_DISCOVERY_OK\n")),
+                ("janus_extra_empty_stderr", "janus-room", subprocess.CompletedProcess((), 1, "", "")),
+                ("janus_extra_panic", "janus-room", subprocess.CompletedProcess((), 1, "", "panic: bad\n")),
+                ("broadcast_exit_zero", "roma-broadcast", subprocess.CompletedProcess((), 0, "", "usage\n")),
+                ("broadcast_stdout_sent", "roma-broadcast", subprocess.CompletedProcess((), 1, "DISCOVERY_SENT\n", "usage\n")),
+                ("broadcast_stderr_sent", "roma-broadcast", subprocess.CompletedProcess((), 1, "", "DISCOVERY_SENT\n")),
+                ("broadcast_stderr_discovery_ok", "roma-broadcast", subprocess.CompletedProcess((), 1, "", "DOWNLINK_DISCOVERY_OK\n")),
+                ("broadcast_empty_stderr", "roma-broadcast", subprocess.CompletedProcess((), 1, "", "")),
+                ("broadcast_panic", "roma-broadcast", subprocess.CompletedProcess((), 1, "", "panic: bad\n")),
+            )
+            for name, fail_bin, bad_res in bad_cases:
+                def fake_invoke(*args, timeout=None, target=fail_bin, res=bad_res):
+                    if len(args) == 2 and args[1] == "--downlink-discovery" and args[0].name == "janus-room":
+                        return subprocess.CompletedProcess(args, 0, "DOWNLINK_DISCOVERY_OK\n", "")
+                    if args[0].name == target:
+                        return res
+                    return subprocess.CompletedProcess(args, 1, "", "usage\n")
+
+                with self.subTest(case=name), self.assertRaises(RuntimeError):
+                    check.verify_gate_downlink_discovery(janus, broadcaster, fake_invoke)
+
+
 class VerifyJanusHelpTests(unittest.TestCase):
     def test_accepts_zero_exit_help_on_stdout_or_stderr(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -455,6 +584,8 @@ class VerifyJanusHelpTests(unittest.TestCase):
                 ("leaked_downlink_ok", 0, "DOWNLINK_OK\n", ""),
                 ("leaked_downlink_slow_ok", 0, "DOWNLINK_SLOW_OK\n", ""),
                 ("leaked_downlink_transport_ok", 0, "DOWNLINK_TRANSPORT_OK\n", ""),
+                ("leaked_downlink_discovery_ok", 0, "DOWNLINK_DISCOVERY_OK\n", ""),
+                ("leaked_discovery_sent", 0, "DISCOVERY_SENT\n", ""),
                 ("leaked_sid_ok", 0, "SID_OK 7\n", ""),
                 ("leaked_multi_sid_ok", 0, "MULTI_SID_OK 1 7\n", ""),
             )
@@ -1277,9 +1408,10 @@ class ScopeIsolationTests(unittest.TestCase):
                 mock.patch.object(check, "verify_mercury_demo") as m_merc,
                 mock.patch.object(check, "verify_sid_demo") as m_sid,
                 mock.patch.object(check, "verify_multi_sid_demo") as m_msid,
+                mock.patch.object(check, "verify_gate_downlink_discovery") as m_disc,
             ):
                 check.check(pkg, scope="r55")
-                for m in (m_contract, m_startup, m_prog, m_gh, m_merc, m_sid, m_msid):
+                for m in (m_contract, m_startup, m_prog, m_gh, m_merc, m_sid, m_msid, m_disc):
                     m.assert_not_called()
 
             def fake_run(args, **kwargs):
@@ -1327,9 +1459,10 @@ class ScopeIsolationTests(unittest.TestCase):
                 mock.patch.object(check, "verify_mercury_demo") as m_merc,
                 mock.patch.object(check, "verify_sid_demo") as m_sid,
                 mock.patch.object(check, "verify_multi_sid_demo") as m_msid,
+                mock.patch.object(check, "verify_gate_downlink_discovery") as m_disc,
             ):
                 check.check(pkg, scope="r54")
-                for m in (m_ns, m_reg, m_contract, m_startup, m_prog, m_gh, m_merc, m_sid, m_msid):
+                for m in (m_ns, m_reg, m_contract, m_startup, m_prog, m_gh, m_merc, m_sid, m_msid, m_disc):
                     m.assert_not_called()
 
 
