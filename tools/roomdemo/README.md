@@ -1,15 +1,15 @@
-# Go Pantheon R53 · 本地演示与开发服务客户端
+# Go Pantheon R54 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。九种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
-附带 [Janus 注册配置检查器](SERVICES.md#自定义网关部署)、Roma/Lares 多地址 etcd 注册预检入口（见 [多地址 etcd 注册配置](SERVICES.md#多地址-etcd-注册配置)）、新结算订单自动兑现离线核对入口（见 [结算订单自动兑现配置](SERVICES.md#结算订单自动兑现配置)）、双网关全服公开广播直连下行核对入口（见 [全服公开广播直连网关下行配置](SERVICES.md#全服公开广播直连网关下行配置)）以及公会独立域同宿本地核对入口（见 [公会独立域与 Room 同宿部署配置](SERVICES.md#公会独立域与-room-同宿部署配置)）。
+附带 [Janus 注册配置检查器](SERVICES.md#自定义网关部署)、Roma/Lares 多地址 etcd 注册预检入口（见 [多地址 etcd 注册配置](SERVICES.md#多地址-etcd-注册配置)）、双不可变 Secret 部署配置自检入口（见 [双不可变 Secret 部署配置自检](#双不可变-secret-部署配置自检)）、Lares Account 受控安全模板与使用说明（见 [Lares Account 配置模板与端口对齐](#lares-account-配置模板与端口对齐)）、新结算订单自动兑现离线核对入口（见 [结算订单自动兑现配置](SERVICES.md#结算订单自动兑现配置)）、双网关全服公开广播直连下行核对入口（见 [全服公开广播直连网关下行配置](SERVICES.md#全服公开广播直连网关下行配置)）以及公会独立域同宿本地核对入口（见 [公会独立域与 Room 同宿部署配置](SERVICES.md#公会独立域与-room-同宿部署配置)）。
 
 ## 运行本地演示
 
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r53-darwin-arm64.tar.gz
+tar -xzf roomdemo-r54-darwin-arm64.tar.gz
 ./roomdemo/lares-notice
 ./roomdemo/roma-registry
 ./roomdemo/lares-registry
@@ -18,6 +18,7 @@ tar -xzf roomdemo-r53-darwin-arm64.tar.gz
 ./roomdemo/roma-player --delivery
 ./roomdemo/janus-room --help
 ./roomdemo/janus-room --downlink
+python3 -B roomdemo/registry/config_check.py
 python3 -B roomdemo/registry/registry_demo.py
 python3 -B roomdemo/run.py --guild
 python3 roomdemo/run.py --inventory
@@ -518,6 +519,34 @@ python3 -B roomdemo/registry/registry_demo.py
 
 边界与回退说明：`roma-registry` 与 `lares-registry` 仅在本地以回环模拟替代外部 etcd 后端，配置解析、预检与切换判断均由正式入口及原生客户端执行，测试宿主不代做切换判断；独立包演示不构成外部多节点 etcd 集群或生产环境实测结论。如需对接真实本机临时 `etcd` 进程人工复验，须按 [多地址 etcd 注册配置](SERVICES.md#多地址-etcd-注册配置) 准备同集群固定端点列表与 `PANTHEON_ETCD_CLUSTER_ID`。从多地址回退至旧单地址前，须先排空在途请求、完成业务对账，并确认旧租约与 `pending` 清理记录全部结清；如需回退服务端代码，须切换对应版本（Roma `6c76a2e`、Lares `61623e8`）；仅本地演示包本身异常时，另建空目录整体回退至 R49 独立包（`roomdemo-r49-darwin-arm64.tar.gz`），勿混用各版程序。
 
+### 双不可变 Secret 部署配置自检
+
+在空目录解压后执行 `python3 -B roomdemo/registry/config_check.py`（不带参数；请勿使用屏蔽同目录导入的 `-I`）。该入口仅依赖 Python 3.9+ 标准库与随包打包的精确依赖模块（`roomdemo/registry/` 下的 `apps.py`、`registration.py`、`layout.py`、`startup.py`、`startup_targets.py`、`inventory.py`、`network.py` 及 `config_check.py`），无需 `kubectl`、`openssl`、联网或源码目录。
+
+```sh
+python3 -B roomdemo/registry/config_check.py
+```
+
+核对契约与内容：
+
+1. **双不可变 Secret 拆分**：`deploy/apps.py` 为全部四个默认运行角色（`account`、`room*`、`player*`、`gate-*`）生成仅含唯一键 `config.json` 的不可变 `Secret/{name}`，并以直接只读卷挂载到 `/conf`（移除 `secret.items` 映射）；仅为 `room*` 与 `player*` 另行生成独立不可变 `Secret/{name}-uuids`（仅含 `user_uuid` 与 `spaces_uuid`），不挂载至任何卷，仅经由环境变量 `secretKeyRef` 注入 `PANTHEON_USER_UUID` 与 `PANTHEON_SPACES_UUID`。`deploy/local.py` 将 `{name}-uuids` 一并纳入成组创建、计划清单、恢复与预览脱敏，不漏建、不弱化 `registration.py`。
+2. **正式注册与严格键集自检**：`config_check.py` 使用真实 `apps.resources` 生成的非删密内存清单，按模拟 Kube 持久化方式将 Secret 交给正式 `registration._pods` 核验挂载与内容，并额外核对精确键集、不可变标志、UUID 引用与值及未挂载边界，覆盖默认四角色以及 `items`、额外配置键、漏 UUID Secret/错引用等反例。全部通过时退出码为 `0` 且末行输出单独一行 `CONFIG_OK`；传入多余参数或任一核验失败均以非零状态退出且不输出 `CONFIG_OK`。
+
+边界与回退说明：本离线自检仅以内存清单模拟 Kube 持久化 Secret，不连接真实集群、不部署服务，也不替代源仓与 `deploy/` 单元测试。如需回退，按 `deploy/` 快照还原并另建空目录整体回退至 R53 独立包（`roomdemo-r53-darwin-arm64.tar.gz`），勿混用各版程序。
+
+### Lares Account 配置模板与端口对齐
+
+发行包在 `roomdemo/account/` 内随包提供受 Git 跟踪的安全配置示例模板与说明：
+
+- `roomdemo/account/README.md`：Lares Account 模板字段、环境变量、端口与启动模式说明。
+- `roomdemo/account/configs.tmpl/config.yaml`：对齐正式注册契约（健康端口 `0.0.0.0:8000`、HTTP `${POD_IP}:8100`、gRPC `${POD_IP}:9100`，并补齐 `label.zone`、`data.redis.cluster` 及合法 Kratos 字符串占位符）。
+- `roomdemo/account/configs.tmpl/registry.yaml` 与 `roomdemo/account/configs.tmpl/secret.yaml`：etcd 注册与三项 AES 密钥占位模板。
+
+使用与安全边界：
+
+- 包内仅包含受 Git 跟踪的安全示例模板，**绝不打包**任何真实私钥、本地 `configs/` 文件或生产凭据；开发者部署时须自行复制模板并填写目标环境的实际连接地址与凭据，缺项或不可注册地址会在正式 `Scan → serve` 启动期被拒绝（`PANTHEON_SCHEMA_MODE=init` 一次性建表分支保持不变）。
+- 随包 `service.example.json` 的 `account_url` 已同步对齐为 `http://127.0.0.1:8100`；部署或联调时请改为实际 Account 服务地址（非回环须用 HTTPS）。既有客户端（含 `roma-service`）继续支持通过配置自选任意合法地址与端口（例如仍指向旧部署的 `8001` 端口），不强制硬编码端口。详情见 [SERVICES.md](SERVICES.md#配置与账号准备)。
+
 ### 共用注册控制器与按代回收
 
 在空目录解压后执行 `python3 -B roomdemo/registry/registry_demo.py`（不带参数；请勿使用会屏蔽同目录导入的 `-I`）。包内 `roomdemo/registry/` 原样打包了父目录 `deploy/` 的 `layout.py`、`registration.py`、`controller.py` 与 `registry_demo.py`，复用现有 `DEV`/`local` 与固定端口注册契约，兼容既有单 etcd 拓扑并支持同集群显式多地址端点组，不另建第二套回收协议。
@@ -714,10 +743,10 @@ Python 启动器仅负责编排子进程启停、回环地址核验、阶段顺�
 
 ## 从源码构建
 
-在包含同版 Roma、Janus、Lares 源码、各自固定的三个 Fabrica 子模块及父目录 `deploy/`（含 `layout.py`、`registration.py`、`controller.py`、`registry_demo.py`）的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus`、`lares` 和 `deploy`（可通过 `--janus`、`--lares`、`--deploy` 指定），将 Roma 的 `gen/gamedata/json` 数据表复制到 `roomdemo/catalog/`，并将 `deploy/` 上述四个非 Git 文件按精确快照原样复制到 `roomdemo/registry/`。首次构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
+在包含同版 Roma、Janus、Lares 源码、各自固定的三个 Fabrica 子模块及父目录 `deploy/`（含 `layout.py`、`registration.py`、`controller.py`、`registry_demo.py`、`network.py`、`inventory.py`、`startup_targets.py`、`startup.py`、`apps.py`、`config_check.py`）的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus`、`lares` 和 `deploy`（可通过 `--janus`、`--lares`、`--deploy` 指定），将 Roma 的 `gen/gamedata/json` 数据表复制到 `roomdemo/catalog/`，将 `deploy/` 上述十个非 Git 文件按精确快照原样复制到 `roomdemo/registry/`，并从 `lares` 仅验证并复制受 Git 跟踪的 `app/account/README.md` 与 `app/account/configs.tmpl/{config.yaml,registry.yaml,secret.yaml}` 到 `roomdemo/account/`（严禁打包未跟踪文件、`app/account/configs/` 或任何真实密钥）。首次从源码构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r53-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r54-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

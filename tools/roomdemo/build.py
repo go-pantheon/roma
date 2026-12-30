@@ -2,6 +2,7 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tarfile
@@ -9,11 +10,107 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROMA = HERE.parents[1]
-REGISTRY_FILES = ("layout.py", "registration.py", "controller.py", "registry_demo.py")
+REGISTRY_FILES = (
+    "layout.py",
+    "registration.py",
+    "controller.py",
+    "registry_demo.py",
+    "network.py",
+    "inventory.py",
+    "startup_targets.py",
+    "startup.py",
+    "apps.py",
+    "config_check.py",
+)
+ACCOUNT_README = "app/account/README.md"
+ACCOUNT_TEMPLATE_DIR = "app/account/configs.tmpl"
+ACCOUNT_TEMPLATE_FILES = (
+    f"{ACCOUNT_TEMPLATE_DIR}/config.yaml",
+    f"{ACCOUNT_TEMPLATE_DIR}/registry.yaml",
+    f"{ACCOUNT_TEMPLATE_DIR}/secret.yaml",
+)
+_SENSITIVE_KEYS = frozenset({
+    "token_key",
+    "session_key",
+    "platform_key",
+    "password",
+    "secret",
+    "app_secret",
+    "source",
+})
+_REQUIRED_PLACEHOLDER_KEYS = frozenset({"token_key", "session_key", "platform_key"})
+_YAML_KV = re.compile(r"^\s*([A-Za-z0-9_]+)\s*:\s*(.*)$")
+
+
+def _strip_yaml_scalar(raw):
+    value = raw.strip()
+    if not value:
+        return ""
+    if value[0] in ("'", '"') and len(value) >= 2:
+        quote = value[0]
+        end = value.find(quote, 1)
+        if end != -1:
+            return value[1:end].strip()
+    value = value.split("#", 1)[0].strip()
+    return value.strip("'\"")
+
+
+def _is_placeholder(value):
+    return "${" in value or "{{" in value or ("<" in value and ">" in value)
+
+
+def validate_safe_account_template(relpath, content):
+    if "-----BEGIN " in content:
+        raise ValueError(f"refusing PEM material in template: {relpath}")
+    for lineno, line in enumerate(content.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = _YAML_KV.match(line)
+        if match is None:
+            continue
+        key, raw_val = match.group(1), match.group(2)
+        if key not in _SENSITIVE_KEYS:
+            continue
+        val = _strip_yaml_scalar(raw_val)
+        if key in _REQUIRED_PLACEHOLDER_KEYS:
+            if not val or not _is_placeholder(val):
+                raise ValueError(f"template {relpath}:{lineno} key {key!r} must use a placeholder")
+        elif val and not _is_placeholder(val):
+            raise ValueError(f"template {relpath}:{lineno} key {key!r} contains a non-placeholder value")
+
+
+def collect_tracked_account_files(lares):
+    lares = Path(lares)
+    expected = (ACCOUNT_README, *ACCOUNT_TEMPLATE_FILES)
+    result = subprocess.run(
+        ["git", "-C", str(lares), "ls-files", "-z", "--", ACCOUNT_README, ACCOUNT_TEMPLATE_DIR],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    tracked = sorted(p for p in result.stdout.split("\0") if p)
+    if tracked != sorted(expected):
+        raise ValueError(
+            f"tracked account template set mismatch in {lares}: got {tracked!r}, want {sorted(expected)!r}"
+        )
+    files = []
+    for rel in expected:
+        src = lares / rel
+        if not src.is_file() or src.is_symlink():
+            raise FileNotFoundError(f"missing tracked account template file: {src}")
+        text = src.read_text(encoding="utf-8")
+        if rel.endswith((".yaml", ".yml")):
+            validate_safe_account_template(rel, text)
+        elif "-----BEGIN " in text:
+            raise ValueError(f"refusing PEM material in {rel}")
+        files.append((rel, src))
+    return files
 
 
 def build(janus, lares, deploy, output):
     env = dict(os.environ, GOWORK="off", GOTOOLCHAIN="local", CGO_ENABLED="0")
+    account_files = collect_tracked_account_files(lares)
     with tempfile.TemporaryDirectory() as tmp:
         package = Path(tmp) / "roomdemo"
         package.mkdir()
@@ -45,9 +142,14 @@ def build(janus, lares, deploy, output):
         registry.mkdir()
         for name in REGISTRY_FILES:
             src = deploy / name
-            if not src.is_file():
+            if not src.is_file() or src.is_symlink():
                 raise FileNotFoundError(f"missing registry file: {src}")
             shutil.copyfile(src, registry / name)
+        account_root = package / "account"
+        for rel, src in account_files:
+            dest = account_root / Path(rel).relative_to("app/account")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dest)
         with tarfile.open(output, "x:gz") as bundle:
             bundle.add(package, arcname=package.name)
     print(output.resolve())

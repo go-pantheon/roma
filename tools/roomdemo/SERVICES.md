@@ -45,7 +45,11 @@ kcp://H:7003
 
 复制 `service.example.json` 为独立配置文件。文件必须是单个严格 JSON 对象，拒绝未知键、重复键、非规范字段名和尾随内容。所有字段均必填。
 
-`service.example.json` 中的端口按仓内模板填写。Lares HTTP 使用 8001，Janus TCP 使用 7001，颜色为 `local`。请改为实际开发环境的值。非回环账号服务需使用带可信证书的 HTTPS 入口。
+`service.example.json` 中的端口已对齐 R54 Lares Account 安全配置模板（见包内 `roomdemo/account/configs.tmpl/` 与 `roomdemo/account/README.md`）：Lares Account 健康端口 `8000`、HTTP `8100`、gRPC `9100`，Janus TCP `7001`，颜色为 `local`。部署或联调时请将 `account_url` 改为目标环境的实际地址；既有客户端继续支持在配置文件中自选其他合法地址与端口（如仍运行在 `8001` 的旧部署）。非回环账号服务需使用带可信证书的 HTTPS 入口。
+
+包内 `roomdemo/account/configs.tmpl/{config.yaml,registry.yaml,secret.yaml}` 仅包含受 Git 跟踪的安全示例占位模板，不包含任何真实密钥或本地连接信息；开发者须自行提供 PostgreSQL、Redis、etcd 地址及 AES 密钥凭据。Account 服务在默认 `verify` 模式下经 `Scan → serve` 校验健康端口、可注册业务地址（`8100`/`9100`）与全部必填配置，缺项即拒绝启动；`PANTHEON_SCHEMA_MODE=init` 一次性建表流程保持不变。
+
+关于 `deploy/` 为 Room 与 Player 拆分双不可变 Secret（`Secret/{name}` 仅含唯一 `config.json` 直接只读挂载 `/conf`、`Secret/{name}-uuids` 仅含 `user_uuid`/`spaces_uuid` 通过 `secretKeyRef` 注入），可运行包内 `python3 -B roomdemo/registry/config_check.py` 执行离线部署配置自检（末行输出 `CONFIG_OK`）。
 
 | 字段 | 类型 | 约束 |
 | --- | --- | --- |

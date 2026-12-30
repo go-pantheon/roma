@@ -503,5 +503,149 @@ class VerifyGuildDemoTests(unittest.TestCase):
                     check.verify_guild_demo(launcher, pkg, fake_invoke)
 
 
+class VerifyDeployConfigCheckTests(unittest.TestCase):
+    VALID_OUTPUT = (
+        "双不可变 Secret 挂载与精确键集校验通过\n"
+        "反例拒检通过\n"
+        "CONFIG_OK\n"
+    )
+
+    def test_accepts_valid_config_check_output(self):
+        check.verify_deploy_config_check_output(self.VALID_OUTPUT, "", 0)
+
+    def test_rejects_bad_config_check_output(self):
+        cases = (
+            ("nonzero_exit", self.VALID_OUTPUT, "", 1),
+            ("traceback_stderr", self.VALID_OUTPUT, "Traceback (most recent call last):\n", 0),
+            ("panic_stderr", self.VALID_OUTPUT, "panic: bad\n", 0),
+            ("empty_stdout", "", "", 0),
+            ("missing_newline", self.VALID_OUTPUT[:-1], "", 0),
+            ("crlf", self.VALID_OUTPUT.replace("\n", "\r\n"), "", 0),
+            ("not_final_marker", self.VALID_OUTPUT + "extra\n", "", 0),
+            ("duplicate_marker", self.VALID_OUTPUT + "CONFIG_OK\n", "", 0),
+            ("missing_marker", "ok\n", "", 0),
+        )
+        for name, out, err, code in cases:
+            with self.subTest(case=name), self.assertRaises(RuntimeError):
+                check.verify_deploy_config_check_output(out, err, code)
+
+    def test_verify_deploy_config_check_invokes_script_and_rejects_missing_deps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            reg = pkg / "registry"
+            reg.mkdir()
+            with self.assertRaises(RuntimeError):
+                check.verify_deploy_config_check(pkg, lambda *a, **kw: None)
+
+            for name in check._REGISTRY_FILES:
+                (reg / name).write_text("# stub\n", encoding="utf-8")
+
+            calls = []
+
+            def fake_invoke(*args, timeout=None):
+                calls.append((args, timeout))
+                if len(args) == 3:
+                    return subprocess.CompletedProcess(args, 0, self.VALID_OUTPUT, "")
+                return subprocess.CompletedProcess(args, 2, "", "usage error\n")
+
+            check.verify_deploy_config_check(pkg, fake_invoke)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0][0], (sys.executable, "-B", reg / "config_check.py"))
+            self.assertEqual(calls[1][0], (sys.executable, "-B", reg / "config_check.py", "--unexpected"))
+
+            for name, bad_res in (
+                ("bad_arg_exit_0", subprocess.CompletedProcess((), 0, "", "usage\n")),
+                ("bad_arg_marker", subprocess.CompletedProcess((), 2, "CONFIG_OK\n", "usage\n")),
+                ("bad_arg_empty_stderr", subprocess.CompletedProcess((), 2, "", "")),
+                ("bad_arg_traceback", subprocess.CompletedProcess((), 1, "", "Traceback\n")),
+            ):
+                def failing_invoke(*args, timeout=None, res=bad_res):
+                    if len(args) == 3:
+                        return subprocess.CompletedProcess(args, 0, self.VALID_OUTPUT, "")
+                    return res
+
+                with self.subTest(case=name), self.assertRaises(RuntimeError):
+                    check.verify_deploy_config_check(pkg, failing_invoke)
+
+
+class VerifyAccountTemplatesTests(unittest.TestCase):
+    def _populate_valid_package(self, pkg: Path):
+        account = pkg / "account"
+        tmpl = account / "configs.tmpl"
+        tmpl.mkdir(parents=True)
+        (account / "README.md").write_text(
+            "# Account\nhealth 8000, HTTP 8100, gRPC 9100\n",
+            encoding="utf-8",
+        )
+        (tmpl / "config.yaml").write_text(
+            "# migration note: old 0.0.0.0:8001 / 0.0.0.0:9001 migrated to 8100 / 9100\n"
+            "server:\n"
+            "  health: 0.0.0.0:8000\n"
+            "  http:\n"
+            '    addr: "${POD_IP}:8100"\n'
+            "  grpc:\n"
+            '    addr: "${POD_IP}:9100"\n'
+            "data:\n"
+            "  postgresql:\n"
+            "    source: ${POSTGRES_SOURCE}\n"
+            "  redis:\n"
+            "    password: ${REDIS_PASSWORD}\n",
+            encoding="utf-8",
+        )
+        (tmpl / "registry.yaml").write_text(
+            "etcd:\n"
+            "  endpoints:\n"
+            "    - etcd:2379\n"
+            "  password: ${ETCD_PASSWORD}\n",
+            encoding="utf-8",
+        )
+        (tmpl / "secret.yaml").write_text(
+            "token_key: ${TOKEN_KEY}\n"
+            "session_key: ${SESSION_KEY}\n"
+            "platform_key: ${PLATFORM_KEY}\n",
+            encoding="utf-8",
+        )
+        (pkg / "service.example.json").write_text(
+            '{"account_url": "http://127.0.0.1:8100"}\n',
+            encoding="utf-8",
+        )
+
+    def test_accepts_valid_safe_account_templates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            self._populate_valid_package(pkg)
+            check.verify_account_templates(pkg)
+
+    def test_rejects_unsafe_or_unaligned_account_templates(self):
+        mutations = (
+            ("configs_dir_present", lambda p: (p / "account" / "configs").mkdir()),
+            ("missing_readme", lambda p: (p / "account" / "README.md").unlink()),
+            ("missing_port_in_readme", lambda p: (p / "account" / "README.md").write_text("only 8000\n", encoding="utf-8")),
+            ("literal_secret", lambda p: (p / "account" / "configs.tmpl" / "secret.yaml").write_text(
+                "token_key: " + ("a" * 32) + "\nsession_key: ${SESSION_KEY}\nplatform_key: ${PLATFORM_KEY}\n",
+                encoding="utf-8",
+            )),
+            ("pem_material", lambda p: (p / "account" / "configs.tmpl" / "config.yaml").write_text(
+                "-----" + "BEGIN PRIVATE KEY" + "-----\nhealth: 0.0.0.0:8000\n8100\n9100\n",
+                encoding="utf-8",
+            )),
+            ("legacy_8001_in_template", lambda p: (p / "account" / "configs.tmpl" / "config.yaml").write_text(
+                "server:\n  health: 0.0.0.0:8000\n  http:\n    addr: 0.0.0.0:8001\n  grpc:\n    addr: 0.0.0.0:9100\n",
+                encoding="utf-8",
+            )),
+            ("legacy_8001_in_service_example", lambda p: (p / "service.example.json").write_text(
+                '{"account_url": "http://127.0.0.1:8001"}\n',
+                encoding="utf-8",
+            )),
+        )
+        for name, mutate in mutations:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                pkg = Path(tmp)
+                self._populate_valid_package(pkg)
+                mutate(pkg)
+                with self.assertRaises(RuntimeError):
+                    check.verify_account_templates(pkg)
+
+
 if __name__ == "__main__":
     unittest.main()

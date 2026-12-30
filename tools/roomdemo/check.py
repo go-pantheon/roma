@@ -383,7 +383,188 @@ def verify_guild_demo(launcher, package, invoke):
             )
 
 
-def check(package):
+_REGISTRY_FILES = (
+    "layout.py",
+    "registration.py",
+    "controller.py",
+    "registry_demo.py",
+    "network.py",
+    "inventory.py",
+    "startup_targets.py",
+    "startup.py",
+    "apps.py",
+    "config_check.py",
+)
+_ACCOUNT_TEMPLATE_FILES = ("config.yaml", "registry.yaml", "secret.yaml")
+_ACCOUNT_SENSITIVE_KEYS = frozenset({
+    "token_key",
+    "session_key",
+    "platform_key",
+    "password",
+    "secret",
+    "app_secret",
+    "source",
+})
+_ACCOUNT_REQUIRED_PLACEHOLDER_KEYS = frozenset({"token_key", "session_key", "platform_key"})
+_ACCOUNT_YAML_KV = re.compile(r"^\s*([A-Za-z0-9_]+)\s*:\s*(.*)$")
+
+
+def verify_deploy_config_check_output(stdout, stderr, returncode):
+    if returncode != 0 or "panic:" in stderr or "Traceback" in stderr:
+        raise RuntimeError(f"deploy config_check failed: exit={returncode}")
+    if not stdout or "\r" in stdout or not stdout.endswith("\n"):
+        raise RuntimeError("deploy config_check stdout must use LF line endings and end with newline")
+    lines = stdout[:-1].split("\n")
+    if lines[-1] != "CONFIG_OK" or lines.count("CONFIG_OK") != 1:
+        raise RuntimeError(f"deploy config_check missing final standalone 'CONFIG_OK': {lines[-5:]!r}")
+
+
+def verify_deploy_config_check(package, invoke):
+    registry_dir = package / "registry"
+    for name in _REGISTRY_FILES:
+        path = registry_dir / name
+        if not path.is_file() or path.is_symlink():
+            raise RuntimeError(f"missing packaged registry file: {name}")
+    script = registry_dir / "config_check.py"
+    res = invoke(sys.executable, "-B", script, timeout=60)
+    verify_deploy_config_check_output(res.stdout, res.stderr, res.returncode)
+    bad = invoke(sys.executable, "-B", script, "--unexpected", timeout=15)
+    if (bad.returncode == 0 or "CONFIG_OK" in bad.stdout or
+            not bad.stderr or "Traceback" in bad.stderr or "panic:" in bad.stderr):
+        raise RuntimeError(f"unexpected deploy config_check arguments accepted: exit={bad.returncode}")
+
+
+def _strip_yaml_scalar(raw):
+    value = raw.strip()
+    if not value:
+        return ""
+    if value[0] in ("'", '"') and len(value) >= 2:
+        quote = value[0]
+        end = value.find(quote, 1)
+        if end != -1:
+            return value[1:end].strip()
+    value = value.split("#", 1)[0].strip()
+    return value.strip("'\"")
+
+
+def _is_template_placeholder(value):
+    return "${" in value or "{{" in value or ("<" in value and ">" in value)
+
+
+def verify_account_templates(package):
+    account_dir = package / "account"
+    if not account_dir.is_dir():
+        raise RuntimeError("missing packaged account template directory")
+    if (account_dir / "configs").exists():
+        raise RuntimeError("refusing packaged account/configs directory")
+    readme = account_dir / "README.md"
+    if not readme.is_file() or readme.is_symlink():
+        raise RuntimeError("missing packaged account/README.md")
+    readme_text = readme.read_text(encoding="utf-8")
+    if "-----BEGIN " in readme_text:
+        raise RuntimeError("refusing PEM material in account/README.md")
+    for token in ("8000", "8100", "9100"):
+        if token not in readme_text:
+            raise RuntimeError(f"packaged account/README.md missing port alignment {token!r}")
+
+    tmpl_dir = account_dir / "configs.tmpl"
+    if not tmpl_dir.is_dir():
+        raise RuntimeError("missing packaged account/configs.tmpl directory")
+    actual = sorted(p.name for p in tmpl_dir.iterdir())
+    if actual != sorted(_ACCOUNT_TEMPLATE_FILES):
+        raise RuntimeError(f"unexpected account/configs.tmpl files: got {actual!r}, want {sorted(_ACCOUNT_TEMPLATE_FILES)!r}")
+    for name in _ACCOUNT_TEMPLATE_FILES:
+        path = tmpl_dir / name
+        if not path.is_file() or path.is_symlink():
+            raise RuntimeError(f"missing packaged account template: {name}")
+        text = path.read_text(encoding="utf-8")
+        if "-----BEGIN " in text:
+            raise RuntimeError(f"refusing PEM material in account/configs.tmpl/{name}")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            match = _ACCOUNT_YAML_KV.match(line)
+            if match is None:
+                continue
+            key, raw_val = match.group(1), match.group(2)
+            if key not in _ACCOUNT_SENSITIVE_KEYS:
+                continue
+            val = _strip_yaml_scalar(raw_val)
+            if key in _ACCOUNT_REQUIRED_PLACEHOLDER_KEYS:
+                if not val or not _is_template_placeholder(val):
+                    raise RuntimeError(f"account/configs.tmpl/{name}:{lineno} key {key!r} must use a placeholder")
+            elif val and not _is_template_placeholder(val):
+                raise RuntimeError(f"account/configs.tmpl/{name}:{lineno} key {key!r} has non-placeholder value")
+
+    config_text = (tmpl_dir / "config.yaml").read_text(encoding="utf-8")
+    active_config = "\n".join(
+        line.split("#", 1)[0] for line in config_text.splitlines() if not line.strip().startswith("#")
+    )
+    for token in ("health", "8000", "8100", "9100"):
+        if token not in active_config:
+            raise RuntimeError(f"account/configs.tmpl/config.yaml missing {token!r}")
+    for stale in (":8001", ":9001"):
+        if stale in active_config:
+            raise RuntimeError(f"account/configs.tmpl/config.yaml still contains legacy port {stale!r}")
+
+    example = package / "service.example.json"
+    cfg = json.loads(example.read_text(encoding="utf-8"))
+    if cfg.get("account_url") != "http://127.0.0.1:8100":
+        raise RuntimeError(f"service.example.json account_url not aligned to 8100: {cfg.get('account_url')!r}")
+
+
+def _run_room_check(launcher, invoke, number):
+    result = invoke(*launcher, "--room", str(number))
+    trace = result.stdout
+    expected = [
+        f"用户 17（创建房间）房间 {number}",
+        f"用户 82 已申请加入房间 {number}",
+        f"用户 82（访客视图）房间 {number}，房主 17，可见成员 []，可见待审 []",
+        "ErrUnauthorized",
+        f"用户 17（房主查看申请）房间 {number}，房主 17，可见成员 [17]，可见待审 [82]",
+        f"用户 17（换连后核对申请）房间 {number}，房主 17，可见成员 [17]，可见待审 [82]",
+        "房主 17 批准用户 82",
+        f"用户 17（批准后查看）房间 {number}，房主 17，可见成员 [17 82]，可见待审 []",
+        f"用户 82（批准后查看）房间 {number}，房主 17，可见成员 [17 82]，可见待审 []",
+        "发布探测失败 · 就绪 503 · 原绑定重读成功，转发 1 次",
+        "网关整体不可用 · 详情未转发",
+        "准入恢复 · 同一连接重读成功",
+        "公开发布受限 · 本地模拟目录暂断 · 登记失败 3 次 · 房间操作和重读成功",
+        f"完成 · 房间 {number} · 内存快照版本 ",
+    ]
+    for item in expected:
+        _, found, trace = trace.partition(item)
+        if result.returncode or not found or result.stdout.count(item) != 1:
+            raise RuntimeError(f"missing {item}\n{result.stdout}\n{result.stderr}")
+    print("room", number, "OK")
+
+
+def _run_admin_and_routes_checks(launcher, package, invoke):
+    result = invoke(*launcher, "--admin")
+    if (result.returncode or "配置中有" not in result.stdout or
+            "不支持发放" not in result.stdout or "余额仍为 1" not in result.stdout or
+            not result.stdout.endswith("完成 · 管理查询成功 · 未发放道具\n")):
+        raise RuntimeError(f"admin check failed: {result}")
+    verbose_admin = invoke(*launcher, "--admin", "--verbose")
+    if (verbose_admin.returncode or "配置中有" not in verbose_admin.stdout or
+            "不支持发放" not in verbose_admin.stdout or "余额仍为 1" not in verbose_admin.stdout or
+            not verbose_admin.stdout.endswith("完成 · 管理查询成功 · 未发放道具\n")):
+        raise RuntimeError(f"admin --verbose check failed: exit={verbose_admin.returncode}")
+    verify_admin_verbose_stderr(verbose_admin.stderr)
+    print("admin catalog, refused grant, unchanged balance and sanitized verbose logs OK")
+
+    routes = invoke(package / "roma-player", "--routes")
+    if routes.returncode or "panic:" in routes.stderr:
+        raise RuntimeError(f"player http routes listing failed: exit={routes.returncode}")
+    verify_player_http_routes(routes.stdout)
+    bad_routes = invoke(package / "roma-player", "--routes", "--unexpected")
+    if bad_routes.returncode == 0 or bad_routes.stdout or not bad_routes.stderr:
+        raise RuntimeError(f"unexpected player --routes arguments accepted: {bad_routes}")
+    print("player HTTP admin routes closed-set check OK")
+
+
+def check(package, *, scope="full"):
     with tempfile.TemporaryDirectory() as empty:
         def invoke(*args, timeout=120, input_text=None):
             kwargs = {"input": input_text} if input_text is not None else {"stdin": subprocess.DEVNULL}
@@ -414,17 +595,21 @@ def check(package):
             raise RuntimeError(f"unexpected notice demo arguments accepted: {bad_notice}")
         print("lares notice admission, log sanitization and drain OK")
 
-        verify_notice_schema_cli(package / "lares-notice-schema", invoke)
-        print("lares notice-schema CLI argument, empty stdin and redaction checks OK")
+        verify_deploy_config_check(package, invoke)
+        print("deploy dual-secret config self-check OK")
 
-        verify_registry_cli(package / "roma-registry", "ROMA_REGISTRY_OK", invoke)
-        verify_registry_cli(package / "lares-registry", "LARES_REGISTRY_OK", invoke)
-        print("roma and lares multi-endpoint registry checks OK")
+        verify_account_templates(package)
+        print("lares account safe templates, README and service.example.json 8100 alignment OK")
+
+        if scope == "full":
+            verify_notice_schema_cli(package / "lares-notice-schema", invoke)
+            print("lares notice-schema CLI argument, empty stdin and redaction checks OK")
+
+            verify_registry_cli(package / "roma-registry", "ROMA_REGISTRY_OK", invoke)
+            verify_registry_cli(package / "lares-registry", "LARES_REGISTRY_OK", invoke)
+            print("roma and lares multi-endpoint registry checks OK")
 
         registry_dir = package / "registry"
-        for name in ("layout.py", "registration.py", "controller.py", "registry_demo.py"):
-            if not (registry_dir / name).is_file():
-                raise RuntimeError(f"missing packaged registry file: {name}")
         registry_script = registry_dir / "registry_demo.py"
         # Use -B (not -I) so flat sibling imports inside roomdemo/registry resolve cleanly.
         registry = invoke(sys.executable, "-B", registry_script)
@@ -468,6 +653,12 @@ def check(package):
                 if result.returncode != 2 or result.stdout:
                     raise RuntimeError(f"invalid inspect arguments accepted: {result}")
         print("service and inspection modes, conflicts, missing config and missing identities OK")
+
+        if scope == "r54":
+            _run_admin_and_routes_checks(launcher, package, invoke)
+            _run_room_check(launcher, invoke, 72)
+            print("R54 targeted scope checks OK")
+            return
         for flags in (("--player",), ("--idle",), ("--room", "72"), ("--unlock",)):
             result = invoke(*launcher, "--broadcast", *flags)
             if result.returncode != 2 or result.stdout:
@@ -499,27 +690,7 @@ def check(package):
             raise RuntimeError(f"inventory check failed: {result}")
         print("inventory limits, separate balances and reload OK")
 
-        result = invoke(*launcher, "--admin")
-        if (result.returncode or "配置中有" not in result.stdout or
-                "不支持发放" not in result.stdout or "余额仍为 1" not in result.stdout or
-                not result.stdout.endswith("完成 · 管理查询成功 · 未发放道具\n")):
-            raise RuntimeError(f"admin check failed: {result}")
-        verbose_admin = invoke(*launcher, "--admin", "--verbose")
-        if (verbose_admin.returncode or "配置中有" not in verbose_admin.stdout or
-                "不支持发放" not in verbose_admin.stdout or "余额仍为 1" not in verbose_admin.stdout or
-                not verbose_admin.stdout.endswith("完成 · 管理查询成功 · 未发放道具\n")):
-            raise RuntimeError(f"admin --verbose check failed: exit={verbose_admin.returncode}")
-        verify_admin_verbose_stderr(verbose_admin.stderr)
-        print("admin catalog, refused grant, unchanged balance and sanitized verbose logs OK")
-
-        routes = invoke(package / "roma-player", "--routes")
-        if routes.returncode or "panic:" in routes.stderr:
-            raise RuntimeError(f"player http routes listing failed: exit={routes.returncode}")
-        verify_player_http_routes(routes.stdout)
-        bad_routes = invoke(package / "roma-player", "--routes", "--unexpected")
-        if bad_routes.returncode == 0 or bad_routes.stdout or not bad_routes.stderr:
-            raise RuntimeError(f"unexpected player --routes arguments accepted: {bad_routes}")
-        print("player HTTP admin routes closed-set check OK")
+        _run_admin_and_routes_checks(launcher, package, invoke)
 
         verify_player_delivery(package / "roma-player", invoke)
         print("player settlement delivery check OK")
@@ -798,29 +969,7 @@ def check(package):
         print("player reconnect, missing bindings and mode conflicts OK")
 
         for number in (72, 1, 2**63 - 1, 72):
-            result = invoke(*launcher, "--room", str(number))
-            trace = result.stdout
-            expected = [
-                f"用户 17（创建房间）房间 {number}",
-                f"用户 82 已申请加入房间 {number}",
-                f"用户 82（访客视图）房间 {number}，房主 17，可见成员 []，可见待审 []",
-                "ErrUnauthorized",
-                f"用户 17（房主查看申请）房间 {number}，房主 17，可见成员 [17]，可见待审 [82]",
-                f"用户 17（换连后核对申请）房间 {number}，房主 17，可见成员 [17]，可见待审 [82]",
-                "房主 17 批准用户 82",
-                f"用户 17（批准后查看）房间 {number}，房主 17，可见成员 [17 82]，可见待审 []",
-                f"用户 82（批准后查看）房间 {number}，房主 17，可见成员 [17 82]，可见待审 []",
-                "发布探测失败 · 就绪 503 · 原绑定重读成功，转发 1 次",
-                "网关整体不可用 · 详情未转发",
-                "准入恢复 · 同一连接重读成功",
-                "公开发布受限 · 本地模拟目录暂断 · 登记失败 3 次 · 房间操作和重读成功",
-                f"完成 · 房间 {number} · 内存快照版本 ",
-            ]
-            for item in expected:
-                _, found, trace = trace.partition(item)
-                if result.returncode or not found or result.stdout.count(item) != 1:
-                    raise RuntimeError(f"missing {item}\n{result.stdout}\n{result.stderr}")
-            print("room", number, "OK")
+            _run_room_check(launcher, invoke, number)
 
         idle = invoke(*launcher, "--idle", "--room", "901")
         steps = [
@@ -863,4 +1012,6 @@ def check(package):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path)
-    check(parser.parse_args().package.resolve())
+    parser.add_argument("--scope", choices=("full", "r54"), default="full")
+    parsed = parser.parse_args()
+    check(parsed.package.resolve(), scope=parsed.scope)

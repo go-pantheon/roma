@@ -85,6 +85,7 @@ func TestLoadValid(t *testing.T) {
 		t.Parallel()
 		urls := []string{
 			"http://127.0.0.1:8100",
+			"http://127.0.0.1:8001",
 			"http://127.0.0.2",
 			"http://[::1]:8100",
 			"https://account.dev.example",
@@ -145,7 +146,7 @@ func TestLoadValid(t *testing.T) {
 		cfg, err := Load(examplePath)
 		require.NoError(t, err)
 		require.Equal(t, Config{
-			AccountURL: "http://127.0.0.1:8001",
+			AccountURL: "http://127.0.0.1:8100",
 			GateTCP:    "127.0.0.1:7001",
 			ClientKey:  filepath.Join(roomdemoDir, "client.key"),
 			ServerCert: filepath.Join(roomdemoDir, "server.crt"),
