@@ -19,6 +19,7 @@ _GUILD_PHASES = (
     ("approve", "4", "阶段 2（approve）：会长重连离线审批、满员拒绝与幂等复批完成"),
     ("restore", "4", "阶段 3（restore）：空闲释放后冷恢复核对版本 4 与可见性完成"),
 )
+_GUILD_DISABLED_ISOLATION_MARKER = "GUILD_DISABLED_ISOLATION_OK"
 
 
 def room_id(value):
@@ -90,16 +91,40 @@ def gateway(number, addr, boot, verbose, resume=False):
     run_client(cmd, f"{marker} {number}", verbose, 25)
 
 
-def run_client(cmd, marker, verbose, timeout):
-    result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
-                            encoding="utf-8", timeout=timeout)
-    lines = result.stdout.splitlines()
-    success = result.returncode == 0 and lines and lines[-1] == marker
+def _split_strict_lf_lines(raw_stdout):
+    if not raw_stdout or b"\r" in raw_stdout or not raw_stdout.endswith(b"\n"):
+        return None
+    try:
+        text = raw_stdout[:-1].decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return text.split("\n")
+
+
+def run_client(cmd, marker, verbose, timeout, *, required_line=None, forbidden_token=None):
+    result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+    raw_stdout = result.stdout or b""
+    stderr = (result.stderr or b"").decode("utf-8", errors="replace")
+    lines = _split_strict_lf_lines(raw_stdout)
+    success = result.returncode == 0 and lines is not None and bool(lines) and lines[-1] == marker
+    if success and required_line is not None:
+        payload = lines[:-1]
+        success = [line for line in payload if required_line in line] == [required_line]
+    if success and forbidden_token is not None:
+        success = forbidden_token.encode("utf-8") not in raw_stdout
     if verbose or not success:
-        print(result.stderr, end="", file=sys.stderr)
-    print("\n".join(lines[:-1] if success else lines), flush=True)
+        print(stderr, end="", file=sys.stderr)
     if not success:
+        if lines is not None:
+            safe = [
+                line for line in lines
+                if (required_line is None or required_line not in line)
+                and (forbidden_token is None or forbidden_token not in line)
+            ]
+            if safe:
+                print("\n".join(safe), file=sys.stderr)
         raise RuntimeError("演示程序未完成流程")
+    print("\n".join(lines[:-1]), flush=True)
 
 
 @contextmanager
@@ -141,7 +166,8 @@ def run_player(verbose):
         addr, boot = event(player, r"READY (127\.0\.0\.1:[0-9]{1,5}) (\S+)", 10, "玩家登录")
         run_client([HERE / "janus-room", "--player-journey", "--addr", addr,
                     "--boot", boot, "--room-addr", room_addr, "--room-boot", room_boot],
-                   "PLAYER OK", verbose, 32)
+                   "PLAYER OK", verbose, 32,
+                   required_line=_GUILD_DISABLED_ISOLATION_MARKER)
         report, _ = player.communicate(timeout=15)
         if player.returncode or report != b"SAVED 17 2\n":
             raise RuntimeError("玩家服务未确认两次保存和释放")
@@ -155,7 +181,8 @@ def run_player(verbose):
             player, r"READY (127\.0\.0\.1:[0-9]{1,5}) (\S+) (\S+)", 10, "玩家加载")
         print("等待连接已超时退出，首个连接完成加载", flush=True)
         run_client([HERE / "janus-player", "--addr", addr, "--boot", boot,
-                    "--activation", activation], "REJOINED 17 1", verbose, 12)
+                    "--activation", activation], "REJOINED 17 1", verbose, 12,
+                   forbidden_token=_GUILD_DISABLED_ISOLATION_MARKER)
         report, _ = player.communicate(timeout=15)
         if player.returncode or report != b"RELEASED 17 1\n":
             raise RuntimeError("玩家服务未确认同一代重连和最终释放")

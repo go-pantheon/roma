@@ -550,5 +550,131 @@ sys.stdout.flush()
                     self.assertEqual(bad.stdout, "")
 
 
+class RunPlayerOrchestrationTests(unittest.TestCase):
+    PHASE1_PREFIX_LINES = (
+        "初建英雄 1 · 初始道具 3 余额 10",
+        "连续心跳成功（2 次）",
+        "超差拒绝后正常心跳成功",
+        "礼包 1 容量不足",
+        "礼包 1 开包成功 · 英雄 2 已解锁",
+        "审批后本人 17，成员 82",
+    )
+    PHASE1_SUFFIX_LINES = (
+        "重连后本人 17，成员 82",
+        "重载英雄 1 · 开包重载一致 · 重载昵称 Nova17",
+        "重载后核对偏移 +30 分钟",
+        "连续心跳成功（2 次）",
+        "调时归零",
+    )
+
+    def _make_package(self, tmp, phase1_bytes, phase2_bytes=b"REJOINED 17 1\n", phase2_called_file=None):
+        pkg = Path(tmp)
+        shutil.copy(ROOMDEMO_DIR / "run.py", pkg / "run.py")
+        _write_executable(
+            pkg / "roma-room",
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "assert sys.argv[1:] == ['--room', '72'], sys.argv\n"
+            "sys.stdout.write('READY 127.0.0.1:43301 boot-room-72\\n')\n"
+            "sys.stdout.flush()\n"
+            "sys.stdin.read()\n"
+            "sys.stdout.write('SAVED 72 3\\n')\n"
+            "sys.stdout.flush()\n",
+        )
+        _write_executable(
+            pkg / "roma-player",
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "if sys.argv[1:] == ['--journey']:\n"
+            "    sys.stdout.write('READY 127.0.0.1:43302 boot-player-17\\n')\n"
+            "    sys.stdout.flush()\n"
+            "    sys.stdin.read()\n"
+            "    sys.stdout.write('SAVED 17 2\\n')\n"
+            "    sys.stdout.flush()\n"
+            "else:\n"
+            "    assert sys.argv[1:] == [], sys.argv\n"
+            "    sys.stdout.write('READY 127.0.0.1:43303 boot-player-2 act-1\\n')\n"
+            "    sys.stdout.flush()\n"
+            "    sys.stdin.read()\n"
+            "    sys.stdout.write('RELEASED 17 1\\n')\n"
+            "    sys.stdout.flush()\n",
+        )
+        _write_executable(
+            pkg / "janus-room",
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "assert sys.argv[1:] == [\n"
+            "    '--player-journey', '--addr', '127.0.0.1:43302', '--boot', 'boot-player-17',\n"
+            "    '--room-addr', '127.0.0.1:43301', '--room-boot', 'boot-room-72',\n"
+            "], sys.argv\n"
+            f"sys.stdout.buffer.write({phase1_bytes!r})\n"
+            "sys.stdout.buffer.flush()\n",
+        )
+        marker_touch = ""
+        if phase2_called_file is not None:
+            marker_touch = f"import pathlib\npathlib.Path({str(phase2_called_file)!r}).write_text('called', encoding='utf-8')\n"
+        _write_executable(
+            pkg / "janus-player",
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            + marker_touch
+            + "assert sys.argv[1:] == ['--addr', '127.0.0.1:43303', '--boot', 'boot-player-2', '--activation', 'act-1'], sys.argv\n"
+            f"sys.stdout.buffer.write({phase2_bytes!r})\n"
+            "sys.stdout.buffer.flush()\n",
+        )
+        return pkg
+
+    def _build_phase1_bytes(self, middle_bytes):
+        prefix = ("\n".join(self.PHASE1_PREFIX_LINES) + "\n").encode("utf-8")
+        suffix = ("\n".join(self.PHASE1_SUFFIX_LINES) + "\nPLAYER OK\n").encode("utf-8")
+        return prefix + middle_bytes + suffix
+
+    def _run_player_cli(self, pkg, timeout=15):
+        return check.run_subprocess(
+            [sys.executable, "-I", str(pkg / "run.py"), "--player"],
+            cwd=str(pkg),
+            env={"HOME": str(pkg), "PATH": ""},
+            timeout=timeout,
+        )
+
+    def test_happy_path_passes_launcher_and_check_verify(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            phase1 = self._build_phase1_bytes(b"GUILD_DISABLED_ISOLATION_OK\n")
+            pkg = self._make_package(tmp, phase1)
+            res = self._run_player_cli(pkg)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stderr, "")
+            check.verify_player_journey_output(res.stdout, res.stderr, res.returncode)
+
+    def test_rejects_spoofed_or_non_lf_isolation_marker_through_launcher(self):
+        valid_phase1 = self._build_phase1_bytes(b"GUILD_DISABLED_ISOLATION_OK\n")
+        missing_phase1 = self._build_phase1_bytes(b"")
+        cases = (
+            ("vtab_suffix", self._build_phase1_bytes(b"GUILD_DISABLED_ISOLATION_OK\x0bEXTRA\n"), b"REJOINED 17 1\n", False),
+            ("cr_suffix", self._build_phase1_bytes(b"GUILD_DISABLED_ISOLATION_OK\rEXTRA\n"), b"REJOINED 17 1\n", False),
+            ("crlf_marker", self._build_phase1_bytes(b"GUILD_DISABLED_ISOLATION_OK\r\n"), b"REJOINED 17 1\n", False),
+            ("u2028_suffix", self._build_phase1_bytes("GUILD_DISABLED_ISOLATION_OK\u2028EXTRA\n".encode("utf-8")), b"REJOINED 17 1\n", False),
+            ("u2029_suffix", self._build_phase1_bytes("GUILD_DISABLED_ISOLATION_OK\u2029EXTRA\n".encode("utf-8")), b"REJOINED 17 1\n", False),
+            ("form_feed_suffix", self._build_phase1_bytes(b"GUILD_DISABLED_ISOLATION_OK\x0cEXTRA\n"), b"REJOINED 17 1\n", False),
+            ("nel_suffix", self._build_phase1_bytes("GUILD_DISABLED_ISOLATION_OK\x85EXTRA\n".encode("utf-8")), b"REJOINED 17 1\n", False),
+            ("space_suffix", self._build_phase1_bytes(b"GUILD_DISABLED_ISOLATION_OK extra\n"), b"REJOINED 17 1\n", False),
+            ("prefix", self._build_phase1_bytes(b"PRE_GUILD_DISABLED_ISOLATION_OK\n"), b"REJOINED 17 1\n", False),
+            ("duplicate_in_phase1", self._build_phase1_bytes(b"GUILD_DISABLED_ISOLATION_OK\nGUILD_DISABLED_ISOLATION_OK\n"), b"REJOINED 17 1\n", False),
+            ("missing_in_phase1", missing_phase1, b"REJOINED 17 1\n", False),
+            ("phase2_spoofs_missing_phase1", missing_phase1, b"GUILD_DISABLED_ISOLATION_OK\nREJOINED 17 1\n", False),
+            ("phase2_duplicates_valid_phase1", valid_phase1, b"GUILD_DISABLED_ISOLATION_OK\nREJOINED 17 1\n", True),
+        )
+        for name, phase1_bytes, phase2_bytes, expect_phase2_called in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                phase2_called = Path(tmp) / "phase2.called"
+                pkg = self._make_package(tmp, phase1_bytes, phase2_bytes, phase2_called_file=phase2_called)
+                res = self._run_player_cli(pkg)
+                self.assertNotEqual(res.returncode, 0, name)
+                self.assertEqual(phase2_called.exists(), expect_phase2_called, name)
+                self.assertNotIn("完成 · 玩家", res.stdout, name)
+                with self.assertRaises(check.CheckFailure):
+                    check.verify_player_journey_output(res.stdout, res.stderr, res.returncode)
+
+
 if __name__ == "__main__":
     unittest.main()
