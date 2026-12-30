@@ -43,7 +43,7 @@ proto:
 # Generate api/client and api/server pb.go files.
 api:
 	python3 -B tools/packet.py --client roma
-	buf generate --template=buf/buf.gen.server.yaml
+	python3 -B tools/packet.py --server roma
 
 .PHONY: db
 # Generate api/db pb.go files and inject proto tag

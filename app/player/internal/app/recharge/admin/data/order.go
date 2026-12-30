@@ -14,6 +14,7 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/app/recharge/admin/domain"
 	"github.com/go-pantheon/roma/app/player/internal/app/recharge/pkg"
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -24,20 +25,36 @@ const (
 var _ domain.OrderRepo = (*orderPgRepo)(nil)
 
 type orderPgRepo struct {
-	log  *slog.Logger
-	data *pg.DB
+	log      *slog.Logger
+	data     *pg.DB
+	multiSID bool
 }
 
 func NewOrderPgRepo(data *pg.DB, logger *slog.Logger) (domain.OrderRepo, error) {
+	multiSID, err := startup.MultiSIDEnabled()
+	if err != nil {
+		return nil, err
+	}
 	r := &orderPgRepo{
-		data: data,
-		log:  logger.With("module", "player/recharge/admin/data/order"),
+		data:     data,
+		log:      logger.With("module", "player/recharge/admin/data/order"),
+		multiSID: multiSID,
 	}
 
 	return r, nil
 }
 
+func (r *orderPgRepo) rejectIfMultiSID() error {
+	if r.multiSID {
+		return startup.ErrMultiSIDForbidden
+	}
+	return startup.RejectMultiSID()
+}
+
 func (r *orderPgRepo) GetByID(ctx context.Context, store pkg.Store, transId string) (*dbv1.OrderProto, error) {
+	if err := r.rejectIfMultiSID(); err != nil {
+		return nil, err
+	}
 	query := fmt.Sprintf(`SELECT (info::jsonb - 'token') || jsonb_build_object('purchased_at', COALESCE((info->>'purchased_ms')::bigint / 1000,(info->>'purchased_at')::bigint)), uid, store, trans_id, ack, ack_at
 		FROM "%s" WHERE trans_id = $1 AND store = $2 LIMIT 1`, _tableName)
 
@@ -65,6 +82,9 @@ func (r *orderPgRepo) GetByID(ctx context.Context, store pkg.Store, transId stri
 }
 
 func (r *orderPgRepo) GetList(ctx context.Context, index, limit int64, cond *dbv1.OrderProto) (orders []*dbv1.OrderProto, total int64, err error) {
+	if err := r.rejectIfMultiSID(); err != nil {
+		return nil, 0, err
+	}
 	where, args := r.buildWhere(cond)
 	countQuery := fmt.Sprintf(`SELECT COUNT(*) FROM "%s" %s`, _tableName, where)
 
@@ -111,6 +131,9 @@ func (r *orderPgRepo) GetList(ctx context.Context, index, limit int64, cond *dbv
 }
 
 func (r *orderPgRepo) UpdateAckStateByID(ctx context.Context, store pkg.Store, transId string, state dbv1.OrderAckState) error {
+	if err := r.rejectIfMultiSID(); err != nil {
+		return err
+	}
 	query := fmt.Sprintf(`UPDATE "%s" SET ack = $1, ack_at = $2 WHERE trans_id = $3 AND store = $4 AND ack IN ($5,$6) AND NOT (info::jsonb ? 'entitlement')`, _tableName)
 
 	tag, err := r.data.ExecContext(ctx, query, int32(state), time.Now().Unix(), transId, store, int32(dbv1.OrderAckState_ORDER_ACK_STATE_PENDING), int32(dbv1.OrderAckState_ORDER_ACK_STATE_WAITING))

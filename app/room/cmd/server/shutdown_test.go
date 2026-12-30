@@ -23,6 +23,7 @@ import (
 	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/space"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"google.golang.org/grpc/test/bufconn"
@@ -153,7 +154,7 @@ func checkShutdown(t *testing.T, wantRoom, wantGuild error, withGuild, retire bo
 	rpc := grpc.NewServer(grpc.Listener(bufconn.Listen(1024)), grpc.Endpoint(&url.URL{Scheme: "grpc", Host: "localhost"}))
 	gate := admission.New(node)
 	healthServer := &health.Server{Server: web()}
-	app, err := newApp(web(), rpc, healthServer, &conf.Label{Service: "room"}, reg, placement.Shard{Count: 1}, node, rooms, guilds, gate)
+	app, err := newApp(web(), rpc, healthServer, &conf.Label{Service: "room"}, reg, placement.Shard{Count: 1}, node, rooms, guilds, gate, startup.ServerID(startup.DefaultServerID))
 	require.NoError(t, err)
 	require.Equal(t, node.BootID(), app.ID())
 	checkReady := func(want int) {
@@ -261,7 +262,7 @@ func TestGuildReadyzIndependentFromRoomReadyz(t *testing.T) {
 	gate := admission.New(node)
 	gate.Refresh(t.Context(), func(context.Context) error { return nil })
 	healthServer := &health.Server{Server: web()}
-	_, err := newApp(web(), rpc, healthServer, &conf.Label{Service: "room"}, &shutdownRegistry{ready: make(chan struct{}), drains: &store.releases}, placement.Shard{Count: 1}, node, rooms, guilds, gate)
+	_, err := newApp(web(), rpc, healthServer, &conf.Label{Service: "room"}, &shutdownRegistry{ready: make(chan struct{}), drains: &store.releases}, placement.Shard{Count: 1}, node, rooms, guilds, gate, startup.ServerID(startup.DefaultServerID))
 	require.NoError(t, err)
 
 	statusOf := func(path string) int {

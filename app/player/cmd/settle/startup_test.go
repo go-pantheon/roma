@@ -6,6 +6,7 @@ import (
 	"flag"
 	"log"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -318,4 +319,63 @@ data:
 			require.Contains(t, stderr.String(), "-gamedata")
 		})
 	}
+}
+
+//nolint:paralleltest // mutates process environment via t.Setenv.
+func TestSettleRejectedInMultiSIDMode(t *testing.T) {
+	pgDSN := (&url.URL{
+		Scheme: "postgres",
+		User:   url.User("pantheon"),
+		Host:   "127.0.0.1:5432",
+		Path:   "/pantheon",
+	}).String()
+	validBC := &conf.Bootstrap{
+		Label: &conf.Label{Profile: "prod", Color: "blue"},
+		Data: &conf.Data{
+			Postgresql: &conf.Data_Postgresql{Database: "pantheon", Source: pgDSN},
+			Mongo:      &conf.Data_Mongo{Database: "pantheon", Source: "pantheon@mongo-0/pantheon"},
+		},
+	}
+
+	// Single-server baseline remains valid.
+	require.NoError(t, validateSettleBootstrap(validBC, "delivery-status"))
+	require.NoError(t, validateSettleBootstrap(validBC, "init"))
+
+	// Invalid PANTHEON_MULTI_SID fails closed.
+	t.Setenv(startup.EnvMultiSID, "0")
+	require.ErrorIs(t, validateSettleBootstrap(validBC, "delivery-status"), startup.ErrInvalidMultiSID)
+	_, err := execute(t.Context(), nil, validBC, "", "delivery-status", deliveryStatusKey{UID: 17})
+	require.ErrorIs(t, err, startup.ErrInvalidMultiSID)
+
+	// Multi-SID mode (including SID=1 and SID=7) rejects all settle operations before PG dial.
+	ops := []string{
+		"init", "authorize", "purchase", "order", "cancel-order", "entitlement",
+		"delivery-status", "register", "settle", "cancel", "match", "recover", "worker",
+	}
+	t.Setenv(startup.EnvMultiSID, "1")
+	for _, sid := range []string{"1", "7"} {
+		t.Setenv(startup.EnvServerID, sid)
+		for _, op := range ops {
+			require.ErrorIs(t, validateSettleBootstrap(validBC, op), startup.ErrMultiSIDForbidden, "sid=%s op=%s", sid, op)
+			_, err = execute(t.Context(), nil, validBC, "", op, struct{}{})
+			require.ErrorIs(t, err, startup.ErrMultiSIDForbidden, "sid=%s op=%s", sid, op)
+		}
+	}
+
+	// End-to-end run() fails at stage=config_required without touching PostgreSQL.
+	confDir := t.TempDir()
+	runPGDSN := (&url.URL{
+		Scheme: "postgres",
+		User:   url.User("pantheon"),
+		Host:   "127.0.0.1:1",
+		Path:   "/pantheon",
+	}).String()
+	confYAML := "label:\n  profile: prod\n  color: blue\ndata:\n  postgresql:\n    database: pantheon\n    source: " +
+		runPGDSN + "\n  mongo:\n    database: pantheon\n    source: pantheon@mongo-0/pantheon\n"
+	require.NoError(t, os.WriteFile(filepath.Join(confDir, "config.yaml"), []byte(confYAML), 0o600))
+	var out bytes.Buffer
+	err = run("delivery-status", confDir, "", strings.NewReader(`{"uid":17}`), &out)
+	require.Error(t, err)
+	require.Empty(t, out.String())
+	require.Equal(t, "settle startup failed stage=config_required", report(err))
 }

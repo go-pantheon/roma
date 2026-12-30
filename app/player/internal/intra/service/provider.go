@@ -5,4 +5,4 @@ import (
 	"github.com/google/wire"
 )
 
-var ProviderSet = wire.NewSet(service.NewPlayerServices, NewTunnelService)
+var ProviderSet = wire.NewSet(service.NewPlayerServices, NewTunnelService, NewCrossServerProfileService)

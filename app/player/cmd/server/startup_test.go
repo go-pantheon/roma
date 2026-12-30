@@ -21,7 +21,9 @@ import (
 	"github.com/go-pantheon/fabrica-net/http/health"
 	"github.com/go-pantheon/roma/app/player/internal/conf"
 	"github.com/go-pantheon/roma/app/player/internal/core"
+	"github.com/go-pantheon/roma/app/player/internal/crossprofile"
 	"github.com/go-pantheon/roma/pkg/admission"
+	"github.com/go-pantheon/roma/pkg/settlement"
 	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/stretchr/testify/require"
@@ -184,9 +186,14 @@ type stubRegistrar struct {
 	registerErr error
 	onRegister  func()
 	registered  chan struct{}
+	mu          sync.Mutex
+	instance    *registry.ServiceInstance
 }
 
-func (r *stubRegistrar) Register(context.Context, *registry.ServiceInstance) error {
+func (r *stubRegistrar) Register(_ context.Context, s *registry.ServiceInstance) error {
+	r.mu.Lock()
+	r.instance = s
+	r.mu.Unlock()
 	if r.onRegister != nil {
 		r.onRegister()
 	}
@@ -243,7 +250,7 @@ func TestPlayerRuntimeLogGateRegisterFailureAndSuccess(t *testing.T) {
 			Service: "roma.player.service",
 			Profile: profileSentinel,
 			Node:    nodeSentinel,
-		}, reg, node, &core.Manager{Manager: manager}, gate)
+		}, reg, node, &core.Manager{Manager: manager}, gate, startup.ServerID(startup.DefaultServerID))
 		require.NoError(t, err)
 
 		if registerErr != nil {
@@ -482,4 +489,117 @@ etcd:
 		require.NoError(t, err)
 		require.Equal(t, startup.ServerID(7), sid)
 	})
+}
+
+//nolint:paralleltest // mutates process env.
+func TestPlayerMultiSIDAndSwitchConflictsRejectedBeforeSchema(t *testing.T) {
+	dir := t.TempDir()
+	yaml := `label:
+  service: "roma.player.service"
+  profile: "DEV"
+  color: "local"
+  version: "v0.0.1"
+  node: "player-0"
+trace:
+  endpoint: "otel:4318"
+log:
+  type: "json"
+  level: "error"
+server:
+  health: "0.0.0.0:8000"
+  http:
+    addr: "127.0.0.1:8100"
+  grpc:
+    addr: "127.0.0.1:9100"
+data:
+  postgresql:
+    source: "postgresql://127.0.0.1:1/pantheon"
+    database: "pantheon"
+  mongo:
+    source: "127.0.0.1:1/pantheon"
+    database: "pantheon"
+  redis:
+    addr: "127.0.0.1:1"
+etcd:
+  endpoints:
+    - "127.0.0.1:2379"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(yaml), 0o600))
+
+	cases := []struct {
+		name string
+		env  map[string]string
+	}{
+		{name: "invalid_multi_sid_0", env: map[string]string{startup.EnvMultiSID: "0"}},
+		{name: "invalid_multi_sid_empty", env: map[string]string{startup.EnvMultiSID: ""}},
+		{name: "invalid_multi_sid_true", env: map[string]string{startup.EnvMultiSID: "true"}},
+		{name: "single_server_profile_sources_1", env: map[string]string{startup.EnvServerID: "7", crossprofile.EnvProfileSources: "1"}},
+		{name: "single_server_profile_sources_empty", env: map[string]string{crossprofile.EnvProfileSources: ""}},
+		{name: "multi_sid_profile_sources_empty", env: map[string]string{startup.EnvMultiSID: "1", startup.EnvServerID: "7", crossprofile.EnvProfileSources: ""}},
+		{name: "multi_sid_profile_sources_self", env: map[string]string{startup.EnvMultiSID: "1", startup.EnvServerID: "7", crossprofile.EnvProfileSources: "7"}},
+		{name: "multi_sid_profile_sources_dup", env: map[string]string{startup.EnvMultiSID: "1", startup.EnvServerID: "7", crossprofile.EnvProfileSources: "1,1"}},
+		{name: "multi_sid_profile_sources_noncan", env: map[string]string{startup.EnvMultiSID: "1", startup.EnvServerID: "7", crossprofile.EnvProfileSources: "01"}},
+		{name: "multi_sid_delivery_conflict_sid1", env: map[string]string{startup.EnvMultiSID: "1", startup.EnvServerID: "1", settlement.DeliveryEnv: "1"}},
+		{name: "multi_sid_delivery_conflict_sid7", env: map[string]string{startup.EnvMultiSID: "1", startup.EnvServerID: "7", settlement.DeliveryEnv: "1"}},
+		{name: "invalid_delivery_env", env: map[string]string{settlement.DeliveryEnv: "true"}},
+	}
+
+	for _, tc := range cases {
+		for _, mode := range []string{"verify", "init"} {
+			t.Run(tc.name+"_mode="+mode, func(t *testing.T) {
+				t.Setenv("PANTHEON_SCHEMA_MODE", mode)
+				for k, v := range tc.env {
+					t.Setenv(k, v)
+				}
+				err := run([]string{"-conf", dir})
+				require.Error(t, err)
+				stage, ok := startup.StageOf(err)
+				require.True(t, ok)
+				require.Equal(t, startup.StageConfigRequired, stage)
+			})
+		}
+	}
+}
+
+//nolint:paralleltest // mutates global profile.SetGRPCEndpoint.
+func TestPlayerNewAppRegistersSIDMetadataAndRejectsInvalidSID(t *testing.T) {
+	node := new(shutdownNode)
+	manager, cleanup := life.NewManager(slog.Default(), node, life.NewContext, func(context.Context, int64, bool) (life.Persistent, bool, error) {
+		return &shutdownPlayer{}, false, nil
+	})
+	defer func() { _ = cleanup() }()
+
+	web := func() *http.Server {
+		return http.NewServer(http.Listener(bufconn.Listen(1024)), http.Endpoint(&url.URL{Scheme: "http", Host: "localhost"}))
+	}
+	rpc := grpc.NewServer(grpc.Listener(bufconn.Listen(1024)), grpc.Endpoint(&url.URL{Scheme: "grpc", Host: "localhost"}))
+	gate := admission.New(node)
+	label := &conf.Label{Service: "roma.player.service", Profile: "DEV", Color: "blue", Version: "v0.0.1", Node: "player-7"}
+
+	_, err := newApp(web(), rpc, &health.Server{Server: web()}, label, &stubRegistrar{}, node, &core.Manager{Manager: manager}, gate, startup.ServerID(0))
+	require.ErrorIs(t, err, startup.ErrInvalidServerID)
+
+	reg := &stubRegistrar{registered: make(chan struct{})}
+	app, err := newApp(web(), rpc, &health.Server{Server: web()}, label, reg, node, &core.Manager{Manager: manager}, gate, startup.ServerID(7))
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() { done <- app.Run() }()
+	select {
+	case <-reg.registered:
+	case err := <-done:
+		t.Fatalf("app exited before registration: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("registration timed out")
+	}
+
+	reg.mu.Lock()
+	inst := reg.instance
+	reg.mu.Unlock()
+	require.NotNil(t, inst)
+	require.Equal(t, "7", inst.Metadata[metadataSIDKey])
+	require.Equal(t, node.BootID(), inst.Metadata["pantheon.boot"])
+
+	require.NoError(t, app.Stop())
+	require.NoError(t, <-done)
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/go-pantheon/roma/pkg/data/mongoschema"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/sli"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -226,10 +227,12 @@ func disconnectClient(client *mongo.Client) {
 // MongoDB client authenticated as admin.pantheon_guild against pantheon_guild.
 // When PANTHEON_GUILD is unset or "0", it neither reads guild Mongo settings
 // nor opens a connection and returns (nil, safeCleanup, nil).
-// The primary db handle is only checked to confirm db.Name() == "pantheon" and
-// is never used to access guild data. Startup verifies exact five runtime
-// privileges, collection UUID, and _id index on the same dedicated connection
-// without executing DDL, and holds that connection until Drain completes before
+// The primary db handle is only checked to confirm db.Name() matches the
+// logical server's expected primary Mongo database (pantheon in single-server
+// mode / SID 1, pantheon_sN when PANTHEON_MULTI_SID=1 and SID=N) and is never
+// used to access guild data. Startup verifies exact five runtime privileges,
+// collection UUID, and _id index on the same dedicated connection without
+// executing DDL, and holds that connection until Drain completes before
 // bounded disconnect.
 func NewProduction(db *mongo.Database, node ownership.Node) (*Runtime, func(), error) {
 	return openProduction(db, node, nil)
@@ -254,6 +257,10 @@ func openProductionWithHealth(
 	configure func(*options.ClientOptions) error,
 	healthOpts HealthOptions,
 ) (*Runtime, func(), error) {
+	target, err := startup.StorageTargetFromEnv()
+	if err != nil {
+		return nil, nil, err
+	}
 	enabled, err := Enabled()
 	if err != nil {
 		return nil, nil, err
@@ -261,8 +268,8 @@ func openProductionWithHealth(
 	if !enabled {
 		return nil, func() {}, nil
 	}
-	if db == nil || db.Client() == nil || db.Name() != PrimaryDatabaseName || node == nil {
-		return nil, nil, errors.New("guild runtime requires pantheon Mongo database and ownership node")
+	if db == nil || db.Client() == nil || db.Name() != target.Database || node == nil {
+		return nil, nil, errors.New("guild runtime requires expected primary Mongo database and ownership node")
 	}
 	wantUUID, err := expectedUUID()
 	if err != nil {

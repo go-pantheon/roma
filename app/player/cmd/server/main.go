@@ -25,15 +25,22 @@ import (
 	"github.com/go-pantheon/fabrica-util/xtime"
 	"github.com/go-pantheon/roma/app/player/internal/conf"
 	"github.com/go-pantheon/roma/app/player/internal/core"
+	"github.com/go-pantheon/roma/app/player/internal/crossprofile"
 	"github.com/go-pantheon/roma/app/player/internal/schema"
 	"github.com/go-pantheon/roma/gamedata"
 	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/settlement"
 	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/go-pantheon/roma/pkg/universe/constants"
 )
 
-func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, node ownership.Node, mgr *core.Manager, gate *admission.Gate) (*kratos.App, error) {
+const metadataSIDKey = "pantheon.sid"
+
+func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, node ownership.Node, mgr *core.Manager, gate *admission.Gate, sid startup.ServerID) (*kratos.App, error) {
+	if !sid.Valid() {
+		return nil, startup.ErrInvalidServerID
+	}
 	health.HandleFunc("/readyz", gate.ReadyHTTP)
 	md := map[string]string{
 		profile.ServiceKey: label.Service,
@@ -42,6 +49,7 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 		profile.ColorKey:   label.Color,
 		profile.NodeKey:    label.Node,
 		"pantheon.boot":    node.BootID(),
+		metadataSIDKey:     sid.String(),
 	}
 
 	url, err := gs.Endpoint()
@@ -207,6 +215,21 @@ func run(args []string) (err error) {
 	if err != nil {
 		return startup.Fail(startup.StageConfigRequired, err)
 	}
+	multiSID, err := startup.MultiSIDEnabled()
+	if err != nil {
+		return startup.Fail(startup.StageConfigRequired, err)
+	}
+	deliveryEnabled, err := settlement.DeliveryEnabled()
+	if err != nil {
+		return startup.Fail(startup.StageConfigRequired, err)
+	}
+	if multiSID && deliveryEnabled {
+		return startup.Fail(startup.StageConfigRequired, startup.ErrMultiSIDForbidden)
+	}
+	profileSources, err := crossprofile.ProfileSourcesFromEnv(sid, multiSID)
+	if err != nil {
+		return startup.Fail(startup.StageConfigRequired, err)
+	}
 
 	if initialize {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -216,10 +239,10 @@ func run(args []string) (err error) {
 		}
 		return nil
 	}
-	return servePlayer(&bc, &rc, sid, absGameData, logState)
+	return servePlayer(&bc, &rc, sid, profileSources, absGameData, logState)
 }
 
-func servePlayer(bc *conf.Bootstrap, rc *conf.Registry, sid startup.ServerID, gameDataDir string, logState startup.LogState) error {
+func servePlayer(bc *conf.Bootstrap, rc *conf.Registry, sid startup.ServerID, profileSources crossprofile.ProfileSources, gameDataDir string, logState startup.LogState) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	err := schema.Verify(ctx, bc.Data)
 	cancel()
@@ -247,7 +270,7 @@ func servePlayer(bc *conf.Bootstrap, rc *conf.Registry, sid startup.ServerID, ga
 	}, logState)
 	defer disarmLogs()
 
-	app, cleanup, err := initApp(bc.Server, bc.Label, bc.Recharge, rc, bc.Data, logger, healthServer, sid)
+	app, cleanup, err := initApp(bc.Server, bc.Label, bc.Recharge, rc, bc.Data, logger, healthServer, sid, profileSources)
 	if err != nil {
 		return startup.Fail(startup.StageDependencyInit, err)
 	}

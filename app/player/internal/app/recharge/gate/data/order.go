@@ -12,18 +12,36 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/app/recharge/gate/rechargeerrs"
 	"github.com/go-pantheon/roma/app/player/internal/app/recharge/pkg"
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/jackc/pgx/v5"
 )
 
-type orderPgRepo struct{ data *pg.DB }
+type orderPgRepo struct {
+	data     *pg.DB
+	multiSID bool
+}
 
 func NewOrderPgRepo(db *pg.DB, _ *slog.Logger) (domain.OrderRepo, error) {
-	return OpenOrders(db), nil
+	multiSID, err := startup.MultiSIDEnabled()
+	if err != nil {
+		return nil, err
+	}
+	return &orderPgRepo{data: db, multiSID: multiSID}, nil
 }
 
 func OpenOrders(db *pg.DB) domain.OrderRepo { return &orderPgRepo{data: db} }
 
+func (r *orderPgRepo) rejectIfMultiSID() error {
+	if r.multiSID {
+		return startup.ErrMultiSIDForbidden
+	}
+	return startup.RejectMultiSID()
+}
+
 func (r *orderPgRepo) InsertIfAbsent(ctx context.Context, o domain.Order) error {
+	if err := r.rejectIfMultiSID(); err != nil {
+		return err
+	}
 	if !o.Valid() {
 		return rechargeerrs.ErrConflict
 	}
@@ -38,6 +56,9 @@ func (r *orderPgRepo) InsertIfAbsent(ctx context.Context, o domain.Order) error 
 }
 
 func (r *orderPgRepo) Get(ctx context.Context, store pkg.Store, id string) (domain.Order, error) {
+	if err := r.rejectIfMultiSID(); err != nil {
+		return domain.Order{}, err
+	}
 	var raw []byte
 	var ack int32
 	o := domain.Order{Store: store, TransID: id}

@@ -2,6 +2,7 @@ package biz
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"maps"
 	"math"
@@ -20,6 +21,7 @@ import (
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/settlement"
 	"github.com/go-pantheon/roma/pkg/sli"
+	"github.com/go-pantheon/roma/pkg/startup"
 )
 
 const (
@@ -28,12 +30,27 @@ const (
 )
 
 // NewDeliveryStore opens the PostgreSQL payment delivery store when
-// PANTHEON_PAYMENT_DELIVERY=1 is enabled, binding the scope to profile, color,
-// and Mongo database name. When disabled (unset or 0), it returns (nil, nil).
+// PANTHEON_PAYMENT_DELIVERY=1 is enabled in single-server mode, binding the
+// scope to profile, color, and Mongo database name. When disabled (unset or 0),
+// it returns (nil, nil). In multi-SID mode (PANTHEON_MULTI_SID=1, including
+// SID 1), enabling automatic payment delivery is explicitly rejected.
 func NewDeliveryStore(label *conf.Label, data *conf.Data, db *pg.DB) (settlement.DeliveryStore, error) {
-	enabled, err := settlement.DeliveryEnabled()
-	if err != nil || !enabled {
+	multiSID, err := startup.MultiSIDEnabled()
+	if err != nil {
 		return nil, err
+	}
+	enabled, err := settlement.DeliveryEnabled()
+	if err != nil {
+		return nil, err
+	}
+	if multiSID {
+		if enabled {
+			return nil, fmt.Errorf("%w: automatic payment delivery is disabled in multi-SID mode", startup.ErrMultiSIDForbidden)
+		}
+		return nil, nil
+	}
+	if !enabled {
+		return nil, nil
 	}
 	scope, err := settlement.DeliveryScope(label.GetProfile(), label.GetColor(), data.GetMongo().GetDatabase())
 	if err != nil {

@@ -15,6 +15,7 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/conf"
 	"github.com/go-pantheon/roma/gamedata"
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
+	"github.com/go-pantheon/roma/pkg/startup"
 )
 
 const ttl = 10 * time.Second
@@ -101,6 +102,9 @@ func NewRechargeDomain(_ *slog.Logger, label *conf.Label, c *conf.Recharge, repo
 }
 
 func (do *RechargeDomain) VerifyRecharge(ctx Principal, arg *climsg.RechargeParamProto, productID int64, txID string) (*Entitlement, error) {
+	if err := startup.RejectMultiSID(); err != nil {
+		return nil, err
+	}
 	if ctx.UID() <= 0 || strings.TrimSpace(txID) == "" || len(arg.GetPayload()) == 0 {
 		return nil, rechargeerrs.ErrApiVerify
 	}
@@ -171,6 +175,9 @@ func (do *RechargeDomain) confirm(ctx context.Context, o Order) error {
 
 // GetEntitlement reads the original grant even if the catalog has since changed.
 func GetEntitlement(ctx Principal, repo OrderRepo, store pkg.Store, transID string) (Entitlement, error) {
+	if err := startup.RejectMultiSID(); err != nil {
+		return Entitlement{}, err
+	}
 	o, err := repo.Get(ctx, store, transID)
 	if err != nil {
 		return Entitlement{}, err

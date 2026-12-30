@@ -45,6 +45,7 @@ import (
 	service9 "github.com/go-pantheon/roma/app/player/internal/app/user/gate/service"
 	"github.com/go-pantheon/roma/app/player/internal/conf"
 	"github.com/go-pantheon/roma/app/player/internal/core"
+	"github.com/go-pantheon/roma/app/player/internal/crossprofile"
 	"github.com/go-pantheon/roma/app/player/internal/data"
 	"github.com/go-pantheon/roma/app/player/internal/intra/filter"
 	registry6 "github.com/go-pantheon/roma/app/player/internal/intra/registry"
@@ -60,7 +61,7 @@ import (
 // Injectors from wire.go:
 
 // initApp init kratos application.
-func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge, confRegistry *conf.Registry, confData *conf.Data, logger *slog.Logger, healthServer *health.Server, serverID startup.ServerID) (*kratos.App, func(), error) {
+func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge, confRegistry *conf.Registry, confData *conf.Data, logger *slog.Logger, healthServer *health.Server, serverID startup.ServerID, profileSources crossprofile.ProfileSources) (*kratos.App, func(), error) {
 	httpFilter := filter.NewHttpFilter()
 	client, cleanup, err := server.NewEtcdClient(confRegistry)
 	if err != nil {
@@ -176,7 +177,28 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 	playerServices := service10.NewPlayerServices(devServiceServer, heroServiceServer, storageServiceServer, systemServiceServer, userServiceServer)
 	tunnelServiceServer := service11.NewTunnelService(logger, manager, playerServices)
 	intraRegistrar := registry6.NewIntraRegistrar(tunnelServiceServer)
-	serviceRegistrars := registry5.NewServiceRegistrars(servicelessUseCase, intraRegistrar)
+	reader, err := crossprofile.NewMongoReader(database, serverID)
+	if err != nil {
+		cleanup6()
+		cleanup5()
+		cleanup4()
+		cleanup3()
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
+	crossServerProfileServiceServer, err := service11.NewCrossServerProfileService(reader, profileSources)
+	if err != nil {
+		cleanup6()
+		cleanup5()
+		cleanup4()
+		cleanup3()
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
+	crossServerProfileRegistrar := registry6.NewCrossServerProfileRegistrar(crossServerProfileServiceServer)
+	serviceRegistrars := registry5.NewServiceRegistrars(servicelessUseCase, intraRegistrar, crossServerProfileRegistrar)
 	grpcServer := server.NewGRPCServer(confServer, logger, grpcFilter, serviceRegistrars, adminRegistrars, node, gate)
 	registryRegistrar, cleanup7, err := admission.NewRegistrar(client, gate, probe)
 	if err != nil {
@@ -188,7 +210,7 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 		cleanup()
 		return nil, nil, err
 	}
-	app, err := newApp(httpServer, grpcServer, healthServer, label, registryRegistrar, node, manager, gate)
+	app, err := newApp(httpServer, grpcServer, healthServer, label, registryRegistrar, node, manager, gate, serverID)
 	if err != nil {
 		cleanup7()
 		cleanup6()

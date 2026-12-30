@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/event"
@@ -160,4 +161,85 @@ func TestExpectedFromDeployment(t *testing.T) {
 	t.Setenv("PANTHEON_USER_UUID", user)
 	t.Setenv("PANTHEON_SPACES_UUID", "")
 	require.ErrorContains(t, Verify(t.Context(), "", ""), "identity declaration")
+}
+
+func TestMultiSIDEffectivePrivilegesAndSecondaryInit(t *testing.T) {
+	t.Parallel()
+
+	run := []string{"find", "insert", "update", "listIndexes"}
+	initActions := []string{"find", "createCollection", "createIndex", "listIndexes"}
+
+	check := func(user, expectedDB string, isInit bool, privileges bson.A) bool {
+		reply := bson.D{{Key: "ok", Value: 1}, {Key: "authInfo", Value: bson.M{
+			"authenticatedUsers":          bson.A{bson.M{"user": user, "db": "admin"}},
+			"authenticatedUserPrivileges": privileges,
+		}}}
+		var commands []string
+		db := mockDB(t, &commands, reply)
+		ok := authorizedTarget(t.Context(), db.Client(), user, expectedDB, isInit)
+		require.Equal(t, []string{"connectionStatus"}, commands)
+		return ok
+	}
+
+	s7RuntimePrivs := bson.A{
+		bson.M{"resource": bson.M{"db": "pantheon_s7", "collection": ""}, "actions": bson.A{"listCollections"}},
+		bson.M{"resource": bson.M{"db": "pantheon_s7", "collection": "spaces"}, "actions": run},
+		bson.M{"resource": bson.M{"db": "pantheon_s7", "collection": "user"}, "actions": run},
+		bson.M{"resource": bson.M{"cluster": true}, "actions": bson.A{"replSetGetStatus"}},
+	}
+	s7InitPrivs := bson.A{
+		bson.M{"resource": bson.M{"db": "pantheon_s7", "collection": ""}, "actions": bson.A{"listCollections"}},
+		bson.M{"resource": bson.M{"db": "pantheon_s7", "collection": "spaces"}, "actions": initActions},
+		bson.M{"resource": bson.M{"db": "pantheon_s7", "collection": "user"}, "actions": initActions},
+	}
+
+	require.True(t, check("pantheon_s7", "pantheon_s7", false, s7RuntimePrivs))
+	require.True(t, check("pantheon_s7_init", "pantheon_s7", true, s7InitPrivs))
+
+	// Cross-DB privileges or extra database access must be rejected.
+	require.False(t, check("pantheon_s7", "pantheon", false, s7RuntimePrivs))
+	require.False(t, check("pantheon_s7", "pantheon_s7", true, s7RuntimePrivs))
+	require.False(t, check("pantheon_s7_init", "pantheon_s7", false, s7InitPrivs))
+	crossPrivs := append(bson.A{}, s7RuntimePrivs...)
+	crossPrivs = append(crossPrivs, bson.M{"resource": bson.M{"db": "pantheon", "collection": "user"}, "actions": run})
+	require.False(t, check("pantheon_s7", "pantheon_s7", false, crossPrivs))
+
+	// Secondary Mongo-only initialization (prepare == nil) succeeds on an empty DB.
+	want := Identity{User: [16]byte{1}, Spaces: [16]byte{2}}
+	pk := rawIndex(t, "_id_", "_id")
+	userIdx := cursor("user", pk, rawIndex(t, "id_1", "id", bson.E{Key: "unique", Value: true}), rawIndex(t, "sid_1", "sid"))
+	spacesIdx := cursor("spaces", pk)
+	ok := bson.D{{Key: "ok", Value: 1}}
+	var cmds []string
+	db := mockDB(t, &cmds, cursor("$cmd.listCollections"), ok, ok, collections(1), ok, userIdx, spacesIdx, collections(1))
+	ids, err := initialize(t.Context(), db, nil)
+	require.NoError(t, err)
+	require.Equal(t, want, ids)
+	require.Equal(t, []string{"listCollections", "create", "create", "listCollections", "createIndexes", "listIndexes", "listIndexes", "listCollections"}, cmds)
+
+	// Non-empty DB is still rejected when prepare == nil.
+	var nonEmpty []string
+	db = mockDB(t, &nonEmpty, collections(1))
+	_, err = initialize(t.Context(), db, nil)
+	require.Error(t, err)
+	require.Equal(t, []string{"listCollections"}, nonEmpty)
+
+	// Identity.FormatEnvLines emits canonical 32-hex lines and rejects invalid identities.
+	lines, err := want.FormatEnvLines()
+	require.NoError(t, err)
+	require.Equal(t,
+		"PANTHEON_USER_UUID=01000000000000000000000000000000\n"+
+			"PANTHEON_SPACES_UUID=02000000000000000000000000000000\n",
+		lines,
+	)
+	_, err = (Identity{}).FormatEnvLines()
+	require.Error(t, err)
+}
+
+//nolint:paralleltest // mutates process environment via t.Setenv.
+func TestVerifyAndInitRejectInvalidMultiSIDEnv(t *testing.T) {
+	t.Setenv(startup.EnvMultiSID, "0")
+	require.ErrorIs(t, Verify(t.Context(), "", ""), startup.ErrInvalidMultiSID)
+	_, err := Init(t.Context(), "", "", nil)
+	require.ErrorIs(t, err, startup.ErrInvalidMultiSID)
 }

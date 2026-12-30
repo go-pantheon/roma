@@ -13,6 +13,7 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/app"
 	"github.com/go-pantheon/roma/app/player/internal/conf"
 	"github.com/go-pantheon/roma/app/player/internal/core"
+	"github.com/go-pantheon/roma/app/player/internal/crossprofile"
 	"github.com/go-pantheon/roma/app/player/internal/data"
 	"github.com/go-pantheon/roma/app/player/internal/intra"
 	"github.com/go-pantheon/roma/app/player/internal/server"
@@ -21,6 +22,6 @@ import (
 )
 
 // initApp init kratos application.
-func initApp(*conf.Server, *conf.Label, *conf.Recharge, *conf.Registry, *conf.Data, *slog.Logger, *health.Server, startup.ServerID) (*kratos.App, func(), error) {
-	panic(wire.Build(core.ProviderSet, intra.ProviderSet, data.ProviderSet, server.ProviderSet, app.ProviderSet, server.NewNode, newApp))
+func initApp(*conf.Server, *conf.Label, *conf.Recharge, *conf.Registry, *conf.Data, *slog.Logger, *health.Server, startup.ServerID, crossprofile.ProfileSources) (*kratos.App, func(), error) {
+	panic(wire.Build(core.ProviderSet, intra.ProviderSet, data.ProviderSet, server.ProviderSet, app.ProviderSet, crossprofile.NewMongoReader, server.NewNode, newApp))
 }

@@ -1299,3 +1299,32 @@ func TestDeliveryProbeConflictPoisonFencingAndFallback(t *testing.T) {
 		require.Equal(t, o2, *c.user.DeliveryPending)
 	})
 }
+
+//nolint:paralleltest // mutates process environment via t.Setenv.
+func TestNewDeliveryStoreMultiSIDGuard(t *testing.T) {
+	label := &conf.Label{Profile: "dev", Color: "blue"}
+	data := &conf.Data{Mongo: &conf.Data_Mongo{Database: "pantheon"}}
+
+	// Invalid PANTHEON_MULTI_SID fails closed even when delivery is disabled.
+	t.Setenv(startup.EnvMultiSID, "0")
+	t.Setenv(settlement.DeliveryEnv, "0")
+	store, err := NewDeliveryStore(label, data, nil)
+	require.ErrorIs(t, err, startup.ErrInvalidMultiSID)
+	require.Nil(t, store)
+
+	// Multi-SID mode (including SID=1 and SID=7) allows startup when delivery is off.
+	t.Setenv(startup.EnvMultiSID, "1")
+	for _, sid := range []string{"1", "7"} {
+		t.Setenv(startup.EnvServerID, sid)
+		t.Setenv(settlement.DeliveryEnv, "0")
+		store, err = NewDeliveryStore(label, data, nil)
+		require.NoError(t, err)
+		require.Nil(t, store)
+
+		// Enabling automatic delivery in multi-SID mode is explicitly rejected.
+		t.Setenv(settlement.DeliveryEnv, "1")
+		store, err = NewDeliveryStore(label, data, nil)
+		require.ErrorIs(t, err, startup.ErrMultiSIDForbidden)
+		require.Nil(t, store)
+	}
+}

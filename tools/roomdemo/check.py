@@ -83,6 +83,9 @@ _GUILD_DISABLED_ISOLATION_MARKER = "GUILD_DISABLED_ISOLATION_OK"
 _SID_BANNER = "本地权威选服 SID 7 · 错服 SID 1 拒绝与重连落盘演示"
 _SID_DONE_LINE = "完成 · 权威选服 SID 7 · 两次独立激活保存与错服 SID 1 零写入核对通过"
 _SID_OK_MARKER = "SID_OK 7"
+_MULTI_SID_BANNER = "本地多服同号双在线（PANTHEON_SID=1/7）与受控跨服只读演示"
+_MULTI_SID_DONE_LINE = "完成 · 多服同号双在线 SID 1/7 · 独立改名、重连冷读与 1→7 受控跨服只读核对通过"
+_MULTI_SID_OK_MARKER = "MULTI_SID_OK 1 7"
 _CONTRACT_FILES = (
     "docs/client-frames.json",
     "docs/client-frames.md",
@@ -498,6 +501,7 @@ def verify_guild_health(launcher, package, invoke):
         ("--guild",),
         ("--mercury",),
         ("--sid",),
+        ("--multi-sid",),
         ("--service", example),
         ("--inspect", example),
     ):
@@ -559,6 +563,7 @@ def verify_mercury_demo(launcher, package, invoke):
         ("--guild",),
         ("--guild-health",),
         ("--sid",),
+        ("--multi-sid",),
         ("--service", example),
         ("--inspect", example),
     ):
@@ -614,6 +619,7 @@ def verify_sid_demo(launcher, package, invoke):
         ("--guild",),
         ("--guild-health",),
         ("--mercury",),
+        ("--multi-sid",),
         ("--service", example),
         ("--inspect", example),
         ("extra",),
@@ -695,6 +701,155 @@ def verify_sid_demo(launcher, package, invoke):
             or "SID_" in bad.stdout
         ):
             raise CheckFailure("sid", "unexpected roma-player --sid-journey arguments accepted")
+
+
+def verify_multi_sid_demo_output(stdout, stderr, returncode):
+    if returncode != 0:
+        raise CheckFailure("multi_sid", "nonzero exit code")
+    if "panic:" in stderr or "Traceback" in stderr:
+        raise CheckFailure("multi_sid", "panic or traceback detected in stderr")
+    if not stdout or "\r" in stdout or not stdout.endswith("\n"):
+        raise CheckFailure("multi_sid", "stdout must use LF line endings and end with newline")
+    for token_field in ("login_token", "reissued_token"):
+        if token_field in stdout or token_field in stderr:
+            raise CheckFailure("multi_sid", "sensitive token field leaked in output")
+    lines = stdout[:-1].split("\n")
+    if len(lines) < 3:
+        raise CheckFailure("multi_sid", "output missing required milestones")
+    multi_hits = [idx for idx, line in enumerate(lines) if "MULTI_SID_OK" in line]
+    if (
+        lines[0] != _MULTI_SID_BANNER
+        or lines.count(_MULTI_SID_BANNER) != 1
+        or lines[-2] != _MULTI_SID_DONE_LINE
+        or lines.count(_MULTI_SID_DONE_LINE) != 1
+        or multi_hits != [len(lines) - 1]
+        or lines[-1] != _MULTI_SID_OK_MARKER
+    ):
+        raise CheckFailure("multi_sid", "output milestones or final MULTI_SID_OK 1 7 mismatch")
+
+
+def verify_multi_sid_demo(launcher, package, invoke):
+    player_bin = package / "roma-player"
+    account_bin = package / "lares-account"
+    janus_bin = package / "janus-room"
+    for binary in (player_bin, account_bin, janus_bin):
+        if not binary.is_file() or binary.is_symlink():
+            raise CheckFailure("multi_sid", "missing or invalid packaged binary")
+    example = package / "service.example.json"
+    for flags in (
+        ("--room", "72"),
+        ("--idle",),
+        ("--player",),
+        ("--player-idle",),
+        ("--unlock",),
+        ("--admin",),
+        ("--inventory",),
+        ("--broadcast",),
+        ("--guild",),
+        ("--guild-health",),
+        ("--mercury",),
+        ("--sid",),
+        ("--service", example),
+        ("--inspect", example),
+        ("extra",),
+    ):
+        conflict = invoke(*launcher, "--multi-sid", *flags, timeout=15)
+        if conflict.returncode != 2 or conflict.stdout or not conflict.stderr:
+            raise CheckFailure("multi_sid", "conflicting mode accepted")
+
+    res = invoke(*launcher, "--multi-sid", timeout=120)
+    verify_multi_sid_demo_output(res.stdout, res.stderr, res.returncode)
+
+    for bad_args in (
+        ("--multi-sid", "--unexpected"),
+        ("--multi-sid", "extra"),
+        ("--multi-sid", "--sid"),
+    ):
+        bad = invoke(account_bin, *bad_args, timeout=15)
+        if (
+            bad.returncode == 0
+            or bad.stdout
+            or not bad.stderr
+            or "panic:" in bad.stderr
+            or "login_token" in bad.stdout
+            or "reissued_token" in bad.stdout
+            or "login_token" in bad.stderr
+            or "reissued_token" in bad.stderr
+        ):
+            raise CheckFailure("multi_sid", "unexpected lares-account --multi-sid arguments accepted")
+
+    stdin_sentinel = "r74badkeymarker1"
+    for bad_stdin in (
+        "",
+        "short\n",
+        ("G" * 32) + "\n",
+        ("a" * 32) + "\nextra\n",
+        ("z" * 16) + stdin_sentinel + "\n",
+    ):
+        bad = invoke(account_bin, "--multi-sid", timeout=15, input_text=bad_stdin)
+        if (
+            bad.returncode == 0
+            or bad.stdout
+            or not bad.stderr
+            or "panic:" in bad.stderr
+            or stdin_sentinel in bad.stderr
+            or "login_token" in bad.stdout
+            or "reissued_token" in bad.stdout
+        ):
+            raise CheckFailure("multi_sid", "invalid lares-account --multi-sid stdin accepted or echoed")
+
+    env_key = "a" * 32
+    bad_env = invoke(
+        account_bin,
+        "--multi-sid",
+        timeout=15,
+        input_text=env_key + "\n",
+        extra_env={"PANTHEON_SID": "7"},
+    )
+    if (
+        bad_env.returncode == 0
+        or bad_env.stdout
+        or not bad_env.stderr
+        or "panic:" in bad_env.stderr
+        or env_key in bad_env.stderr
+        or "login_token" in bad_env.stdout
+        or "reissued_token" in bad_env.stdout
+    ):
+        raise CheckFailure("multi_sid", "lares-account --multi-sid accepted forbidden PANTHEON_SID")
+
+    for bad_args in (
+        ("--multi-sid",),
+        ("--multi-sid", "--addr", "192.0.2.1:9100", "--boot", "b", "--peer-addr", "127.0.0.1:2", "--peer-boot", "b2"),
+        ("--multi-sid", "--addr", "127.0.0.1:1", "--boot", "b", "--peer-addr", "192.0.2.1:9100", "--peer-boot", "b2"),
+        ("--multi-sid", "--addr", "127.0.0.1:1", "--boot", "b", "--peer-addr", "127.0.0.1:2", "--peer-boot", "b2", "extra"),
+        ("--multi-sid", "--sid", "--addr", "127.0.0.1:1", "--boot", "b", "--peer-addr", "127.0.0.1:2", "--peer-boot", "b2"),
+    ):
+        bad = invoke(janus_bin, *bad_args, timeout=15)
+        if (
+            bad.returncode == 0
+            or bad.stdout
+            or not bad.stderr
+            or "panic:" in bad.stderr
+            or "MULTI_SID_OK" in bad.stdout
+        ):
+            raise CheckFailure("multi_sid", "unexpected janus-room --multi-sid arguments accepted")
+
+    for bad_args in (
+        ("--multi-sid", "--unexpected"),
+        ("--multi-sid", "extra"),
+        ("--multi-sid", "--sid-journey"),
+        ("--multi-sid", "--journey"),
+    ):
+        bad = invoke(player_bin, *bad_args, timeout=15)
+        if (
+            bad.returncode == 0
+            or bad.stdout
+            or not bad.stderr
+            or "panic:" in bad.stderr
+            or "READY" in bad.stdout
+            or "MULTI_SID_" in bad.stdout
+        ):
+            raise CheckFailure("multi_sid", "unexpected roma-player --multi-sid arguments accepted")
 
 
 def verify_player_progression_output(stdout, stderr, returncode):
@@ -805,7 +960,7 @@ def verify_janus_help(janus_bin, invoke):
     combined = (res.stdout or "") + (res.stderr or "")
     if res.returncode != 0 or "panic:" in combined or not combined.strip():
         raise RuntimeError(f"janus-room --help failed: exit={res.returncode}")
-    for forbidden in ("GUILD_OK", "DOWNLINK_OK", "DOWNLINK_SLOW_OK", "SID_OK", "PLAYER OK", "DONE ", "RESUMED "):
+    for forbidden in ("GUILD_OK", "DOWNLINK_OK", "DOWNLINK_SLOW_OK", "SID_OK", "MULTI_SID_OK", "PLAYER OK", "DONE ", "RESUMED "):
         if forbidden in combined:
             raise RuntimeError(f"janus-room --help unexpectedly emitted {forbidden!r}")
 
@@ -851,6 +1006,7 @@ def verify_guild_demo(launcher, package, invoke):
         ("--inventory",),
         ("--broadcast",),
         ("--sid",),
+        ("--multi-sid",),
         ("--service", example),
         ("--inspect", example),
     ):
@@ -1130,8 +1286,11 @@ def _run_registry_demo_check(package, invoke):
 
 def check(package, *, scope="full"):
     with tempfile.TemporaryDirectory() as empty:
-        def invoke(*args, timeout=120, input_text=None):
-            return run_subprocess(args, cwd=empty, env={"HOME": empty, "PATH": empty},
+        def invoke(*args, timeout=120, input_text=None, extra_env=None):
+            child_env = {"HOME": empty, "PATH": empty}
+            if extra_env:
+                child_env.update(extra_env)
+            return run_subprocess(args, cwd=empty, env=child_env,
                                   timeout=timeout, input_text=input_text)
 
         if scope == "r55":
@@ -1196,7 +1355,7 @@ def check(package, *, scope="full"):
         for mode in ("--service", "--inspect"):
             for flags in (("--idle",), ("--player",), ("--player-idle",), ("--room", "72"),
                           ("--unlock",), ("--broadcast",), ("--guild",), ("--guild-health",),
-                          ("--mercury",), ("--sid",), ("--verbose",), ("--admin",),
+                          ("--mercury",), ("--sid",), ("--multi-sid",), ("--verbose",), ("--admin",),
                           ("--inventory",), ("--service", example), ("--inspect", example)):
                 result = invoke(*launcher, mode, example, *flags)
                 if result.returncode != 2 or result.stdout:
@@ -1319,6 +1478,13 @@ def check(package, *, scope="full"):
                 "完成" in missing_sid.stdout or not missing_sid.stderr):
             raise CheckFailure("sid", "missing binaries accepted")
         print("authoritative server selection (SID 7/1), wrong-server rejection and reconnect checks OK")
+
+        verify_multi_sid_demo(launcher, package, invoke)
+        missing_multi_sid = invoke(sys.executable, "-I", alone, "--multi-sid", timeout=15)
+        if (missing_multi_sid.returncode == 0 or "MULTI_SID_OK" in missing_multi_sid.stdout or
+                "完成" in missing_multi_sid.stdout or not missing_multi_sid.stderr):
+            raise CheckFailure("multi_sid", "missing binaries accepted")
+        print("multi-server same-UID online (SID 1/7), isolated renames and controlled 1->7 read checks OK")
 
         for flags in (("--player",), ("--idle",), ("--room", "72")):
             result = invoke(*launcher, "--unlock", *flags)

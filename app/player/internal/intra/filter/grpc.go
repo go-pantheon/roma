@@ -6,10 +6,12 @@ import (
 	"github.com/go-kratos/kratos/v3/middleware"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/roma/app/player/internal/core"
+	"github.com/go-pantheon/roma/app/player/internal/crossprofile"
 	gamedatav1 "github.com/go-pantheon/roma/gen/api/server/player/admin/gamedata/v1"
 	rechargev1 "github.com/go-pantheon/roma/gen/api/server/player/admin/recharge/v1"
 	storagev1 "github.com/go-pantheon/roma/gen/api/server/player/admin/storage/v1"
 	adminv1 "github.com/go-pantheon/roma/gen/api/server/player/admin/user/v1"
+	intrav1 "github.com/go-pantheon/roma/gen/api/server/player/intra/v1"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -27,6 +29,12 @@ func NewGrpcFilter(mgr *core.Manager) *GrpcFilter {
 func (md *GrpcFilter) Server() middleware.Middleware {
 	return func(handler middleware.Handler) middleware.Handler {
 		return withAdminRequests(handler, func(ctx context.Context, req any) (any, error) {
+			if profileReq, ok := req.(*intrav1.ReadCrossServerSelfProfileRequest); ok {
+				if _, err := crossprofile.ValidateIncoming(ctx, profileReq, ""); err != nil {
+					return nil, err
+				}
+				return handler(ctx, req)
+			}
 			if !life.IsInnerContext(ctx) {
 				return handler(ctx, req)
 			}

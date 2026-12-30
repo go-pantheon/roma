@@ -1,6 +1,6 @@
 # 开发服务房间模式
 
-`python3 roomdemo/run.py --service /path/to/service.json` 面向已部署的可信开发服务，使用两个已有账号完成登录、加密 TCP 握手、建房、入房申请、审批和双方重读。它与 `--inspect` 及全部 11 种本地模式（默认双人房间模式与 10 种显式本地模式）互斥，不能与 `--room`、`--idle`、`--player`、`--player-idle`、`--unlock`、`--admin`、`--inventory`、`--broadcast`、`--guild`、`--guild-health`、`--mercury`、`--sid` 或 `--verbose` 同时使用。
+`python3 roomdemo/run.py --service /path/to/service.json` 面向已部署的可信开发服务，使用两个已有账号完成登录、加密 TCP 握手、建房、入房申请、审批和双方重读。它与 `--inspect` 及全部 12 种本地模式（默认双人房间模式与 11 种显式本地模式）互斥，不能与 `--room`、`--idle`、`--player`、`--player-idle`、`--unlock`、`--admin`、`--inventory`、`--broadcast`、`--guild`、`--guild-health`、`--mercury`、`--sid`、`--multi-sid` 或 `--verbose` 同时使用。
 
 此入口不部署服务、不初始化数据库、不注册账号，也不修改服务端配置。该流程不能替代实机或生产验收。
 
@@ -397,3 +397,14 @@ printf '%s\n' '{"uid":42,"store":"GooglePlay","transaction":"<original-transacti
   3. Janus 经正式加密 TCP 完成 `login_token`（`CS=0`）登录、改名 `Nova73`、心跳与断线，再以 `reissued_token`（`CS=7`）重连重读，并核验错服下游拒绝及错票后原连接仍可用，末行唯一输出 `SID_OK 7`。
   4. 向两路 `roma-player --sid-journey` 发送 `STOP\n` 后核验 7 服两次独立激活保存（末行 `SID_SAVED 7`）、1 服零玩家写入（末行 `SID_REJECTED 1`），最终由 `run.py --sid` 输出完成行与末行 `SID_OK 7`；超时或异常时自动清理所有子进程。`python3 -B roomdemo/check.py roomdemo` 在默认 `full` 范围纳入 `--sid` 互斥冲突、全流程、缺二进制拒报及三端坏参/防回显检查（`--scope r54|r55` 保持隔离）。
 - **边界与回退**：本地 `--sid` 使用本机回环与内存存储，不替代真实多区部署或生产账号库验收。源码回退基线为 Roma `77b9fc5`、Janus `f418ea2`、Lares `3aea467`；若仅本地交付目录异常，另建空目录整体回退至 R72 自足交付目录，勿混用各版程序。
+
+### 多服隔离与受控跨服只读（R74）
+
+- **显式多服开关与数据隔离前提**：仅当显式设置环境变量 `PANTHEON_MULTI_SID=1` 时启用多服模式；未设置时保持原单服数据库名、角色与契约（含显式 `PANTHEON_SID=7`），且单服禁止开启跨服只读。多服仅面向新部署：SID `1` 沿用 `pantheon`，SID `>1` 使用独立 MongoDB 库 `pantheon_sN` 与独立初始化角色 `pantheon_sN_init`（强校验 URI、权限、集合身份与 `schema init/verify`），共享 PostgreSQL 由 `1` 服单次初始化，其余服先只读校验已有 PG 再初始化独立 MongoDB；PG 目录与 Redis 普通房间目录均按库名隔离；公会主库核对本服期望库且公会专库保持同色共享。严禁旧非 `1` 存量自动切换或迁移，明确禁止在旧域开启多服；多服模式（含 `1` 服）显式拒绝未按服隔离的旧订单、交易/发货与独立 `settle` 入口，保留原单服兼容。
+- **按服服务发现与有向跨服只读**：Roma 注册实例元数据 `pantheon.sid`，Janus 普通服务发现、首选、重定向与缓存严格按 `SID` 匹配（无元数据兼容 `1`，非法值丢弃），仅公会保留同色跨服。跨服只读采用客户端 `UserSeq.CrossServerProfile=5`（独立 `message/cross_server_profile.proto`：`CSCrossServerProfile{target_sid}` 与 `SCCrossServerProfile{code, target_sid, name}`，无 `uid`/`gender`，不动 `Packet`）与服务间独立同包 `CrossServerProfileService.ReadCrossServerSelfProfile` Unary RPC（不动 `TunnelService`），两端仅认显式有向边（如 Janus `1` 服 `PANTHEON_PROFILE_TARGETS=7`、Roma `7` 服 `PANTHEON_PROFILE_SOURCES=1`，默认关闭，规范去重正服号并拒绝同服）。网关由已认证会话提取 `UID=OID`、源 `SID`、色与可信 Gate 身份，目标端在 `ExecuteEvent` 前独立分流校验原始单值元数据与目标域，仅只读主库已提交本人昵称、不触发目标服激活或写入，超时 `2s` 不回退并带连接换代保护与准入排空。
+- **随包编排与防泄露契约（`run.py --multi-sid`）**：R74 中间交付沿用独立自足 60 文件 `roomdemo/` 目录（完整保留 R73 `--sid`）。`python3 -B roomdemo/run.py --multi-sid`（与全部其他模式互斥）仅做进程编排与脱敏核验，不在宿主代跑身份授权逻辑，失败绝不输出票据或密钥：
+  1. 以 `PANTHEON_MULTI_SID=1` 启动两路 `roma-player --multi-sid`：`1` 服仅设 `PANTHEON_SID=1`（不设 `PANTHEON_PROFILE_SOURCES`），`7` 服设 `PANTHEON_SID=7` 与 `PANTHEON_PROFILE_SOURCES=1`；分别核验回环 `READY <addr> <boot>` 且地址不冲突。
+  2. 在内存中生成随机 32 字符小写十六进制 AES 密钥（32 字节 ASCII 直接作密钥，不 hex 解码），经匿名管道 stdin 传给未设 `PANTHEON_SID` 的 `lares-account --multi-sid`；严格核对依序输出 `SID=1` 与 `SID=7` 两行 R73 格式 JSON（同一 `uid=1114368`、`color="blue"`、非空 `login_token` 与 `reissued_token`）后，将同一密钥与原样两行 JSON 经匿名管道 stdin 交给仅设 `PANTHEON_MULTI_SID=1` 的 `janus-room --multi-sid --addr <1服addr> --boot <1服boot> --peer-addr <7服addr> --peer-boot <7服boot>`。
+  3. Janus 进程内以正式双网关（1 服允许目标 7，7 服不允许反查）经正式加密 TCP 完成同账号 `UID=1114368` `blue` `zone=1` 两服同时登录，分别改名 `NovaOne` 与 `NovaSeven`，断开首连后双双以 `reissued_token` 重连冷读并保持连接，`1→7` 受控只读本人真实已提交昵称 `NovaSeven` 成功且目标服零额外激活/写入，逆向 `7→1` 被拒且原连接可用，双边心跳后停服，末行唯一输出 `MULTI_SID_OK 1 7`。
+  4. 向两路 `roma-player --multi-sid` 分别发送 `STOP\n` 并核验停服末行 `MULTI_SID_SAVED 1` 与 `MULTI_SID_SAVED 7`，最终 `run.py --multi-sid` 输出完成行与末行唯一 `MULTI_SID_OK 1 7`；超时或异常自动清理全部子进程。`python3 -B roomdemo/check.py roomdemo` 在默认 `full` 范围纳入 `--multi-sid` 互斥冲突、全流程、缺二进制拒报及三端坏参/禁设 `PANTHEON_SID`/防回显检查（`--scope r54|r55` 与 R73 `--sid` 保持隔离不变）。
+- **边界与回退**：本地 `--multi-sid` 使用本机回环与内存存储，不替代真实多库部署、独立权限预置或生产集群验收。源码回退基线为 Roma `744c3c3`、Janus `3854525`、Lares `cb4bb8d`、`api/api-client` `d96efe8`、`api/api-server` `dfcbed1`；若仅本地交付目录异常，另建空目录整体回退至 R73 自足交付目录，勿混用各版程序。

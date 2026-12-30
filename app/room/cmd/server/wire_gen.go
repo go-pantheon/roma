@@ -110,7 +110,7 @@ func initApp(confServer *conf.Server, label *conf.Label, confRegistry *conf.Regi
 		cleanup()
 		return nil, nil, err
 	}
-	app, err := newApp(httpServer, grpcServer, healthServer, label, registrar, shard, node, roomUseCase, runtime, gate)
+	app, err := newApp(httpServer, grpcServer, healthServer, label, registrar, shard, node, roomUseCase, runtime, gate, serverID)
 	if err != nil {
 		cleanup7()
 		cleanup6()

@@ -19,6 +19,7 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/test/bufconn"
@@ -90,7 +91,7 @@ func checkShutdown(t *testing.T, want error, retire bool) {
 	rpc := grpc.NewServer(grpc.Listener(bufconn.Listen(1024)), grpc.Endpoint(&url.URL{Scheme: "grpc", Host: "localhost"}))
 	gate := admission.New(node)
 	healthServer := &health.Server{Server: web()}
-	app, err := newApp(web(), rpc, healthServer, &conf.Label{Service: "player"}, reg, node, &core.Manager{Manager: manager}, gate)
+	app, err := newApp(web(), rpc, healthServer, &conf.Label{Service: "player"}, reg, node, &core.Manager{Manager: manager}, gate, startup.ServerID(startup.DefaultServerID))
 	require.NoError(t, err)
 	require.Equal(t, node.BootID(), app.ID())
 	checkReady := func(want int) {

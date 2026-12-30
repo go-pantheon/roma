@@ -35,7 +35,12 @@ import (
 	"github.com/go-pantheon/roma/pkg/startup"
 )
 
-func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, shard placement.Shard, node ownership.Node, rooms *biz.RoomUseCase, guilds *guild.Runtime, gate *admission.Gate) (*kratos.App, error) {
+const metadataSIDKey = "pantheon.sid"
+
+func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, shard placement.Shard, node ownership.Node, rooms *biz.RoomUseCase, guilds *guild.Runtime, gate *admission.Gate, sid startup.ServerID) (*kratos.App, error) {
+	if !sid.Valid() {
+		return nil, startup.ErrInvalidServerID
+	}
 	health.HandleFunc("/readyz", gate.ReadyHTTP)
 	if guilds != nil {
 		health.HandleFunc("/guild-readyz", guilds.ReadyHTTP)
@@ -46,6 +51,7 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 		profile.VersionKey: label.Version,
 		profile.ColorKey:   label.Color,
 		profile.NodeKey:    label.Node,
+		metadataSIDKey:     sid.String(),
 	}
 
 	shard.Advertise(md, node)
@@ -248,6 +254,9 @@ func run(args []string) (err error) {
 	}
 	sid, err := startup.ServerIDFromEnv()
 	if err != nil {
+		return startup.Fail(startup.StageConfigRequired, err)
+	}
+	if _, err := startup.MultiSIDEnabled(); err != nil {
 		return startup.Fail(startup.StageConfigRequired, err)
 	}
 	return serveRoom(&bc, &rc, sid, logState)

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/event"
@@ -671,4 +672,75 @@ func TestProductionStartupFailuresDisconnectSafely(t *testing.T) {
 	require.NotContains(t, logged, "mongo-0")
 	require.NotContains(t, logged, "private-server-secret-detail")
 	require.NotContains(t, logged, "raw-disconnect-secret-detail")
+}
+
+//nolint:paralleltest // mutates process environment via t.Setenv.
+func TestProductionPrimaryDatabaseMatchesMultiSIDTarget(t *testing.T) {
+	uuid := testGuildUUIDBytes()
+	t.Setenv(EnvEnabled, "1")
+	t.Setenv(EnvCollectionUUID, testGuildUUIDHex)
+	t.Setenv(EnvMongoSource, testGuildSource)
+
+	node := newFakeNode("boot-multi-sid")
+	startupReplies := func() []bson.D {
+		return []bson.D{
+			guildAuthReply(RuntimeUser, AuthSource, exactGuildPrivileges()),
+			guildCollectionsReply(uuid),
+			guildIndexesReply(),
+			guildCollectionsReply(uuid),
+		}
+	}
+
+	// Invalid PANTHEON_MULTI_SID fails fast even when guild is disabled.
+	t.Setenv(startup.EnvMultiSID, "0")
+	t.Setenv(EnvEnabled, "0")
+	rt, cleanup, err := openProduction(mockClientWithReplies(t, PrimaryDatabaseName, new([]string)), node, nil)
+	require.ErrorIs(t, err, startup.ErrInvalidMultiSID)
+	require.Nil(t, rt)
+	require.Nil(t, cleanup)
+
+	// Multi-SID SID=7 accepts primary pantheon_s7 and shares pantheon_guild.guilds.
+	t.Setenv(EnvEnabled, "1")
+	t.Setenv(startup.EnvMultiSID, "1")
+	t.Setenv(startup.EnvServerID, "7")
+
+	var primaryS7Cmds []string
+	primaryS7 := mockClientWithReplies(t, "pantheon_s7", &primaryS7Cmds)
+	dep := newTrackingMockDeployment(startupReplies()...)
+	rt, cleanup, err = openProduction(primaryS7, node, attachTrackingDeployment(dep))
+	require.NoError(t, err)
+	require.NotNil(t, rt)
+	cleanup()
+	require.NoError(t, rt.DrainResult())
+	require.Empty(t, primaryS7Cmds)
+
+	// Multi-SID SID=7 rejects pantheon and pantheon_s2 primary DBs.
+	for _, wrongDB := range []string{PrimaryDatabaseName, "pantheon_s2"} {
+		rt, cleanup, err = openProduction(mockClientWithReplies(t, wrongDB, new([]string)), node, nil)
+		require.ErrorContains(t, err, "expected primary Mongo database")
+		require.Nil(t, rt)
+		require.Nil(t, cleanup)
+	}
+
+	// Multi-SID SID=1 requires pantheon and rejects pantheon_s7.
+	t.Setenv(startup.EnvServerID, "1")
+	rt, cleanup, err = openProduction(mockClientWithReplies(t, "pantheon_s7", new([]string)), node, nil)
+	require.ErrorContains(t, err, "expected primary Mongo database")
+	require.Nil(t, rt)
+	require.Nil(t, cleanup)
+
+	// Single-server mode with explicit SID=7 still requires pantheon and rejects pantheon_s7.
+	require.NoError(t, os.Unsetenv(startup.EnvMultiSID))
+	t.Setenv(startup.EnvServerID, "7")
+	rt, cleanup, err = openProduction(mockClientWithReplies(t, "pantheon_s7", new([]string)), node, nil)
+	require.ErrorContains(t, err, "expected primary Mongo database")
+	require.Nil(t, rt)
+	require.Nil(t, cleanup)
+
+	depSingle7 := newTrackingMockDeployment(startupReplies()...)
+	rt, cleanup, err = openProduction(mockClientWithReplies(t, PrimaryDatabaseName, new([]string)), node, attachTrackingDeployment(depSingle7))
+	require.NoError(t, err)
+	require.NotNil(t, rt)
+	cleanup()
+	require.NoError(t, rt.DrainResult())
 }

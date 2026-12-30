@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -40,6 +42,7 @@ type repoSnapshot struct {
 	acquires     int
 	saves        int
 	releases     int
+	profileReads int
 	version      int64
 	lastToken    ownership.Token
 	releaseToken ownership.Token
@@ -57,18 +60,22 @@ type memoryUserRepo struct {
 	enterOnce           sync.Once
 	releaseOnce         sync.Once
 
-	mu           sync.Mutex
-	exists       bool
-	held         bool
-	epoch        int64
-	token        ownership.Token
-	lastToken    ownership.Token
-	releaseToken ownership.Token
-	doc          bson.M
-	version      int64
-	acquires     int
-	saves        int
-	releases     int
+	mu            sync.Mutex
+	exists        bool
+	held          bool
+	epoch         int64
+	token         ownership.Token
+	lastToken     ownership.Token
+	releaseToken  ownership.Token
+	changeReceipt string
+	commitReceipt string
+	commitDigest  string
+	doc           bson.M
+	version       int64
+	acquires      int
+	saves         int
+	releases      int
+	profileReads  int
 }
 
 func newMemoryUserRepo(node ownership.Node, blockFirstAcquire bool) *memoryUserRepo {
@@ -155,23 +162,58 @@ func (r *memoryUserRepo) Acquire(ctx context.Context, id int64, create bson.M) (
 		}
 		copied["id"] = id
 		v, _ := bsonInt64(copied["version"])
+		nextEpoch := r.epoch + 1
+		tok := ownership.Token{
+			Epoch:        nextEpoch,
+			BootID:       r.node.BootID(),
+			ActivationID: rand.Text(),
+		}
+		var commitReceipt, commitDigest string
+		if v > 0 {
+			encoded, encErr := bson.Marshal(copied)
+			if encErr != nil {
+				return ownership.Token{}, nil, encErr
+			}
+			sum := sha256.Sum256(encoded)
+			commitReceipt = tok.ActivationID
+			commitDigest = hex.EncodeToString(sum[:])
+		}
+		copied["ownership"] = buildOwnershipMeta(nextEpoch, tok.BootID, tok.ActivationID, tok.ActivationID, v, commitReceipt, commitDigest)
+		raw, err := bson.Marshal(copied)
+		if err != nil {
+			return ownership.Token{}, nil, err
+		}
 		r.doc = copied
 		r.version = v
 		r.exists = true
+		r.epoch = nextEpoch
+		r.token = tok
+		r.lastToken = tok
+		r.held = true
+		r.changeReceipt = tok.ActivationID
+		r.commitReceipt = commitReceipt
+		r.commitDigest = commitDigest
+		r.acquires++
+		return tok, raw, nil
 	}
-	raw, err := bson.Marshal(r.doc)
-	if err != nil {
-		return ownership.Token{}, nil, err
-	}
-	r.epoch++
+	nextEpoch := r.epoch + 1
 	tok := ownership.Token{
-		Epoch:        r.epoch,
+		Epoch:        nextEpoch,
 		BootID:       r.node.BootID(),
 		ActivationID: rand.Text(),
 	}
+	prevMeta := r.doc["ownership"]
+	r.doc["ownership"] = buildOwnershipMeta(nextEpoch, tok.BootID, tok.ActivationID, tok.ActivationID, r.version, r.commitReceipt, r.commitDigest)
+	raw, err := bson.Marshal(r.doc)
+	if err != nil {
+		r.doc["ownership"] = prevMeta
+		return ownership.Token{}, nil, err
+	}
+	r.epoch = nextEpoch
 	r.token = tok
 	r.lastToken = tok
 	r.held = true
+	r.changeReceipt = tok.ActivationID
 	r.acquires++
 	return tok, raw, nil
 }
@@ -188,6 +230,13 @@ func (r *memoryUserRepo) Save(ctx context.Context, id int64, t ownership.Token, 
 			return fmt.Errorf("illegal player update field %q", k)
 		}
 	}
+	encodedSet, err := bson.Marshal(set)
+	if err != nil {
+		return err
+	}
+	sum := sha256.Sum256(encodedSet)
+	digest := hex.EncodeToString(sum[:])
+	receipt := rand.Text()
 	// Deep-copy before storing because EncodePlayerSnapshot borrows pooled protos.
 	copied, err := cloneBSONDoc(set)
 	if err != nil {
@@ -198,10 +247,14 @@ func (r *memoryUserRepo) Save(ctx context.Context, id int64, t ownership.Token, 
 	if !r.validLocked(t) || !r.exists || id != r.uid || r.version != version {
 		return ownership.ErrFenced
 	}
+	nextVersion := version + 1
 	copied["id"] = id
-	copied["version"] = version + 1
+	copied["version"] = nextVersion
+	copied["ownership"] = buildOwnershipMeta(r.epoch, r.token.BootID, r.token.ActivationID, r.changeReceipt, nextVersion, receipt, digest)
 	r.doc = copied
-	r.version = version + 1
+	r.version = nextVersion
+	r.commitReceipt = receipt
+	r.commitDigest = digest
 	r.saves++
 	return nil
 }
@@ -218,17 +271,67 @@ func (r *memoryUserRepo) Release(ctx context.Context, id int64, t ownership.Toke
 	if !r.validLocked(t) || !r.exists || id != r.uid || r.version != version {
 		return ownership.ErrFenced
 	}
+	receipt := rand.Text()
 	r.held = false
 	r.token = ownership.Token{Epoch: t.Epoch}
 	r.releaseToken = t
+	r.changeReceipt = receipt
+	r.doc["ownership"] = buildOwnershipMeta(r.epoch, "", "", receipt, r.version, r.commitReceipt, r.commitDigest)
 	r.releases++
 	return nil
+}
+
+func buildOwnershipMeta(
+	epoch int64,
+	bootID, activationID, changeReceipt string,
+	version int64,
+	commitReceipt, commitDigest string,
+) bson.M {
+	meta := bson.M{
+		"epoch":      epoch,
+		"boot":       bootID,
+		"activation": activationID,
+		"change":     changeReceipt,
+	}
+	if version > 0 {
+		meta["commit"] = commitReceipt
+		meta["digest"] = commitDigest
+	}
+	return meta
 }
 
 func (r *memoryUserRepo) ReleaseCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.releases
+}
+
+func (r *memoryUserRepo) ProfileReads() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.profileReads
+}
+
+// ReadRaw serves a pure read-only BSON lookup for the cross-server self-profile
+// storage boundary without acquiring ownership or mutating version/saves/releases.
+func (r *memoryUserRepo) ReadRaw(ctx context.Context, id int64) (bson.Raw, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if id <= 0 || id != r.uid {
+		return nil, ownership.ErrMissing
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.profileReads++
+	if !r.exists {
+		return nil, ownership.ErrMissing
+	}
+	raw, err := bson.Marshal(r.doc)
+	if err != nil {
+		return nil, err
+	}
+	return bson.Raw(bytes.Clone(raw)), nil
 }
 
 func (r *memoryUserRepo) Held() bool {
@@ -244,6 +347,7 @@ func (r *memoryUserRepo) Snapshot() repoSnapshot {
 		acquires:     r.acquires,
 		saves:        r.saves,
 		releases:     r.releases,
+		profileReads: r.profileReads,
 		version:      r.version,
 		lastToken:    r.lastToken,
 		releaseToken: r.releaseToken,

@@ -31,6 +31,11 @@ _SID_KEY_RE = re.compile(r"^[0-9a-f]{32}$")
 _SID_JSON_KEYS = frozenset({"uid", "color", "sid", "login_token", "reissued_token"})
 _SID_BANNER = "本地权威选服 SID 7 · 错服 SID 1 拒绝与重连落盘演示"
 _SID_DONE_LINE = "完成 · 权威选服 SID 7 · 两次独立激活保存与错服 SID 1 零写入核对通过"
+_MULTI_SID_PRIMARY = 1
+_MULTI_SID_PEER = 7
+_MULTI_SID_BANNER = "本地多服同号双在线（PANTHEON_SID=1/7）与受控跨服只读演示"
+_MULTI_SID_DONE_LINE = "完成 · 多服同号双在线 SID 1/7 · 独立改名、重连冷读与 1→7 受控跨服只读核对通过"
+_MULTI_SID_OK_MARKER = f"MULTI_SID_OK {_MULTI_SID_PRIMARY} {_MULTI_SID_PEER}"
 
 
 def room_id(value):
@@ -504,6 +509,24 @@ def _emit_sid_stage(verbose, stage, status):
         print(f"sid stage={stage} {status}", file=sys.stderr, flush=True)
 
 
+def _emit_multi_sid_stage(verbose, stage, status):
+    if verbose:
+        print(f"multi-sid stage={stage} {status}", file=sys.stderr, flush=True)
+
+
+def _clean_multi_sid_env(**overrides):
+    env = dict(os.environ)
+    for key in (
+        "PANTHEON_SID",
+        "PANTHEON_MULTI_SID",
+        "PANTHEON_PROFILE_SOURCES",
+        "PANTHEON_PROFILE_TARGETS",
+    ):
+        env.pop(key, None)
+    env.update(overrides)
+    return env
+
+
 def _read_remaining_stdout(stream, deadline, stage, max_bytes=65536):
     buf = bytearray()
     while True:
@@ -579,15 +602,7 @@ class _ManagedMemoryProc:
         return False
 
 
-def parse_sid_account_json(raw_stdout):
-    if not raw_stdout or b"\r" in raw_stdout or not raw_stdout.endswith(b"\n"):
-        raise RuntimeError("stage=account_parse 账号服务输出必须为单行 LF 结尾 JSON")
-    if raw_stdout.count(b"\n") != 1:
-        raise RuntimeError("stage=account_parse 账号服务输出包含多余行")
-    try:
-        json_line = raw_stdout[:-1].decode("utf-8")
-    except UnicodeDecodeError:
-        raise RuntimeError("stage=account_parse 账号服务输出不是合法 UTF-8") from None
+def _parse_sid_account_line(json_line, expected_sid):
     try:
         doc = json.loads(json_line, object_pairs_hook=_reject_duplicate_json_keys)
     except (json.JSONDecodeError, ValueError):
@@ -598,7 +613,7 @@ def parse_sid_account_json(raw_stdout):
         raise RuntimeError("stage=account_parse 账号服务返回的 UID 不符合预期")
     if doc["color"] != _SID_COLOR:
         raise RuntimeError("stage=account_parse 账号服务返回的 color 不符合预期")
-    if type(doc["sid"]) is not int or doc["sid"] != _SID_TARGET:
+    if type(doc["sid"]) is not int or doc["sid"] != expected_sid:
         raise RuntimeError("stage=account_parse 账号服务返回的 sid 不符合预期")
     tokens = []
     for field in ("login_token", "reissued_token"):
@@ -606,7 +621,35 @@ def parse_sid_account_json(raw_stdout):
         if not isinstance(tok, str) or not tok.strip() or "\r" in tok or "\n" in tok:
             raise RuntimeError("stage=account_parse 账号服务返回的票据字段无效")
         tokens.append(tok)
-    return json_line, tokens[0], tokens[1]
+    return tokens[0], tokens[1]
+
+
+def parse_sid_account_json(raw_stdout):
+    if not raw_stdout or b"\r" in raw_stdout or not raw_stdout.endswith(b"\n"):
+        raise RuntimeError("stage=account_parse 账号服务输出必须为单行 LF 结尾 JSON")
+    if raw_stdout.count(b"\n") != 1:
+        raise RuntimeError("stage=account_parse 账号服务输出包含多余行")
+    try:
+        json_line = raw_stdout[:-1].decode("utf-8")
+    except UnicodeDecodeError:
+        raise RuntimeError("stage=account_parse 账号服务输出不是合法 UTF-8") from None
+    login_token, reissued_token = _parse_sid_account_line(json_line, _SID_TARGET)
+    return json_line, login_token, reissued_token
+
+
+def parse_multi_sid_account_json(raw_stdout):
+    if not raw_stdout or b"\r" in raw_stdout or not raw_stdout.endswith(b"\n"):
+        raise RuntimeError("stage=account_parse 账号服务输出必须为两行 LF 结尾 JSON")
+    if raw_stdout.count(b"\n") != 2:
+        raise RuntimeError("stage=account_parse 账号服务输出行数不符合预期")
+    try:
+        text = raw_stdout[:-1].decode("utf-8")
+    except UnicodeDecodeError:
+        raise RuntimeError("stage=account_parse 账号服务输出不是合法 UTF-8") from None
+    line1, line7 = text.split("\n")
+    login1, reissued1 = _parse_sid_account_line(line1, _MULTI_SID_PRIMARY)
+    login7, reissued7 = _parse_sid_account_line(line7, _MULTI_SID_PEER)
+    return (line1, line7), (login1, reissued1, login7, reissued7)
 
 
 def _finish_sid_player(managed, expected_marker, forbidden_markers, secret_values, shutdown_timeout, label, stage):
@@ -818,6 +861,182 @@ def run_sid(verbose, root=HERE, ready_timeout=15, account_timeout=20,
     print(f"SID_OK {_SID_TARGET}", flush=True)
 
 
+def run_multi_sid(verbose, root=HERE, ready_timeout=15, account_timeout=20,
+                  janus_timeout=60, shutdown_timeout=15):
+    root = Path(root)
+    player_bin = root / "roma-player"
+    account_bin = root / "lares-account"
+    janus_bin = root / "janus-room"
+    for binary in (player_bin, account_bin, janus_bin):
+        if not binary.is_file() or binary.is_symlink():
+            raise FileNotFoundError(f"stage=binaries 缺少可执行文件：{binary.name}")
+
+    aes_key = secrets.token_hex(16)
+    if not _SID_KEY_RE.fullmatch(aes_key):
+        raise RuntimeError("stage=init 内部密钥生成异常")
+    secret_values = [aes_key]
+
+    env_player1 = _clean_multi_sid_env(
+        PANTHEON_MULTI_SID="1",
+        PANTHEON_SID=str(_MULTI_SID_PRIMARY),
+    )
+    env_player7 = _clean_multi_sid_env(
+        PANTHEON_MULTI_SID="1",
+        PANTHEON_SID=str(_MULTI_SID_PEER),
+        PANTHEON_PROFILE_SOURCES=str(_MULTI_SID_PRIMARY),
+    )
+    env_account = _clean_multi_sid_env()
+    env_janus = _clean_multi_sid_env(PANTHEON_MULTI_SID="1")
+    print(_MULTI_SID_BANNER, flush=True)
+
+    succeeded = False
+    stage = "player1_ready"
+    with (
+        _ManagedMemoryProc([player_bin, "--multi-sid"], env=env_player1) as player1,
+        _ManagedMemoryProc([player_bin, "--multi-sid"], env=env_player7) as player7,
+    ):
+        try:
+            stage = "player1_ready"
+            try:
+                raw_ready1 = read_event_line(player1.proc, ready_timeout, "1 服玩家启动")
+            except TimeoutError:
+                raise TimeoutError("stage=player1_ready 等待 1 服玩家启动超时") from None
+            if player1.proc.poll() is not None:
+                raise RuntimeError("stage=player1_ready 1 服玩家服务未确认启动")
+            try:
+                addr1, boot1 = parse_ready_line(raw_ready1)
+            except RuntimeError:
+                raise RuntimeError("stage=player1_ready 1 服玩家启动输出无效") from None
+            _emit_multi_sid_stage(verbose, stage, "ok")
+
+            stage = "player7_ready"
+            try:
+                raw_ready7 = read_event_line(player7.proc, ready_timeout, "7 服玩家启动")
+            except TimeoutError:
+                raise TimeoutError("stage=player7_ready 等待 7 服玩家启动超时") from None
+            if player7.proc.poll() is not None:
+                raise RuntimeError("stage=player7_ready 7 服玩家服务未确认启动")
+            try:
+                addr7, boot7 = parse_ready_line(raw_ready7)
+            except RuntimeError:
+                raise RuntimeError("stage=player7_ready 7 服玩家启动输出无效") from None
+            if addr1 == addr7:
+                raise RuntimeError("stage=player7_ready 1 服与 7 服监听地址冲突")
+            _emit_multi_sid_stage(verbose, stage, "ok")
+
+            stage = "account_issue"
+            try:
+                account_res = subprocess.run(
+                    [account_bin, "--multi-sid"],
+                    input=(aes_key + "\n").encode("ascii"),
+                    capture_output=True,
+                    env=env_account,
+                    timeout=account_timeout,
+                )
+            except subprocess.TimeoutExpired:
+                raise TimeoutError("stage=account_issue 等待账号服务签发多服票据超时") from None
+
+            account_stderr = (account_res.stderr or b"").decode("utf-8", errors="replace")
+            if _contains_secret(account_stderr, secret_values):
+                raise RuntimeError("stage=account_issue 账号服务错误输出包含敏感凭据")
+            if account_res.returncode != 0 or "panic:" in account_stderr:
+                raise RuntimeError("stage=account_issue 账号服务未完成多服票据签发")
+
+            stage = "account_parse"
+            raw_account_stdout = account_res.stdout or b""
+            json_lines, tokens = parse_multi_sid_account_json(raw_account_stdout)
+            secret_values.extend((*json_lines, *tokens))
+            if _contains_secret(account_stderr, secret_values):
+                raise RuntimeError("stage=account_parse 账号服务错误输出包含敏感凭据")
+            _emit_multi_sid_stage(verbose, "account_issue", "ok")
+
+            stage = "janus_multi_sid"
+            janus_stdin = (aes_key + "\n").encode("ascii") + raw_account_stdout
+            try:
+                janus_res = subprocess.run(
+                    [
+                        janus_bin,
+                        "--multi-sid",
+                        "--addr", addr1,
+                        "--boot", boot1,
+                        "--peer-addr", addr7,
+                        "--peer-boot", boot7,
+                    ],
+                    input=janus_stdin,
+                    capture_output=True,
+                    env=env_janus,
+                    timeout=janus_timeout,
+                )
+            except subprocess.TimeoutExpired:
+                raise TimeoutError("stage=janus_multi_sid 等待网关多服跨服只读演示超时") from None
+
+            janus_stderr = (janus_res.stderr or b"").decode("utf-8", errors="replace")
+            raw_janus_stdout = janus_res.stdout or b""
+            if (
+                _contains_secret(raw_janus_stdout, secret_values)
+                or _contains_secret(janus_stderr, secret_values)
+                or b"login_token" in raw_janus_stdout
+                or b"reissued_token" in raw_janus_stdout
+            ):
+                raise RuntimeError("stage=janus_multi_sid 网关输出包含敏感凭据")
+
+            janus_lines = _split_strict_lf_lines(raw_janus_stdout)
+            janus_ok = (
+                janus_res.returncode == 0
+                and "panic:" not in janus_stderr
+                and janus_lines is not None
+                and bool(janus_lines)
+                and janus_lines[-1] == _MULTI_SID_OK_MARKER
+                and sum(1 for line in janus_lines if "MULTI_SID_OK" in line) == 1
+            )
+            if not janus_ok:
+                raise RuntimeError(
+                    f"stage=janus_multi_sid 网关多服演示未确认完成（期望末行 {_MULTI_SID_OK_MARKER}）"
+                )
+            _emit_multi_sid_stage(verbose, stage, "ok")
+
+            stage = "player1_stop"
+            p1_lines = _finish_sid_player(
+                player1,
+                f"MULTI_SID_SAVED {_MULTI_SID_PRIMARY}",
+                ("MULTI_SID_OK", "SID_REJECTED", "SID_OK"),
+                secret_values,
+                shutdown_timeout,
+                "1 服玩家服务",
+                stage,
+            )
+            _emit_multi_sid_stage(verbose, stage, "ok")
+
+            stage = "player7_stop"
+            p7_lines = _finish_sid_player(
+                player7,
+                f"MULTI_SID_SAVED {_MULTI_SID_PEER}",
+                ("MULTI_SID_OK", "SID_REJECTED", "SID_OK"),
+                secret_values,
+                shutdown_timeout,
+                "7 服玩家服务",
+                stage,
+            )
+            _emit_multi_sid_stage(verbose, stage, "ok")
+
+            for line in (*janus_lines[:-1], *p1_lines, *p7_lines):
+                if line:
+                    print(line, flush=True)
+            succeeded = True
+        finally:
+            for managed in (player1, player7):
+                if managed.proc is not None and managed.proc.poll() is None:
+                    managed.proc.kill()
+                    managed.proc.wait()
+            for managed in (player1, player7):
+                managed.drain_stderr()
+            if not succeeded:
+                _emit_multi_sid_stage(verbose, stage, "failed")
+
+    print(_MULTI_SID_DONE_LINE, flush=True)
+    print(_MULTI_SID_OK_MARKER, flush=True)
+
+
 def interrupt(*_):
     raise KeyboardInterrupt
 
@@ -840,6 +1059,7 @@ if __name__ == "__main__":
     mode.add_argument("--guild-health", action="store_true", help="运行公会专库独立健康、降级隔离与恢复演示")
     mode.add_argument("--mercury", action="store_true", help="校验权威报文样例并运行正式 Mercury 公告与公会演示")
     mode.add_argument("--sid", action="store_true", help="运行服务端权威选服（PANTHEON_SID=7/1）与票据重连隔离演示")
+    mode.add_argument("--multi-sid", action="store_true", help="运行多服同号双在线（PANTHEON_SID=1/7）与受控跨服只读演示")
     args = parser.parse_args()
     if args.service is not None or args.inspect is not None:
         paths = args.inspect or args.service
@@ -851,11 +1071,13 @@ if __name__ == "__main__":
             os.execv(HERE / "roma-service", ["roma-service", *flags, paths[0]])
         except OSError:
             sys.exit("无法启动服务客户端，请检查 roma-service 是否存在且可执行")
-    if (args.player or args.player_idle or args.unlock or args.admin or args.inventory or args.broadcast or args.guild or args.guild_health or args.mercury or args.sid) and (args.room is not None or args.idle):
+    if (args.player or args.player_idle or args.unlock or args.admin or args.inventory or args.broadcast or args.guild or args.guild_health or args.mercury or args.sid or args.multi_sid) and (args.room is not None or args.idle):
         parser.error("--room 和 --idle 仅限房间模式")
     signal.signal(signal.SIGTERM, interrupt)
     try:
-        if args.sid:
+        if args.multi_sid:
+            run_multi_sid(args.verbose)
+        elif args.sid:
             run_sid(args.verbose)
         elif args.mercury:
             run_mercury(args.verbose)

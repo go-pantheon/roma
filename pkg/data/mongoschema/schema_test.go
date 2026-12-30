@@ -3,28 +3,23 @@ package mongoschema
 import (
 	"testing"
 
+	"github.com/go-pantheon/roma/pkg/startup"
+	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestSource(t *testing.T) {
 	t.Parallel()
 	const source = "pantheon:example@mongo-0:27017,mongo-1:27017,mongo-2:27017/pantheon?authSource=admin&replicaSet=rs0&readConcernLevel=majority&w=majority&retryWrites=false"
-	if _, err := clientOptions(source, "pantheon", Runtime); err != nil {
-		t.Fatal(err)
-	}
+	def := DefaultTarget()
+	require.NoError(t, ValidateRuntimeTarget(source, "pantheon", def))
 	for _, bad := range []string{"", source + "&directConnection=true", "mongodb://" + source,
 		"pantheon:example@localhost/other?authSource=admin&replicaSet=rs0",
 		"pantheon:example@localhost/pantheon?authSource=pantheon&replicaSet=rs0"} {
-		if _, err := clientOptions(bad, "pantheon", Runtime); err == nil {
-			t.Fatal("accepted invalid MongoDB target")
-		}
+		require.Error(t, ValidateRuntimeTarget(bad, "pantheon", def), "accepted invalid MongoDB target")
 	}
-	if _, err := clientOptions(source, "pantheon", Initializer); err == nil {
-		t.Fatal("runtime credentials accepted for DDL")
-	}
-	if _, err := clientOptions(source, "another", Runtime); err == nil {
-		t.Fatal("wrong configured database")
-	}
+	require.Error(t, ValidateInitTarget(source, "pantheon", def), "runtime credentials accepted for DDL")
+	require.Error(t, ValidateRuntimeTarget(source, "another", def), "wrong configured database")
 }
 
 func rawIndex(t *testing.T, name, field string, extra ...bson.E) bson.Raw {
@@ -61,4 +56,49 @@ func TestIndexContract(t *testing.T) {
 	if validIndexes("spaces", []bson.Raw{pk, id}) {
 		t.Fatal("conflicting spaces index accepted")
 	}
+}
+
+func TestMultiSIDTargetAndOptions(t *testing.T) {
+	t.Parallel()
+
+	single7, err := TargetFor(7, false)
+	require.NoError(t, err)
+	require.Equal(t, DefaultTarget(), single7)
+
+	multi1, err := TargetFor(1, true)
+	require.NoError(t, err)
+	require.Equal(t, DefaultTarget(), multi1)
+
+	multi7, err := TargetFor(7, true)
+	require.NoError(t, err)
+	require.Equal(t, Target{
+		Database:    "pantheon_s7",
+		RuntimeUser: "pantheon_s7",
+		InitUser:    "pantheon_s7_init",
+	}, multi7)
+
+	const (
+		rtS7   = "pantheon_s7:example@mongo-0:27017,mongo-1:27017/pantheon_s7?authSource=admin&replicaSet=rs0&readConcernLevel=majority&w=majority&retryWrites=false"
+		initS7 = "pantheon_s7_init:example@mongo-0:27017,mongo-1:27017/pantheon_s7?authSource=admin&replicaSet=rs0&readConcernLevel=majority&w=majority&retryWrites=false"
+		rtS1   = "pantheon:example@mongo-0:27017,mongo-1:27017/pantheon?authSource=admin&replicaSet=rs0&readConcernLevel=majority&w=majority&retryWrites=false"
+		initS1 = "pantheon_init:example@mongo-0:27017,mongo-1:27017/pantheon?authSource=admin&replicaSet=rs0&readConcernLevel=majority&w=majority&retryWrites=false"
+	)
+
+	require.NoError(t, ValidateRuntimeTarget(rtS7, "pantheon_s7", multi7))
+	require.NoError(t, ValidateInitTarget(initS7, "pantheon_s7", multi7))
+	require.NoError(t, ValidateRuntimeTarget(rtS1, "pantheon", single7))
+	require.NoError(t, ValidateInitTarget(initS1, "pantheon", single7))
+
+	// Cross-DB, cross-role, and single-server mismatch cases must all fail closed.
+	require.Error(t, ValidateRuntimeTarget(rtS1, "pantheon", multi7))
+	require.Error(t, ValidateRuntimeTarget(rtS7, "pantheon", multi7))
+	require.Error(t, ValidateRuntimeTarget(initS7, "pantheon_s7", multi7))
+	require.Error(t, ValidateInitTarget(rtS7, "pantheon_s7", multi7))
+	require.Error(t, ValidateInitTarget(initS1, "pantheon", multi7))
+	require.Error(t, ValidateRuntimeTarget(rtS7, "pantheon_s7", single7))
+	require.Error(t, ValidateRuntimeTarget("pantheon:example@mongo-0/pantheon_s7?authSource=admin&replicaSet=rs0&readConcernLevel=majority&w=majority&retryWrites=false", "pantheon_s7", multi7))
+	require.Error(t, ValidateRuntimeTarget(" "+rtS7, "pantheon_s7", multi7))
+
+	_, err = TargetFor(0, true)
+	require.ErrorIs(t, err, startup.ErrInvalidServerID)
 }

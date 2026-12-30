@@ -73,6 +73,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			return serveJourney(ctx, stdout)
 		case "--sid-journey":
 			return serveSIDJourney(ctx, stdin, stdout)
+		case "--multi-sid":
+			return serveMultiSID(ctx, stdin, stdout)
 		case "--admin", "--inventory", "--unlock", "--player-idle", "--check-progression", "--delivery":
 			return inventoryDemo(ctx, stdout, args[0])
 		case "--routes":
@@ -80,7 +82,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		}
 	}
 	if len(args) != 0 {
-		return errors.New("用法: roma-player [--admin | --inventory | --unlock | --player-idle | --check-progression | --delivery | --journey | --sid-journey | --routes]")
+		return errors.New("用法: roma-player [--admin | --inventory | --unlock | --player-idle | --check-progression | --delivery | --journey | --sid-journey | --multi-sid | --routes]")
 	}
 	node := newLocalNode(rand.Text())
 	repo := newMemoryUserRepo(node, true)

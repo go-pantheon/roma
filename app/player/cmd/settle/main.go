@@ -185,7 +185,42 @@ func loadCatalogItemMaxLookup(dir string) (lookup settlement.ItemMaxLookup) {
 	}
 }
 
+func ensureSettleAllowed() error {
+	if err := startup.RejectMultiSID(); err != nil {
+		if errors.Is(err, startup.ErrMultiSIDForbidden) {
+			return fmt.Errorf("%w: settle is disabled in multi-SID mode", err)
+		}
+		return err
+	}
+	return nil
+}
+
+func openSettlementEvidence(mc *conf.Data_Mongo) (*settlement.Evidence, func(), error) {
+	if mc.Source == "" {
+		return nil, nil, errors.New("missing mongo source")
+	}
+	source := mc.Source
+	if !strings.Contains(source, "://") {
+		source = "mongodb://" + source
+	}
+	client, err := mongo.Connect(options.Client().ApplyURI(source).SetRetryWrites(false).SetServerSelectionTimeout(4 * time.Second))
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanup := func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if client.Disconnect(closeCtx) != nil {
+			fmt.Fprintln(os.Stderr, "mongo disconnect failed")
+		}
+	}
+	return settlement.NewEvidence(client.Database(mc.Database)), cleanup, nil
+}
+
 func execute(ctx context.Context, db *pg.DB, bc *conf.Bootstrap, dir, op string, cmd any) (any, error) {
+	if err := ensureSettleAllowed(); err != nil {
+		return nil, err
+	}
 	label := bc.GetLabel()
 	mc := bc.GetData().GetMongo()
 	scope, err := settlement.DeliveryScope(label.GetProfile(), label.GetColor(), mc.GetDatabase())
@@ -216,25 +251,12 @@ func execute(ctx context.Context, db *pg.DB, bc *conf.Bootstrap, dir, op string,
 	}
 	var evidence *settlement.Evidence
 	if op == "cancel" || op == "register" || op == "settle" || op == "recover" || op == "worker" {
-		if mc.Source == "" {
-			return nil, errors.New("missing mongo source")
-		}
-		source := mc.Source
-		if !strings.Contains(source, "://") {
-			source = "mongodb://" + source
-		}
-		client, err := mongo.Connect(options.Client().ApplyURI(source).SetRetryWrites(false).SetServerSelectionTimeout(4 * time.Second))
+		var closeEvidence func()
+		evidence, closeEvidence, err = openSettlementEvidence(mc)
 		if err != nil {
 			return nil, err
 		}
-		defer func() {
-			closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			if client.Disconnect(closeCtx) != nil {
-				fmt.Fprintln(os.Stderr, "mongo disconnect failed")
-			}
-		}()
-		evidence = settlement.NewEvidence(client.Database(mc.Database))
+		defer closeEvidence()
 	}
 	svc, err := settlement.Open(ctx, db, scope, evidence)
 	if err != nil {
@@ -287,6 +309,9 @@ func work(ctx context.Context, svc *settlement.Service) error {
 }
 
 func validateSettleBootstrap(bc *conf.Bootstrap, op string) error {
+	if err := ensureSettleAllowed(); err != nil {
+		return err
+	}
 	confDB := bc.GetData().GetPostgresql()
 	if confDB.GetDatabase() == "" || confDB.GetSource() == "" {
 		return errors.New("missing database")

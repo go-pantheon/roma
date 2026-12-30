@@ -267,6 +267,7 @@ time.sleep(30)
                 ("--inventory",),
                 ("--broadcast",),
                 ("--sid",),
+                ("--multi-sid",),
                 ("--service", "service.json"),
                 ("--inspect", "service.json"),
                 ("extra",),
@@ -436,7 +437,7 @@ time.sleep(30)
                 ("--idle",),
                 ("--player",),
                 ("--broadcast",),
-                ("--sid",),
+                ("--multi-sid",),
                 ("--service", "service.json"),
                 ("--inspect", "service.json"),
                 ("extra",),
@@ -544,7 +545,7 @@ sys.stdout.flush()
                 ("--admin",),
                 ("--inventory",),
                 ("--broadcast",),
-                ("--sid",),
+                ("--multi-sid",),
                 ("--service", "service.json"),
                 ("--inspect", "service.json"),
                 ("extra",),
@@ -1032,6 +1033,7 @@ class RunSidOrchestrationTests(unittest.TestCase):
                 ("--guild",),
                 ("--guild-health",),
                 ("--mercury",),
+                ("--multi-sid",),
                 ("--service", "service.json"),
                 ("--inspect", "service.json"),
                 ("extra",),
@@ -1267,6 +1269,470 @@ class RunSidOrchestrationTests(unittest.TestCase):
                     ):
                         self.assertNotIn(forbidden, res.stdout)
                         self.assertNotIn(forbidden, res.stderr)
+
+
+class RunMultiSidOrchestrationTests(unittest.TestCase):
+    LOGIN_TOKEN_1 = "MULTI-SID-LOGIN-1-SECRET"
+    REISSUED_TOKEN_1 = "MULTI-SID-REISSUED-1-SECRET"
+    LOGIN_TOKEN_7 = "MULTI-SID-LOGIN-7-SECRET"
+    REISSUED_TOKEN_7 = "MULTI-SID-REISSUED-7-SECRET"
+
+    def _default_player_body(
+        self,
+        *,
+        trace_file=None,
+        pid_dir=None,
+        sid1_ready="READY 127.0.0.1:44401 boot-msid-1\n",
+        sid7_ready="READY 127.0.0.1:44407 boot-msid-7\n",
+        sid1_final="SID 1 saved NovaOne\nMULTI_SID_SAVED 1\n",
+        sid7_final="SID 7 saved NovaSeven zero extra activation\nMULTI_SID_SAVED 7\n",
+        sid1_exit=0,
+        sid7_exit=0,
+        sid1_stderr="",
+        sid7_stderr="",
+    ):
+        if trace_file is not None:
+            trace_stmt = (
+                f"trace = pathlib.Path({str(trace_file)!r})\n"
+                "def log(msg):\n"
+                "    with trace.open('a', encoding='utf-8') as f:\n"
+                "        f.write(msg + '\\n')\n"
+            )
+        else:
+            trace_stmt = "def log(msg):\n    pass\n"
+        pid_stmt = ""
+        if pid_dir is not None:
+            pid_stmt = (
+                f"pathlib.Path({str(pid_dir)!r}, f'player-{{sid}}.pid').write_text(str(os.getpid()), encoding='utf-8')\n"
+            )
+        return (
+            "import os, pathlib, sys\n"
+            "assert sys.argv[1:] == ['--multi-sid'], sys.argv\n"
+            "assert os.environ.get('PANTHEON_MULTI_SID') == '1', os.environ.get('PANTHEON_MULTI_SID')\n"
+            "assert 'PANTHEON_PROFILE_TARGETS' not in os.environ, os.environ.get('PANTHEON_PROFILE_TARGETS')\n"
+            "sid = os.environ.get('PANTHEON_SID')\n"
+            "assert sid in ('1', '7'), repr(sid)\n"
+            + trace_stmt
+            + pid_stmt
+            + "if sid == '1':\n"
+            + "    assert 'PANTHEON_PROFILE_SOURCES' not in os.environ, os.environ.get('PANTHEON_PROFILE_SOURCES')\n"
+            + "    log('player1:ready')\n"
+            + f"    sys.stdout.write({sid1_ready!r})\n"
+            + "    sys.stdout.flush()\n"
+            + "    line = sys.stdin.readline()\n"
+            + "    assert line == 'STOP\\n', repr(line)\n"
+            + "    log('player1:stop')\n"
+            + f"    if {sid1_stderr!r}:\n"
+            + f"        sys.stderr.write({sid1_stderr!r})\n"
+            + f"    sys.stdout.write({sid1_final!r})\n"
+            + "    sys.stdout.flush()\n"
+            + f"    sys.exit({sid1_exit})\n"
+            + "else:\n"
+            + "    assert os.environ.get('PANTHEON_PROFILE_SOURCES') == '1', os.environ.get('PANTHEON_PROFILE_SOURCES')\n"
+            + "    log('player7:ready')\n"
+            + f"    sys.stdout.write({sid7_ready!r})\n"
+            + "    sys.stdout.flush()\n"
+            + "    line = sys.stdin.readline()\n"
+            + "    assert line == 'STOP\\n', repr(line)\n"
+            + "    log('player7:stop')\n"
+            + f"    if {sid7_stderr!r}:\n"
+            + f"        sys.stderr.write({sid7_stderr!r})\n"
+            + f"    sys.stdout.write({sid7_final!r})\n"
+            + "    sys.stdout.flush()\n"
+            + f"    sys.exit({sid7_exit})\n"
+        )
+
+    def _default_account_payload(self):
+        return (
+            '{"uid":1114368,"color":"blue","sid":1,'
+            f'"login_token":"{self.LOGIN_TOKEN_1}","reissued_token":"{self.REISSUED_TOKEN_1}"'
+            '}\n'
+            '{"uid":1114368,"color":"blue","sid":7,'
+            f'"login_token":"{self.LOGIN_TOKEN_7}","reissued_token":"{self.REISSUED_TOKEN_7}"'
+            '}\n'
+        )
+
+    def _default_account_body(self, trace_file=None, key_out_file=None, json_payload=None, stderr="", exit_code=0):
+        if json_payload is None:
+            json_payload = self._default_account_payload()
+        trace_stmt = (
+            f"with pathlib.Path({str(trace_file)!r}).open('a', encoding='utf-8') as f:\n    f.write('lares:ok\\n')\n"
+            if trace_file is not None else ""
+        )
+        key_stmt = (
+            f"pathlib.Path({str(key_out_file)!r}).write_text(key, encoding='utf-8')\n"
+            if key_out_file is not None else ""
+        )
+        return (
+            "import os, pathlib, re, sys\n"
+            "assert sys.argv[1:] == ['--multi-sid'], sys.argv\n"
+            "for forbidden_env in ('PANTHEON_SID', 'PANTHEON_MULTI_SID', 'PANTHEON_PROFILE_SOURCES', 'PANTHEON_PROFILE_TARGETS'):\n"
+            "    assert forbidden_env not in os.environ, (forbidden_env, os.environ.get(forbidden_env))\n"
+            "raw = sys.stdin.buffer.read()\n"
+            "assert raw.endswith(b'\\n') and raw.count(b'\\n') == 1 and b'\\r' not in raw, repr(raw)\n"
+            "key = raw[:-1].decode('ascii')\n"
+            "assert re.fullmatch(r'[0-9a-f]{32}', key), repr(key)\n"
+            "for v in os.environ.values():\n"
+            "    assert key not in v\n"
+            + key_stmt
+            + trace_stmt
+            + f"if {stderr!r}:\n"
+            + f"    sys.stderr.write({stderr!r})\n"
+            + f"sys.stdout.buffer.write({json_payload.encode('utf-8')!r})\n"
+            + "sys.stdout.buffer.flush()\n"
+            + f"sys.exit({exit_code})\n"
+        )
+
+    def _default_janus_body(
+        self,
+        trace_file=None,
+        expected_key_file=None,
+        expected_json_lines=None,
+        stdout_bytes=b"SID 1 NovaOne & SID 7 NovaSeven dual-online + 1->7 read + 7->1 reject verified\nMULTI_SID_OK 1 7\n",
+        stderr="",
+        exit_code=0,
+    ):
+        trace_stmt = (
+            f"with pathlib.Path({str(trace_file)!r}).open('a', encoding='utf-8') as f:\n    f.write('janus:ok\\n')\n"
+            if trace_file is not None else ""
+        )
+        key_check = ""
+        if expected_key_file is not None:
+            key_check = (
+                f"want_key = pathlib.Path({str(expected_key_file)!r}).read_text(encoding='utf-8')\n"
+                "assert lines[0] == want_key, (lines[0], want_key)\n"
+            )
+        json_check = ""
+        if expected_json_lines is not None:
+            json_check = (
+                f"assert lines[1] == {expected_json_lines[0]!r}, repr(lines[1])\n"
+                f"assert lines[2] == {expected_json_lines[1]!r}, repr(lines[2])\n"
+            )
+        return (
+            "import os, pathlib, re, sys\n"
+            "assert sys.argv[1:] == [\n"
+            "    '--multi-sid', '--addr', '127.0.0.1:44401', '--boot', 'boot-msid-1',\n"
+            "    '--peer-addr', '127.0.0.1:44407', '--peer-boot', 'boot-msid-7',\n"
+            "], sys.argv\n"
+            "assert os.environ.get('PANTHEON_MULTI_SID') == '1', os.environ.get('PANTHEON_MULTI_SID')\n"
+            "for forbidden_env in ('PANTHEON_SID', 'PANTHEON_PROFILE_SOURCES', 'PANTHEON_PROFILE_TARGETS'):\n"
+            "    assert forbidden_env not in os.environ, (forbidden_env, os.environ.get(forbidden_env))\n"
+            "raw = sys.stdin.buffer.read()\n"
+            "assert raw.endswith(b'\\n') and b'\\r' not in raw, repr(raw)\n"
+            "lines = raw[:-1].decode('utf-8').split('\\n')\n"
+            "assert len(lines) == 3, repr(lines)\n"
+            "assert re.fullmatch(r'[0-9a-f]{32}', lines[0]), repr(lines[0])\n"
+            "for v in os.environ.values():\n"
+            "    assert lines[0] not in v\n"
+            "    assert lines[1] not in v\n"
+            "    assert lines[2] not in v\n"
+            + key_check
+            + json_check
+            + trace_stmt
+            + f"if {stderr!r}:\n"
+            + f"    sys.stderr.write({stderr!r})\n"
+            + f"sys.stdout.buffer.write({stdout_bytes!r})\n"
+            + "sys.stdout.buffer.flush()\n"
+            + f"sys.exit({exit_code})\n"
+        )
+
+    def _make_package(self, tmp, player_body, account_body, janus_body):
+        pkg = Path(tmp)
+        shutil.copy(ROOMDEMO_DIR / "run.py", pkg / "run.py")
+        _write_executable(pkg / "roma-player", f"#!{sys.executable}\n{player_body}")
+        _write_executable(pkg / "lares-account", f"#!{sys.executable}\n{account_body}")
+        _write_executable(pkg / "janus-room", f"#!{sys.executable}\n{janus_body}")
+        return pkg
+
+    def _run_cli(self, pkg, *extra_args, timeout=15):
+        return check.run_subprocess(
+            [sys.executable, "-I", str(pkg / "run.py"), *extra_args],
+            cwd=str(pkg),
+            env={
+                "HOME": str(pkg),
+                "PATH": "",
+                "PANTHEON_SID": "invalid-parent",
+                "PANTHEON_MULTI_SID": "0",
+                "PANTHEON_PROFILE_SOURCES": "99",
+                "PANTHEON_PROFILE_TARGETS": "99",
+            },
+            timeout=timeout,
+        )
+
+    def test_happy_path_cleans_env_pipes_key_and_two_verbatim_json_lines_and_stops_in_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace.log"
+            key_file = Path(tmp) / "key.txt"
+            verbatim_1 = (
+                '{"sid": 1, "uid": 1114368, "color": "blue", '
+                f'"reissued_token": "{self.REISSUED_TOKEN_1}", "login_token": "{self.LOGIN_TOKEN_1}"'
+                '}'
+            )
+            verbatim_7 = (
+                '{"color": "blue", "sid": 7, "uid": 1114368, '
+                f'"login_token": "{self.LOGIN_TOKEN_7}", "reissued_token": "{self.REISSUED_TOKEN_7}"'
+                '}'
+            )
+            pkg_dir = Path(tmp) / "pkg"
+            pkg_dir.mkdir()
+            pkg = self._make_package(
+                pkg_dir,
+                self._default_player_body(trace_file=trace),
+                self._default_account_body(
+                    trace_file=trace,
+                    key_out_file=key_file,
+                    json_payload=f"{verbatim_1}\n{verbatim_7}\n",
+                ),
+                self._default_janus_body(
+                    trace_file=trace,
+                    expected_key_file=key_file,
+                    expected_json_lines=(verbatim_1, verbatim_7),
+                ),
+            )
+            before_files = set(os.listdir(pkg))
+            res = self._run_cli(pkg, "--multi-sid")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stderr, "")
+            check.verify_multi_sid_demo_output(res.stdout, res.stderr, res.returncode)
+            self.assertIn("SID 1 NovaOne & SID 7 NovaSeven dual-online", res.stdout)
+            key = key_file.read_text(encoding="utf-8")
+            for secret in (
+                key,
+                self.LOGIN_TOKEN_1,
+                self.REISSUED_TOKEN_1,
+                self.LOGIN_TOKEN_7,
+                self.REISSUED_TOKEN_7,
+                verbatim_1,
+                verbatim_7,
+            ):
+                self.assertNotIn(secret, res.stdout)
+                self.assertNotIn(secret, res.stderr)
+            self.assertEqual(set(os.listdir(pkg)), before_files)
+            events = trace.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(set(events[:2]), {"player1:ready", "player7:ready"})
+            self.assertEqual(events[2:], ["lares:ok", "janus:ok", "player1:stop", "player7:stop"])
+
+    def test_rejects_bad_lares_multi_sid_outputs_without_invoking_janus_or_leaking_secrets(self):
+        line1 = '{"uid":1114368,"color":"blue","sid":1,"login_token":"t1a","reissued_token":"t1b"}'
+        line7 = '{"uid":1114368,"color":"blue","sid":7,"login_token":"t7a","reissued_token":"t7b"}'
+        bad_payloads = (
+            ("empty", "", 0),
+            ("nonzero", f"{line1}\n{line7}\n", 1),
+            ("crlf", f"{line1}\r\n{line7}\r\n", 0),
+            ("single_line", f"{line1}\n", 0),
+            ("three_lines", f"{line1}\n{line7}\nextra\n", 0),
+            ("reversed_sid_order", f"{line7}\n{line1}\n", 0),
+            ("duplicate_sid1", f"{line1}\n{line1}\n", 0),
+            ("duplicate_sid7", f"{line7}\n{line7}\n", 0),
+            ("malformed_json_line2", f"{line1}\n" + '{"uid":1114368\n', 0),
+            ("duplicate_key", '{"uid":1114368,"uid":1114368,"color":"blue","sid":1,"login_token":"a","reissued_token":"b"}\n' + f"{line7}\n", 0),
+            ("extra_key", f"{line1}\n" + '{"uid":1114368,"color":"blue","sid":7,"login_token":"a","reissued_token":"b","x":1}\n', 0),
+            ("wrong_uid_line2", f"{line1}\n" + '{"uid":17,"color":"blue","sid":7,"login_token":"a","reissued_token":"b"}\n', 0),
+            ("bool_uid", '{"uid":true,"color":"blue","sid":1,"login_token":"a","reissued_token":"b"}\n' + f"{line7}\n", 0),
+            ("wrong_color_line1", '{"uid":1114368,"color":"red","sid":1,"login_token":"a","reissued_token":"b"}\n' + f"{line7}\n", 0),
+            ("bool_sid", f"{line1}\n" + '{"uid":1114368,"color":"blue","sid":true,"login_token":"a","reissued_token":"b"}\n', 0),
+            ("empty_login_token", '{"uid":1114368,"color":"blue","sid":1,"login_token":"  ","reissued_token":"b"}\n' + f"{line7}\n", 0),
+            ("newline_token", f"{line1}\n" + '{"uid":1114368,"color":"blue","sid":7,"login_token":"a","reissued_token":"x\\ny"}\n', 0),
+        )
+        for name, payload, code in bad_payloads:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                janus_called = Path(tmp) / "janus.called"
+                pkg = self._make_package(
+                    tmp,
+                    self._default_player_body(),
+                    self._default_account_body(json_payload=payload, exit_code=code),
+                    f"import pathlib\npathlib.Path({str(janus_called)!r}).write_text('yes', encoding='utf-8')\n",
+                )
+                res = self._run_cli(pkg, "--multi-sid")
+                self.assertNotEqual(res.returncode, 0, name)
+                self.assertNotIn("MULTI_SID_OK", res.stdout, name)
+                self.assertNotIn("login_token", res.stdout, name)
+                self.assertNotIn("login_token", res.stderr, name)
+                self.assertFalse(janus_called.exists(), name)
+
+    def test_detects_and_scrubs_secret_leaks_from_children(self):
+        cases = (
+            ("lares_stderr_leaks_key", "lares_key"),
+            ("lares_stderr_leaks_token7", "lares_tok7"),
+            ("janus_stdout_leaks_token7", "janus_out"),
+            ("janus_stderr_leaks_key", "janus_err"),
+            ("player7_stdout_leaks_token1", "player7_out"),
+        )
+        for name, mode in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                key_file = Path(tmp) / "key.txt"
+                ply = self._default_player_body()
+                acc = self._default_account_body(key_out_file=key_file)
+                jan = self._default_janus_body()
+                if mode == "lares_key":
+                    acc = acc.replace("sys.exit(0)", "sys.stderr.write('leak ' + key + '\\n')\nsys.exit(0)")
+                elif mode == "lares_tok7":
+                    acc = self._default_account_body(key_out_file=key_file, stderr=f"leak {self.LOGIN_TOKEN_7}\n")
+                elif mode == "janus_out":
+                    jan = self._default_janus_body(
+                        stdout_bytes=f"echo {self.REISSUED_TOKEN_7}\nMULTI_SID_OK 1 7\n".encode("utf-8"),
+                    )
+                elif mode == "janus_err":
+                    jan = jan.replace("sys.exit(0)", "sys.stderr.write('key=' + lines[0] + '\\n')\nsys.exit(0)")
+                else:
+                    ply = self._default_player_body(
+                        sid7_final=f"leak {self.LOGIN_TOKEN_1}\nMULTI_SID_SAVED 7\n",
+                    )
+                pkg = self._make_package(tmp, ply, acc, jan)
+                res = self._run_cli(pkg, "--multi-sid", "--verbose")
+                self.assertNotEqual(res.returncode, 0, name)
+                self.assertNotIn("MULTI_SID_OK", res.stdout, name)
+                key = key_file.read_text(encoding="utf-8")
+                for secret in (
+                    key,
+                    self.LOGIN_TOKEN_1,
+                    self.REISSUED_TOKEN_1,
+                    self.LOGIN_TOKEN_7,
+                    self.REISSUED_TOKEN_7,
+                ):
+                    self.assertNotIn(secret, res.stdout, name)
+                    self.assertNotIn(secret, res.stderr, name)
+
+    def test_rejects_bad_janus_and_player_results(self):
+        janus_cases = (
+            ("janus_nonzero", b"MULTI_SID_OK 1 7\n", "", 1),
+            ("janus_panic", b"MULTI_SID_OK 1 7\n", "panic: boom\n", 0),
+            ("janus_reversed_sids", b"MULTI_SID_OK 7 1\n", "", 0),
+            ("janus_old_sid_marker", b"SID_OK 7\n", "", 0),
+            ("janus_missing_marker", b"done\n", "", 0),
+            ("janus_duplicate_marker", b"MULTI_SID_OK 1 7\nMULTI_SID_OK 1 7\n", "", 0),
+            ("janus_suffixed_marker", b"MULTI_SID_OK 1 7 extra\n", "", 0),
+            ("janus_crlf", b"MULTI_SID_OK 1 7\r\n", "", 0),
+        )
+        for name, out_bytes, err_text, code in janus_cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                pkg = self._make_package(
+                    tmp,
+                    self._default_player_body(),
+                    self._default_account_body(),
+                    self._default_janus_body(stdout_bytes=out_bytes, stderr=err_text, exit_code=code),
+                )
+                res = self._run_cli(pkg, "--multi-sid")
+                self.assertNotEqual(res.returncode, 0, name)
+                self.assertNotIn("MULTI_SID_OK", res.stdout, name)
+
+        player_cases = (
+            ("non_loopback_sid1", {"sid1_ready": "READY 192.0.2.9:9100 b\n"}),
+            ("duplicate_addr", {"sid7_ready": "READY 127.0.0.1:44401 boot-msid-7\n"}),
+            ("sid1_wrong_marker", {"sid1_final": "MULTI_SID_SAVED 7\n"}),
+            ("sid1_old_marker", {"sid1_final": "SID_SAVED 1\n"}),
+            ("sid1_extra_line", {"sid1_final": "MULTI_SID_SAVED 1\nextra\n"}),
+            ("sid1_nonzero", {"sid1_exit": 1}),
+            ("sid1_panic", {"sid1_stderr": "panic: p1\n"}),
+            ("sid7_wrong_marker", {"sid7_final": "MULTI_SID_SAVED 1\n"}),
+            ("sid7_nonzero", {"sid7_exit": 1}),
+            ("sid7_panic", {"sid7_stderr": "panic: p7\n"}),
+        )
+        for name, kwargs in player_cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                pkg = self._make_package(
+                    tmp,
+                    self._default_player_body(**kwargs),
+                    self._default_account_body(),
+                    self._default_janus_body(),
+                )
+                res = self._run_cli(pkg, "--multi-sid")
+                self.assertNotEqual(res.returncode, 0, name)
+                self.assertNotIn("MULTI_SID_OK", res.stdout, name)
+
+    def test_timeout_cleans_up_both_players_and_missing_or_conflicting_args_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_dir = Path(tmp) / "pids"
+            pid_dir.mkdir()
+            hanging_janus = "import time\ntime.sleep(30)\n"
+            pkg = self._make_package(
+                tmp,
+                self._default_player_body(pid_dir=pid_dir),
+                self._default_account_body(),
+                hanging_janus,
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf), self.assertRaises(TimeoutError):
+                run.run_multi_sid(
+                    False,
+                    root=pkg,
+                    ready_timeout=5,
+                    account_timeout=5,
+                    janus_timeout=0.3,
+                    shutdown_timeout=2,
+                )
+            self.assertNotIn("MULTI_SID_OK", buf.getvalue())
+            for name in ("player-1.pid", "player-7.pid"):
+                pid_file = pid_dir / name
+                self.assertTrue(pid_file.exists(), name)
+                pid = int(pid_file.read_text(encoding="utf-8"))
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            shutil.copy(ROOMDEMO_DIR / "run.py", pkg / "run.py")
+            res = self._run_cli(pkg, "--multi-sid")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertNotIn("MULTI_SID_OK", res.stdout)
+
+            for conflict in (
+                ("--room", "72"),
+                ("--idle",),
+                ("--player",),
+                ("--player-idle",),
+                ("--unlock",),
+                ("--admin",),
+                ("--inventory",),
+                ("--broadcast",),
+                ("--guild",),
+                ("--guild-health",),
+                ("--mercury",),
+                ("--sid",),
+                ("--service", "service.json"),
+                ("--inspect", "service.json"),
+                ("extra",),
+            ):
+                with self.subTest(conflict=conflict):
+                    bad = self._run_cli(pkg, "--multi-sid", *conflict)
+                    self.assertEqual(bad.returncode, 2)
+                    self.assertEqual(bad.stdout, "")
+
+    def test_verbose_emits_stage_lines_only_and_never_echoes_raw_child_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg_dir = Path(tmp) / "pkg"
+            pkg_dir.mkdir()
+            pkg = self._make_package(
+                pkg_dir,
+                self._default_player_body(
+                    sid1_stderr="RAW-MSID-P1-SECRET\n",
+                    sid7_stderr="RAW-MSID-P7-SECRET\n",
+                ),
+                self._default_account_body(stderr="RAW-MSID-ACC-SECRET\n"),
+                self._default_janus_body(stderr="RAW-MSID-JANUS-SECRET\n"),
+            )
+            res = self._run_cli(pkg, "--multi-sid", "--verbose")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            check.verify_multi_sid_demo_output(res.stdout, res.stderr, res.returncode)
+            self.assertEqual(
+                res.stderr.splitlines(),
+                [
+                    "multi-sid stage=player1_ready ok",
+                    "multi-sid stage=player7_ready ok",
+                    "multi-sid stage=account_issue ok",
+                    "multi-sid stage=janus_multi_sid ok",
+                    "multi-sid stage=player1_stop ok",
+                    "multi-sid stage=player7_stop ok",
+                ],
+            )
+            for raw_marker in (
+                "RAW-MSID-P1-SECRET",
+                "RAW-MSID-P7-SECRET",
+                "RAW-MSID-ACC-SECRET",
+                "RAW-MSID-JANUS-SECRET",
+            ):
+                self.assertNotIn(raw_marker, res.stdout)
+                self.assertNotIn(raw_marker, res.stderr)
 
 
 if __name__ == "__main__":

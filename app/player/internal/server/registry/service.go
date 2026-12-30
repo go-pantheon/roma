@@ -13,10 +13,12 @@ type ServiceRegistrars struct {
 func NewServiceRegistrars(
 	_ *ServicelessUseCase,
 	infra *intra.IntraRegistrar,
+	crossProfile *intra.CrossServerProfileRegistrar,
 ) *ServiceRegistrars {
 	return &ServiceRegistrars{
 		Rgs: []Registrar{
 			infra,
+			crossProfile,
 		},
 	}
 }

@@ -34,6 +34,8 @@ const (
 	UserSeq_UpdateName UserSeq = 3
 	// Set gender
 	UserSeq_SetGender UserSeq = 4
+	// Read self profile on a configured target server
+	UserSeq_CrossServerProfile UserSeq = 5
 )
 
 // Enum value maps for UserSeq.
@@ -44,13 +46,15 @@ var (
 		2: "PushSyncUser",
 		3: "UpdateName",
 		4: "SetGender",
+		5: "CrossServerProfile",
 	}
 	UserSeq_value = map[string]int32{
-		"UserUnspecified": 0,
-		"Login":           1,
-		"PushSyncUser":    2,
-		"UpdateName":      3,
-		"SetGender":       4,
+		"UserUnspecified":    0,
+		"Login":              1,
+		"PushSyncUser":       2,
+		"UpdateName":         3,
+		"SetGender":          4,
+		"CrossServerProfile": 5,
 	}
 )
 
@@ -85,14 +89,15 @@ var File_sequence_user_proto protoreflect.FileDescriptor
 
 const file_sequence_user_proto_rawDesc = "" +
 	"\n" +
-	"\x13sequence/user.proto\x12\bsequence*Z\n" +
+	"\x13sequence/user.proto\x12\bsequence*r\n" +
 	"\aUserSeq\x12\x13\n" +
 	"\x0fUserUnspecified\x10\x00\x12\t\n" +
 	"\x05Login\x10\x01\x12\x10\n" +
 	"\fPushSyncUser\x10\x02\x12\x0e\n" +
 	"\n" +
 	"UpdateName\x10\x03\x12\r\n" +
-	"\tSetGender\x10\x04B\x1cZ\x1aapi/client/sequence;cliseqb\x06proto3"
+	"\tSetGender\x10\x04\x12\x16\n" +
+	"\x12CrossServerProfile\x10\x05B\x1cZ\x1aapi/client/sequence;cliseqb\x06proto3"
 
 var (
 	file_sequence_user_proto_rawDescOnce sync.Once

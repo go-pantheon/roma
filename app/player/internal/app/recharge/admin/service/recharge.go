@@ -12,6 +12,9 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/app/recharge/pkg"
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
 	adminv1 "github.com/go-pantheon/roma/gen/api/server/player/admin/recharge/v1"
+	"github.com/go-pantheon/roma/pkg/startup"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type RechargeAdmin struct {
@@ -28,7 +31,21 @@ func NewRechargeAdmin(logger *slog.Logger, uc *biz.RechargeUseCase) adminv1.Rech
 	}
 }
 
+func rejectMultiSIDOrderAdmin() error {
+	multiSID, err := startup.MultiSIDEnabled()
+	if err != nil {
+		return status.Error(codes.FailedPrecondition, "invalid multi-SID configuration")
+	}
+	if multiSID {
+		return status.Error(codes.FailedPrecondition, "legacy recharge orders are disabled in multi-SID mode")
+	}
+	return nil
+}
+
 func (s *RechargeAdmin) GetOrderList(ctx context.Context, req *adminv1.GetOrderListRequest) (*adminv1.GetOrderListResponse, error) {
+	if err := rejectMultiSIDOrderAdmin(); err != nil {
+		return nil, err
+	}
 	cond, start, limit, err := buildGetOrderListCond(req)
 	if err != nil {
 		return nil, err
@@ -86,6 +103,9 @@ func buildGetOrderListCond(req *adminv1.GetOrderListRequest) (cond *dbv1.OrderPr
 }
 
 func (s *RechargeAdmin) GetOrderById(ctx context.Context, req *adminv1.GetOrderByIdRequest) (*adminv1.GetOrderByIdResponse, error) {
+	if err := rejectMultiSIDOrderAdmin(); err != nil {
+		return nil, err
+	}
 	if req.TransId == "" {
 		return nil, xerrors.APIParamInvalid("transId is empty")
 	}
@@ -116,6 +136,9 @@ func (s *RechargeAdmin) GetOrderById(ctx context.Context, req *adminv1.GetOrderB
 }
 
 func (s *RechargeAdmin) UpdateOrderAckStateById(ctx context.Context, req *adminv1.UpdateOrderAckStateByIdRequest) (*adminv1.UpdateOrderAckStateByIdResponse, error) {
+	if err := rejectMultiSIDOrderAdmin(); err != nil {
+		return nil, err
+	}
 	if req.TransId == "" {
 		return nil, xerrors.APIParamInvalid("transId is empty")
 	}

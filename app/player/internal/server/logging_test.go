@@ -24,11 +24,16 @@ import (
 	storagereg "github.com/go-pantheon/roma/app/player/internal/app/storage/admin/registry"
 	storagesvc "github.com/go-pantheon/roma/app/player/internal/app/storage/admin/service"
 	"github.com/go-pantheon/roma/app/player/internal/conf"
+	"github.com/go-pantheon/roma/app/player/internal/crossprofile"
 	"github.com/go-pantheon/roma/app/player/internal/intra/filter"
+	intrareg "github.com/go-pantheon/roma/app/player/internal/intra/registry"
+	intrasvc "github.com/go-pantheon/roma/app/player/internal/intra/service"
 	"github.com/go-pantheon/roma/app/player/internal/server/registry"
 	gamedatav1 "github.com/go-pantheon/roma/gen/api/server/player/admin/gamedata/v1"
 	storagev1 "github.com/go-pantheon/roma/gen/api/server/player/admin/storage/v1"
+	intrav1 "github.com/go-pantheon/roma/gen/api/server/player/intra/v1"
 	"github.com/go-pantheon/roma/pkg/admission"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -288,4 +293,117 @@ func TestPlayerServerSanitizedRequestAndRecoveryLogs(t *testing.T) {
 	assertSummaryRecord(t, grpcRecs[2], "ERROR", "server request", "grpc", gamedatav1.GamedataAdmin_GetItemList_FullMethodName, 500)
 	assertSummaryRecord(t, grpcRecs[3], "ERROR", "panic recovered", "grpc", gamedatav1.GamedataAdmin_GetItemList_FullMethodName, 500)
 	assertSummaryRecord(t, grpcRecs[4], "INFO", "server request", "grpc", gamedatav1.GamedataAdmin_GetItemList_FullMethodName, 200)
+}
+
+type logTestProfileReader struct {
+	mu       sync.Mutex
+	name     string
+	err      error
+	panicVal string
+}
+
+func (r *logTestProfileReader) set(name string, err error, panicVal string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.name, r.err, r.panicVal = name, err, panicVal
+}
+
+func (r *logTestProfileReader) ReadCommittedName(context.Context, int64) (string, error) {
+	r.mu.Lock()
+	name, err, panicVal := r.name, r.err, r.panicVal
+	r.mu.Unlock()
+	if panicVal != "" {
+		panic(panicVal)
+	}
+	return name, err
+}
+
+func TestPlayerCrossServerProfileSanitizedLogs(t *testing.T) {
+	t.Parallel()
+
+	const (
+		uidStr      = "912345678"
+		nickMarker  = "SECRET-CROSS-NICKNAME"
+		refMarker   = "SECRET-GATE-REFERER"
+		errMarker   = "CROSS-PROFILE-DB-SECRET"
+		panicMarker = "CROSS-PROFILE-PANIC-SECRET"
+	)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	reader := &logTestProfileReader{}
+	sources, err := crossprofile.NewProfileSources(startup.ServerID(7), true, []int64{1})
+	require.NoError(t, err)
+	profileSvc, err := intrasvc.NewCrossServerProfileService(reader, sources)
+	require.NoError(t, err)
+
+	gate := admission.New(testNode{})
+	gate.Refresh(ctx, func(context.Context) error { return nil })
+
+	var grpcBuf syncBuffer
+	grpcLogger := slog.New(slog.NewJSONHandler(&grpcBuf, nil))
+	gs := NewGRPCServer(
+		&conf.Server{Grpc: &conf.Server_GRPC{}},
+		grpcLogger,
+		filter.NewGrpcFilter(nil),
+		&registry.ServiceRegistrars{Rgs: []registry.Registrar{intrareg.NewCrossServerProfileRegistrar(profileSvc)}},
+		&registry.AdminRegistrars{},
+		testNode{},
+		gate,
+	)
+	lis := bufconn.Listen(1 << 20)
+	done := make(chan error, 1)
+	go func() { done <- gs.Serve(lis) }()
+	defer func() {
+		require.NoError(t, gs.Stop(ctx))
+		require.NoError(t, <-done)
+	}()
+
+	cc, err := grpc.NewClient(
+		"passthrough:///player-cross-log-test",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(c context.Context, _ string) (net.Conn, error) {
+			return lis.DialContext(c)
+		}),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	client := intrav1.NewCrossServerProfileServiceClient(cc)
+	gateCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs(
+		xcontext.CtxStatus, "1",
+		xcontext.CtxUID, uidStr,
+		xcontext.CtxOID, uidStr,
+		xcontext.CtxSID, "1",
+		xcontext.CtxColor, "local",
+		xcontext.CtxReferer, refMarker,
+	))
+
+	// 1. Success.
+	reader.set(nickMarker, nil, "")
+	resp, err := client.ReadCrossServerSelfProfile(gateCtx, &intrav1.ReadCrossServerSelfProfileRequest{TargetSid: 7})
+	require.NoError(t, err)
+	require.Equal(t, nickMarker, resp.GetName())
+
+	// 2. DB error -> Unavailable, zero secret leak.
+	reader.set("", errors.New(errMarker), "")
+	_, err = client.ReadCrossServerSelfProfile(gateCtx, &intrav1.ReadCrossServerSelfProfileRequest{TargetSid: 7})
+	require.Equal(t, codes.Unavailable, status.Code(err))
+
+	// 3. Panic recovery -> Internal, zero secret leak.
+	reader.set("", nil, panicMarker)
+	_, err = client.ReadCrossServerSelfProfile(gateCtx, &intrav1.ReadCrossServerSelfProfileRequest{TargetSid: 7})
+	require.Equal(t, codes.Internal, status.Code(err))
+
+	rawLogs := grpcBuf.String()
+	for _, forbidden := range []string{uidStr, nickMarker, refMarker, errMarker, panicMarker, "goroutine ", "logging_test.go"} {
+		require.NotContains(t, rawLogs, forbidden)
+	}
+	recs := parseJSONLogs(t, rawLogs)
+	require.Len(t, recs, 3)
+	op := intrav1.CrossServerProfileService_ReadCrossServerSelfProfile_FullMethodName
+	assertSummaryRecord(t, recs[0], "INFO", "server request", "grpc", op, 200)
+	assertSummaryRecord(t, recs[1], "ERROR", "server request", "grpc", op, 503)
+	assertSummaryRecord(t, recs[2], "ERROR", "panic recovered", "grpc", op, 500)
 }

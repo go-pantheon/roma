@@ -21,7 +21,21 @@ func UserIndexes() []mongo.IndexModel {
 // Init preflights the target before prepare executes the pending SQL DDL.
 // MongoDB DDL can survive a failure. Nothing here retries or removes it.
 func Init(ctx context.Context, source, database string, prepare func() error) (Identity, error) {
-	db, err := open(ctx, source, database, Initializer)
+	target, err := TargetFromEnv()
+	if err != nil {
+		return Identity{}, err
+	}
+	return InitForTarget(ctx, source, database, target, prepare)
+}
+
+// InitForTarget initializes an empty MongoDB database bound to an explicit Target.
+// When prepare is nil, no SQL DDL callback is invoked (used for multi-SID
+// secondary logical servers whose shared PostgreSQL schema is already verified).
+func InitForTarget(ctx context.Context, source, database string, target Target, prepare func() error) (Identity, error) {
+	if target.Database == "" || target.InitUser == "" {
+		return Identity{}, errors.New("invalid MongoDB schema target")
+	}
+	db, err := openTarget(ctx, source, database, target.Database, target.InitUser, true)
 	if err != nil {
 		return Identity{}, err
 	}
@@ -34,8 +48,10 @@ func initialize(ctx context.Context, db *mongo.Database, prepare func() error) (
 	if err != nil || len(names) != 0 {
 		return Identity{}, errors.New("MongoDB initialization requires a verified empty database")
 	}
-	if err := prepare(); err != nil {
-		return Identity{}, err
+	if prepare != nil {
+		if err := prepare(); err != nil {
+			return Identity{}, err
+		}
 	}
 	for _, name := range []string{"user", "spaces"} {
 		if err := db.CreateCollection(ctx, name); err != nil {
@@ -110,6 +126,16 @@ type Identity struct {
 
 func (id Identity) Valid() bool {
 	return id.User != [16]byte{} && id.Spaces != [16]byte{} && id.User != id.Spaces
+}
+
+// FormatEnvLines formats the verified collection UUIDs as deployment env lines
+// for secondary logical-server initialization output.
+func (id Identity) FormatEnvLines() (string, error) {
+	if !id.Valid() {
+		return "", errors.New("invalid MongoDB collection identity")
+	}
+	return "PANTHEON_USER_UUID=" + hex.EncodeToString(id.User[:]) + "\n" +
+		"PANTHEON_SPACES_UUID=" + hex.EncodeToString(id.Spaces[:]) + "\n", nil
 }
 
 // Expected reads the immutable deployment declaration, never the live database.
@@ -201,11 +227,24 @@ func check(ctx context.Context, db *mongo.Database, want Identity) error {
 }
 
 func Verify(ctx context.Context, source, database string) error {
+	target, err := TargetFromEnv()
+	if err != nil {
+		return err
+	}
+	return VerifyForTarget(ctx, source, database, target)
+}
+
+// VerifyForTarget verifies the MongoDB collection identities, indexes, and
+// runtime privileges against an explicit logical-server Target.
+func VerifyForTarget(ctx context.Context, source, database string, target Target) error {
+	if target.Database == "" || target.RuntimeUser == "" {
+		return errors.New("invalid MongoDB schema target")
+	}
 	want, err := Expected()
 	if err != nil {
 		return err
 	}
-	db, err := open(ctx, source, database, Runtime)
+	db, err := openTarget(ctx, source, database, target.Database, target.RuntimeUser, false)
 	if err != nil {
 		return err
 	}

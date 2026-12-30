@@ -268,9 +268,14 @@ type roomStubRegistrar struct {
 	registerErr error
 	onRegister  func()
 	registered  chan struct{}
+	mu          sync.Mutex
+	instance    *registry.ServiceInstance
 }
 
-func (r *roomStubRegistrar) Register(context.Context, *registry.ServiceInstance) error {
+func (r *roomStubRegistrar) Register(_ context.Context, s *registry.ServiceInstance) error {
+	r.mu.Lock()
+	r.instance = s
+	r.mu.Unlock()
 	if r.onRegister != nil {
 		r.onRegister()
 	}
@@ -325,7 +330,7 @@ func TestRoomRuntimeLogGateRegisterFailureAndSuccess(t *testing.T) {
 			Service: "roma.room.service",
 			Profile: profileSentinel,
 			Node:    nodeSentinel,
-		}, reg, placement.Shard{Count: 1}, node, rooms, nil, gate)
+		}, reg, placement.Shard{Count: 1}, node, rooms, nil, gate, startup.ServerID(startup.DefaultServerID))
 		require.NoError(t, err)
 
 		if registerErr != nil {
@@ -586,4 +591,65 @@ func TestRoomInvalidServerIDRejectedBeforeSchemaVerify(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, startup.ServerID(7), sid)
 	})
+}
+
+//nolint:paralleltest // mutates process env.
+func TestRoomInvalidMultiSIDRejectedBeforeSchemaVerify(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(validRoomStartupYAML), 0o600))
+
+	for _, bad := range []string{"", "0", "true", "2", " 1"} {
+		t.Run("multi_sid="+bad, func(t *testing.T) {
+			t.Setenv("PANTHEON_SCHEMA_MODE", "verify")
+			t.Setenv(startup.EnvMultiSID, bad)
+			err := run([]string{"-conf", dir})
+			require.Error(t, err)
+			stage, ok := startup.StageOf(err)
+			require.True(t, ok)
+			require.Equal(t, startup.StageConfigRequired, stage)
+		})
+	}
+}
+
+//nolint:paralleltest // mutates global profile.SetGRPCEndpoint.
+func TestRoomNewAppRegistersSIDMetadataAndRejectsInvalidSID(t *testing.T) {
+	node := new(shutdownNode)
+	rooms, cleanup := biz.NewRoomUseCase(&shutdownRooms{}, node)
+	defer cleanup()
+
+	web := func() *http.Server {
+		return http.NewServer(http.Listener(bufconn.Listen(1024)), http.Endpoint(&url.URL{Scheme: "http", Host: "localhost"}))
+	}
+	rpc := grpc.NewServer(grpc.Listener(bufconn.Listen(1024)), grpc.Endpoint(&url.URL{Scheme: "grpc", Host: "localhost"}))
+	gate := admission.New(node)
+	label := &conf.Label{Service: "roma.room.service", Profile: "DEV", Color: "blue", Version: "v0.0.1", Node: "room-7"}
+
+	_, err := newApp(web(), rpc, &health.Server{Server: web()}, label, &roomStubRegistrar{}, placement.Shard{Count: 1}, node, rooms, nil, gate, startup.ServerID(0))
+	require.ErrorIs(t, err, startup.ErrInvalidServerID)
+
+	reg := &roomStubRegistrar{registered: make(chan struct{})}
+	app, err := newApp(web(), rpc, &health.Server{Server: web()}, label, reg, placement.Shard{Index: 0, Count: 1}, node, rooms, nil, gate, startup.ServerID(7))
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() { done <- app.Run() }()
+	select {
+	case <-reg.registered:
+	case err := <-done:
+		t.Fatalf("app exited before registration: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("registration timed out")
+	}
+
+	reg.mu.Lock()
+	inst := reg.instance
+	reg.mu.Unlock()
+	require.NotNil(t, inst)
+	require.Equal(t, "7", inst.Metadata[metadataSIDKey])
+	require.Equal(t, node.BootID(), inst.Metadata["pantheon.boot"])
+	require.Equal(t, "0", inst.Metadata["pantheon.shard"])
+	require.Equal(t, "1", inst.Metadata["pantheon.shards"])
+
+	require.NoError(t, app.Stop())
+	require.NoError(t, <-done)
 }

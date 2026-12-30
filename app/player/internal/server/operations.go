@@ -5,6 +5,7 @@ import (
 	rechargev1 "github.com/go-pantheon/roma/gen/api/server/player/admin/recharge/v1"
 	storagev1 "github.com/go-pantheon/roma/gen/api/server/player/admin/storage/v1"
 	useradminv1 "github.com/go-pantheon/roma/gen/api/server/player/admin/user/v1"
+	intrav1 "github.com/go-pantheon/roma/gen/api/server/player/intra/v1"
 	"github.com/go-pantheon/roma/pkg/serverlog"
 )
 
@@ -16,6 +17,7 @@ var playerGRPCOperations = serverlog.AllowOperations(
 	rechargev1.RechargeAdmin_GetOrderList_FullMethodName,
 	rechargev1.RechargeAdmin_GetOrderById_FullMethodName,
 	rechargev1.RechargeAdmin_UpdateOrderAckStateById_FullMethodName,
+	intrav1.CrossServerProfileService_ReadCrossServerSelfProfile_FullMethodName,
 )
 
 var playerHTTPOperations = serverlog.AllowOperations(
