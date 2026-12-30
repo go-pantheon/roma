@@ -11,6 +11,7 @@ import (
 	"github.com/go-pantheon/fabrica-kit/metrics"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/app/broadcaster/service"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/conf"
+	"github.com/go-pantheon/roma/app/broadcaster/internal/core"
 	v1 "github.com/go-pantheon/roma/gen/api/server/broadcaster/service/push/v1"
 	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/broadcastlog"
@@ -18,17 +19,25 @@ import (
 )
 
 func NewGRPCServer(c *conf.Server, logger *slog.Logger, svc *service.BroadcasterService, gate *admission.Gate, callers *Callers) *grpc.Server {
+	return NewGRPCServerWithScope(c, logger, svc, gate, callers, core.SingleServerScope())
+}
+
+func NewGRPCServerWithScope(c *conf.Server, logger *slog.Logger, svc *service.BroadcasterService, gate *admission.Gate, callers *Callers, scope core.Scope) *grpc.Server {
+	chain := []middleware.Middleware{callers.unary, gate.Unary}
+	if scope.MultiSID {
+		chain = append(chain, multiSIDGuard(scope))
+	} else {
+		chain = append(chain, singleServerGuard())
+	}
+	chain = append(chain,
+		broadcastlog.Recovery(logger, broadcastlog.RoleServer, broadcastlog.TransportGRPC),
+		metadata.Server(),
+		tracing.Server(),
+		metrics.Server(),
+		broadcastlog.Request(logger, broadcastlog.RoleServer, broadcastlog.TransportGRPC),
+	)
 	var opts = []grpc.ServerOption{
-		grpc.Middleware(
-			middleware.Chain(
-				callers.unary, gate.Unary,
-				broadcastlog.Recovery(logger, broadcastlog.RoleServer, broadcastlog.TransportGRPC),
-				metadata.Server(),
-				tracing.Server(),
-				metrics.Server(),
-				broadcastlog.Request(logger, broadcastlog.RoleServer, broadcastlog.TransportGRPC),
-			),
-		),
+		grpc.Middleware(middleware.Chain(chain...)),
 	}
 
 	if c.Grpc.Network != "" {

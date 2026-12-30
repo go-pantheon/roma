@@ -188,6 +188,7 @@ func verifySingleEndpointLossFailover() error {
 			"svc":           "roma.player.service",
 			"ver":           "v1",
 			"pantheon.boot": node.BootID(),
+			"pantheon.sid":  "1",
 		},
 	}
 	ctx := context.Background()

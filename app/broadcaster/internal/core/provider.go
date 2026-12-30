@@ -5,5 +5,5 @@ import (
 )
 
 var ProviderSet = wire.NewSet(
-	NewRouteTableManager,
+	NewRouteTableManagerWithScope,
 )

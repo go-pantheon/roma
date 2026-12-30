@@ -6,8 +6,8 @@ import (
 )
 
 var ProviderSet = wire.NewSet(
-	NewGRPCServer,
-	NewHTTPServer,
+	NewGRPCServerWithScope,
+	NewHTTPServerWithScope,
 	NewCallers,
 	NewEtcdClient,
 	NewNode,

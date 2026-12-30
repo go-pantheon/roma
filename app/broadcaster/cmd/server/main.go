@@ -24,6 +24,7 @@ import (
 	"github.com/go-pantheon/fabrica-net/http/health"
 	"github.com/go-pantheon/fabrica-util/xtime"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/conf"
+	"github.com/go-pantheon/roma/app/broadcaster/internal/core"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/server"
 	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/downlink"
@@ -31,7 +32,15 @@ import (
 	"github.com/go-pantheon/roma/pkg/startup"
 )
 
-func newApp(node ownership.Node, hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, gate *admission.Gate) (*kratos.App, error) {
+const metadataSIDKey = "pantheon.sid"
+
+func newApp(node ownership.Node, hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, gate *admission.Gate, scope core.Scope) (*kratos.App, error) {
+	if err := scope.Validate(); err != nil {
+		return nil, err
+	}
+	if scope.MultiSID && label.GetColor() != scope.Color {
+		return nil, errors.New("broadcaster scope color mismatch")
+	}
 	health.HandleFunc("/readyz", gate.ReadyHTTP)
 	md := map[string]string{
 		profile.ServiceKey: label.Service,
@@ -40,6 +49,9 @@ func newApp(node ownership.Node, hs *http.Server, gs *grpc.Server, health *healt
 		profile.ColorKey:   label.Color,
 		profile.NodeKey:    label.Node,
 		"pantheon.boot":    node.BootID(),
+	}
+	if scope.MultiSID {
+		md[metadataSIDKey] = scope.SID.String()
 	}
 
 	url, err := gs.Endpoint()
@@ -183,6 +195,22 @@ func run(path string) (err error) {
 	if err := validateBroadcasterBootstrap(&bc, &rc); err != nil {
 		return startup.Fail(startup.StageConfigRequired, err)
 	}
+	multiSID, err := startup.MultiSIDEnabled()
+	if err != nil {
+		return startup.Fail(startup.StageConfigRequired, err)
+	}
+	sid, err := startup.ServerIDFromEnv()
+	if err != nil {
+		return startup.Fail(startup.StageConfigRequired, err)
+	}
+	scope := core.Scope{
+		MultiSID: multiSID,
+		SID:      sid,
+		Color:    bc.Label.Color,
+	}
+	if err := scope.Validate(); err != nil {
+		return startup.Fail(startup.StageConfigRequired, err)
+	}
 	healthServer, err := admission.NewHealthServer(server.ServiceName, bc.Label.Service, bc.Label.Node,
 		bc.Server.Health, bc.Server.Http.Addr, bc.Server.Grpc.Addr)
 	if err != nil {
@@ -201,7 +229,7 @@ func run(path string) (err error) {
 	defer disarmLogs()
 	metrics.Init(bc.Label.Service)
 
-	app, cleanup, err := initApp(bc.Server, bc.Label, &rc, bc.Data, logger, healthServer)
+	app, cleanup, err := initApp(bc.Server, bc.Label, &rc, bc.Data, logger, healthServer, scope)
 	if err != nil {
 		return startup.Fail(startup.StageDependencyInit, err)
 	}

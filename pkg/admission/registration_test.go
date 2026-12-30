@@ -5,12 +5,14 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"os"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/go-kratos/kratos/v3/registry"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -76,7 +78,11 @@ func serviceInstance(role, id string) *registry.ServiceInstance {
 			"node": slot, "pantheon.boot": id},
 		Endpoints: []string{"http://10.42.0.2:8000", "http://10.42.0.2:8100", "grpc://10.42.0.2:9100"},
 	}
-	if role == "room" {
+	switch role {
+	case "player":
+		s.Metadata["pantheon.sid"] = "1"
+	case "room":
+		s.Metadata["pantheon.sid"] = "1"
 		s.Metadata["pantheon.shard"], s.Metadata["pantheon.shards"] = "0", "1"
 	}
 	return s
@@ -272,7 +278,7 @@ func TestRegistrationRace(t *testing.T) {
 
 func TestRegistrationRejected(t *testing.T) {
 	t.Parallel()
-	for _, fault := range []string{"id", "boot", "profile", "node", "shard", "metadata", "dependency", "short boot", "slot", "pending", "instance", "lost boot", "lost reply"} {
+	for _, fault := range []string{"id", "boot", "profile", "node", "sid", "missing sid", "replaced", "shard", "metadata", "dependency", "short boot", "slot", "pending", "instance", "lost boot", "lost reply"} {
 		t.Run(fault, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
@@ -288,6 +294,13 @@ func TestRegistrationRejected(t *testing.T) {
 					s.Metadata["pantheon.boot"] = "old"
 				case "profile", "node":
 					s.Metadata[fault] = "other"
+				case "sid":
+					s.Metadata["pantheon.sid"] = "01"
+				case "missing sid":
+					delete(s.Metadata, "pantheon.sid")
+				case "replaced":
+					delete(s.Metadata, "profile")
+					s.Metadata["extra"] = "DEV"
 				case "shard":
 					s.Metadata["pantheon.shard"] = "1"
 				case "metadata":
@@ -435,16 +448,173 @@ func TestRegistrationCloseWithoutDeregister(t *testing.T) {
 func TestBroadcasterInstance(t *testing.T) {
 	t.Parallel()
 	s := serviceInstance("broadcaster", rand.Text())
-	require.True(t, validInstance(s, s.ID))
+	require.True(t, ValidInstance(s, s.ID, false))
+	require.False(t, ValidInstance(s, s.ID, true))
+
+	s.Metadata["pantheon.sid"] = "7"
+	require.False(t, ValidInstance(s, s.ID, false))
+	require.True(t, ValidInstance(s, s.ID, true))
+
+	for _, badSID := range []string{"", "0", "-1", "+1", "01", " 7", "7 ", "abc", "9223372036854775808"} {
+		s.Metadata["pantheon.sid"] = badSID
+		require.False(t, ValidInstance(s, s.ID, true), "badSID=%q", badSID)
+		require.False(t, ValidInstance(s, s.ID, false), "badSID=%q", badSID)
+	}
+	delete(s.Metadata, "pantheon.sid")
+
 	s.Name, s.Metadata["svc"] = "roma.broadcaster.service.extra", "roma.broadcaster.service.extra"
-	require.False(t, validInstance(s, s.ID))
+	require.False(t, ValidInstance(s, s.ID, false))
+	require.False(t, ValidInstance(s, s.ID, true))
 	s.Name, s.Metadata["svc"] = "roma.broadcaster.service", "roma.broadcaster.service"
 	s.Metadata["pantheon.shard"] = "0"
-	require.False(t, validInstance(s, s.ID))
+	require.False(t, ValidInstance(s, s.ID, false))
+	delete(s.Metadata, "pantheon.shard")
+
 	for _, key := range []string{"profile", "color", "node"} {
 		value := s.Metadata[key]
 		delete(s.Metadata, key)
-		require.False(t, validInstance(s, s.ID))
+		require.False(t, ValidInstance(s, s.ID, false))
+		s.Metadata["other"] = value
+		require.False(t, ValidInstance(s, s.ID, false))
+		delete(s.Metadata, "other")
+		s.Metadata[key] = ""
+		require.False(t, ValidInstance(s, s.ID, false))
+		s.Metadata[key] = " " + value
+		require.False(t, ValidInstance(s, s.ID, false))
 		s.Metadata[key] = value
 	}
+}
+
+func TestValidInstanceExactMetadataKeysAndValues(t *testing.T) {
+	t.Parallel()
+
+	for _, role := range []string{"player", "room"} {
+		for _, multiSID := range []bool{false, true} {
+			s := serviceInstance(role, rand.Text())
+			require.True(t, ValidInstance(s, s.ID, multiSID), "role=%s multi=%v", role, multiSID)
+
+			// Non-1 canonical positive SID is valid.
+			s.Metadata["pantheon.sid"] = "7"
+			require.True(t, ValidInstance(s, s.ID, multiSID))
+
+			// Missing pantheon.sid rejected.
+			delete(s.Metadata, "pantheon.sid")
+			require.False(t, ValidInstance(s, s.ID, multiSID))
+
+			// Non-canonical / non-positive pantheon.sid rejected.
+			for _, badSID := range []string{"", "0", "-1", "+1", "01", " 1", "1 ", "abc", "9223372036854775808"} {
+				s.Metadata["pantheon.sid"] = badSID
+				require.False(t, ValidInstance(s, s.ID, multiSID), "role=%s badSID=%q", role, badSID)
+			}
+			s.Metadata["pantheon.sid"] = "7"
+
+			// Common six keys must be present, non-empty, trimmed, and non-replaceable.
+			for _, key := range []string{"profile", "color", "node"} {
+				orig := s.Metadata[key]
+				delete(s.Metadata, key)
+				require.False(t, ValidInstance(s, s.ID, multiSID))
+				s.Metadata["replacement"] = orig
+				require.False(t, ValidInstance(s, s.ID, multiSID))
+				delete(s.Metadata, "replacement")
+				s.Metadata[key] = ""
+				require.False(t, ValidInstance(s, s.ID, multiSID))
+				s.Metadata[key] = orig + "\n"
+				require.False(t, ValidInstance(s, s.ID, multiSID))
+				s.Metadata[key] = orig
+			}
+
+			// Extra key rejected.
+			s.Metadata["extra"] = "v"
+			require.False(t, ValidInstance(s, s.ID, multiSID))
+			delete(s.Metadata, "extra")
+		}
+	}
+
+	// Room shard metadata must remain canonical and in range.
+	room := serviceInstance("room", rand.Text())
+	for _, bad := range [][2]string{{"00", "1"}, {"0", "01"}, {"1", "1"}, {"0", "0"}, {"-1", "1"}} {
+		room.Metadata["pantheon.shard"], room.Metadata["pantheon.shards"] = bad[0], bad[1]
+		require.False(t, ValidInstance(room, room.ID, true), "bad=%v", bad)
+	}
+}
+
+//nolint:paralleltest // mutates PANTHEON_MULTI_SID process env.
+func TestRegistrarFreezesMultiSIDAndEnforcesBroadcasterMode(t *testing.T) {
+	// Invalid PANTHEON_MULTI_SID fails registrar construction before opening control dir.
+	for _, bad := range []string{"", "0", "true", "2"} {
+		t.Setenv(startup.EnvMultiSID, bad)
+		store := newRegistryStore(t)
+		node, stop, err := ownership.StartForSlot(store.client, "DEV", "roma.broadcaster.service", "local", "broadcaster-0")
+		require.NoError(t, err)
+		t.Cleanup(stop)
+		_, _, err = NewRegistrarInDir(store.client, New(node), func(context.Context) error { return nil }, shortTempDir(t))
+		require.ErrorIs(t, err, startup.ErrInvalidMultiSID, "bad=%q", bad)
+	}
+
+	runMode := func(t *testing.T, multiSID bool, mutateEnvAfter string, withSID bool, wantOK bool) {
+		t.Helper()
+		if multiSID {
+			t.Setenv(startup.EnvMultiSID, "1")
+		} else {
+			t.Setenv(startup.EnvMultiSID, "")
+			require.NoError(t, os.Unsetenv(startup.EnvMultiSID))
+		}
+
+		b := newClusterBackend()
+		m1 := newClusterMember(t, "a", 77, b)
+		cfg := ownership.RegistryConfig{Endpoints: []string{"10.0.0.1:2379"}, ClusterID: 77, HasClusterID: true}
+		client, cleanup, err := ownership.NewRegistryClientWithConfig(cfg, "", "", dialClusterMembers(map[string]*clusterMember{
+			"10.0.0.1:2379": m1,
+		}))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, cleanup()) })
+
+		node, stopNode, err := ownership.StartForSlot(client, "prod", "roma.broadcaster.service", "blue", "broadcaster-0")
+		require.NoError(t, err)
+		defer stopNode()
+
+		gate := New(node)
+		reg, stopReg, err := NewRegistrarInDir(client, gate, func(context.Context) error { return nil }, shortTempDir(t))
+		require.NoError(t, err)
+		defer stopReg()
+
+		// Mutate process env AFTER construction to prove mode is frozen at constructor time.
+		if mutateEnvAfter == "" {
+			require.NoError(t, os.Unsetenv(startup.EnvMultiSID))
+		} else {
+			t.Setenv(startup.EnvMultiSID, mutateEnvAfter)
+		}
+
+		inst := serviceInstanceFor("roma.broadcaster.service", "broadcaster-0", node.BootID())
+		if withSID {
+			inst.Metadata["pantheon.sid"] = "7"
+		}
+		err = reg.Register(t.Context(), inst)
+		if wantOK {
+			require.NoError(t, err)
+			require.Eventually(t, gate.Ready, 3*time.Second, 20*time.Millisecond)
+			gate.BeginDrain()
+			require.NoError(t, reg.Deregister(t.Context(), inst))
+		} else {
+			require.Error(t, err)
+			require.False(t, gate.Ready())
+			b.mu.Lock()
+			_, exists := b.rows["/microservices/"+inst.Name+"/"+inst.ID]
+			b.mu.Unlock()
+			require.False(t, exists)
+		}
+	}
+
+	t.Run("single_server_frozen_accepts_6_keys_even_if_env_mutated", func(t *testing.T) {
+		runMode(t, false, "1", false, true)
+	})
+	t.Run("single_server_frozen_rejects_7_keys_even_if_env_mutated", func(t *testing.T) {
+		runMode(t, false, "1", true, false)
+	})
+	t.Run("multi_sid_frozen_rejects_6_keys_even_if_env_unset", func(t *testing.T) {
+		runMode(t, true, "", false, false)
+	})
+	t.Run("multi_sid_frozen_accepts_7_keys_even_if_env_unset", func(t *testing.T) {
+		runMode(t, true, "", true, true)
+	})
 }

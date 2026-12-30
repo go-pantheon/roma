@@ -12,6 +12,7 @@ import (
 	"github.com/go-pantheon/fabrica-net/http/protohttp"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/app/broadcaster/service"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/conf"
+	"github.com/go-pantheon/roma/app/broadcaster/internal/core"
 	v1 "github.com/go-pantheon/roma/gen/api/server/broadcaster/service/push/v1"
 	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/broadcastlog"
@@ -31,8 +32,19 @@ func NewHTTPServer(
 	c *conf.Server, logger *slog.Logger,
 	broadcasterSvc *service.BroadcasterService, gate *admission.Gate, callers *Callers,
 ) *http.Server {
+	return NewHTTPServerWithScope(c, logger, broadcasterSvc, gate, callers, core.SingleServerScope())
+}
+
+func NewHTTPServerWithScope(
+	c *conf.Server, logger *slog.Logger,
+	broadcasterSvc *service.BroadcasterService, gate *admission.Gate, callers *Callers,
+	scope core.Scope,
+) *http.Server {
 	filters := []http.FilterFunc{callers.http, gate.HTTP}
-	if broadcasterSvc.DirectBroadcastEnabled() {
+	switch {
+	case scope.MultiSID:
+		filters = append(filters, rejectHTTPMultiSID)
+	case broadcasterSvc.DirectBroadcastEnabled():
 		filters = append(filters, rejectHTTPBroadcast)
 	}
 	var opts = []http.ServerOption{

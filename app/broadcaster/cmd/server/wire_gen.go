@@ -23,7 +23,7 @@ import (
 // Injectors from wire.go:
 
 // initApp init kratos application.
-func initApp(srv *conf.Server, label *conf.Label, registry *conf.Registry, dataConf *conf.Data, logger *slog.Logger, health2 *health.Server) (*kratos.App, func(), error) {
+func initApp(srv *conf.Server, label *conf.Label, registry *conf.Registry, dataConf *conf.Data, logger *slog.Logger, health2 *health.Server, scope core.Scope) (*kratos.App, func(), error) {
 	callers, err := server.NewCallers()
 	if err != nil {
 		return nil, nil, err
@@ -45,7 +45,13 @@ func initApp(srv *conf.Server, label *conf.Label, registry *conf.Registry, dataC
 		return nil, nil, err
 	}
 	pubSubManager := data.NewPubSubManager(universalClient, logger)
-	routeTableManager, cleanup4 := core.NewRouteTableManager(universalClient)
+	routeTableManager, cleanup4, err := core.NewRouteTableManagerWithScope(universalClient, scope)
+	if err != nil {
+		cleanup3()
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
 	gateDispatcher, cleanup5, err := data.NewGateDispatcherFromEnv()
 	if err != nil {
 		cleanup4()
@@ -58,8 +64,8 @@ func initApp(srv *conf.Server, label *conf.Label, registry *conf.Registry, dataC
 	broadcasterUsecase := biz.NewBroadcasterUsecase(pubDomain, logger)
 	broadcasterService := service.NewBroadcasterService(broadcasterUsecase, logger)
 	gate := admission.New(node)
-	httpServer := server.NewHTTPServer(srv, logger, broadcasterService, gate, callers)
-	grpcServer := server.NewGRPCServer(srv, logger, broadcasterService, gate, callers)
+	httpServer := server.NewHTTPServerWithScope(srv, logger, broadcasterService, gate, callers, scope)
+	grpcServer := server.NewGRPCServerWithScope(srv, logger, broadcasterService, gate, callers, scope)
 	registrar, cleanup6, err := admission.NewRegistrar(client, gate, probe)
 	if err != nil {
 		cleanup5()
@@ -69,7 +75,7 @@ func initApp(srv *conf.Server, label *conf.Label, registry *conf.Registry, dataC
 		cleanup()
 		return nil, nil, err
 	}
-	app, err := newApp(node, httpServer, grpcServer, health2, label, registrar, gate)
+	app, err := newApp(node, httpServer, grpcServer, health2, label, registrar, gate, scope)
 	if err != nil {
 		cleanup6()
 		cleanup5()

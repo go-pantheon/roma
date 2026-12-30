@@ -276,7 +276,11 @@ func serviceInstanceFor(service, slot, id string) *registry.ServiceInstance {
 		"ver":           "v1",
 		"pantheon.boot": id,
 	}
-	if service == "roma.room.service" {
+	switch service {
+	case "roma.player.service":
+		md["pantheon.sid"] = "1"
+	case "roma.room.service":
+		md["pantheon.sid"] = "1"
 		md["pantheon.shard"] = "0"
 		md["pantheon.shards"] = "1"
 	}

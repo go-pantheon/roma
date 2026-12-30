@@ -644,6 +644,8 @@ python3 -B roomdemo/registry/config_check.py
 
 需要区分部分结果时，多播优先使用 gRPC 客户端的 `MulticastWithReport`（通过 `roma-multicast-v1` 尾部元数据传递缺路由人数、确认/拒绝/未知端点数）；启用直连网关模式的全服公开广播优先使用 gRPC 客户端的 `Publisher.BroadcastWithReport`（解析并校验 `x-pantheon-gates` 与 `x-pantheon-results` 尾部元数据，见 [全服公开广播直连网关下行配置](SERVICES.md#全服公开广播直连网关下行配置)）。HTTP 没有这两份尾部报告，成功响应中的 `pushed` 或 `pushed_uids` 也不能作为送达凭据。服务进程内保留原始错误链，跨网络时请按状态和可用报告判断。缺少报告、报告矛盾、部分失败或结果未知时均不要自动重发。
 
+多服模式（显式设置 `PANTHEON_MULTI_SID=1`）下，Broadcaster 按单服进程绑定并在注册元数据中增加 `pantheon.sid`（共 7 键；单服保持 6 键不变），目录查询切换至按服目录域 `janus.gate.interface.sid.<N>`（单服含显式 `PANTHEON_SID=7` 仍用 `janus.gate.interface`），同时禁用 Broadcaster HTTP 业务入口；受信内部 gRPC 调用须由官方仓内客户端附带独立单值头 `pantheon-broadcaster-sid` 并按同色 + `SID` 发现，绝不将无认证或缺 `SID` 的多服调用回落到单服。该分服选路 `SID` 与旧静态公开广播（`PANTHEON_BROADCAST_GATES`）的目标 `SID`、IPv4 白名单、作用域及回执约束相互区分且旧单服语义不变；信任边界限定于受信隔离内网，不宣称防御内网伪造（详见 [多服隔离与受控跨服只读（R74）](SERVICES.md#多服隔离与受控跨服只读r74)）。
+
 ### 角色解锁、升级和重载
 
 运行 `--unlock`，请保留可执行文件旁的 `catalog` 目录。此模式只运行本地 `roma-player`，无需数据库或网关。
@@ -790,7 +792,7 @@ python3 -B roomdemo/run.py --player
 ./roomdemo/startup/mercury --help
 ```
 
-回退说明：R74 中间交付沿用独立自足 `roomdemo/` 目录（不附 `.tar.gz`，共 60 个文件，完整保留 R73 `--sid` 及既有全部本地模式），仅在显式设置 `PANTHEON_MULTI_SID=1` 时启用新部署多服隔离与受控有向跨服只读（未设置时保持原单服库名、角色与契约，含显式 `PANTHEON_SID=7`，且单服禁止开启跨服读）；`run.py --multi-sid` 仅做进程编排与脱敏核对，票据与 32 字符密钥仅走内存匿名管道，严禁落盘、写日志或进入环境变量/命令行参数。源码回退基线为 Roma `744c3c3`、Janus `3854525`、Lares `cb4bb8d`、`api/api-client` `d96efe8`、`api/api-server` `dfcbed1`；若仅本地交付目录异常，另建空目录整体回退至 R73 自足交付目录，勿混用各版程序。
+回退说明：R74 中间交付沿用独立自足 `roomdemo/` 目录（不附 `.tar.gz`，共 60 个文件，完整保留 R73 `--sid` 及既有全部本地模式），仅在显式设置 `PANTHEON_MULTI_SID=1` 时启用新部署多服隔离、按服目录域（`janus.gate.interface.sid.<N>`）、按服探测 witness 隔离、Broadcaster 多服绑定与受控有向跨服只读（未设置时保持原单服库名、目录键、角色与契约，含显式 `PANTHEON_SID=7`，且单服禁止开启跨服读；`deploy/` 维持原 DEV 单服拓扑，仅 Player/Room 增加 `pantheon.sid=1`）；`run.py --multi-sid` 仅做进程编排与脱敏核对，票据与 32 字符密钥仅走内存匿名管道，严禁落盘、写日志或进入环境变量/命令行参数。源码回退基线为 Roma `744c3c3`、Janus `3854525`、Lares `cb4bb8d`、`api/api-client` `d96efe8`、`api/api-server` `dfcbed1`；若仅本地交付目录异常，另建空目录整体回退至 R73 自足交付目录，勿混用各版程序。
 
 如需自行从源码打包为 `.tar.gz` 归档（可选，解包后再于 `roomdemo/` 的父目录运行 `python3 -B roomdemo/check.py roomdemo`）：
 

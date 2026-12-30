@@ -23,6 +23,7 @@ import (
 	"github.com/go-kratos/kratos/v3/transport/http"
 	"github.com/go-pantheon/fabrica-net/http/health"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/conf"
+	"github.com/go-pantheon/roma/app/broadcaster/internal/core"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/server"
 	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/ownership"
@@ -145,6 +146,39 @@ data:
 			wantCode:  2,
 			wantStage: startup.StageArguments,
 			forbidden: []string{"hidden-arg-marker", "bad", "panic"},
+		},
+		{
+			name: "invalid_multi_sid",
+			args: []string{"-conf", "../../configs.tmpl"},
+			env: []string{
+				"PANTHEON_SCHEMA_MODE=verify",
+				"PANTHEON_NODE=broadcaster-0",
+				"PANTHEON_POD_IP=10.42.0.2",
+				"PANTHEON_COLOR=hidden-multisid-color",
+				"PANTHEON_REDIS_ADDR=127.0.0.1:6379",
+				"PANTHEON_ETCD_ENDPOINT=127.0.0.1:2379",
+				"PANTHEON_MULTI_SID=true",
+			},
+			wantCode:  1,
+			wantStage: startup.StageConfigRequired,
+			forbidden: []string{"hidden-multisid-color", "broadcaster-0", "PANTHEON_MULTI_SID", "panic"},
+		},
+		{
+			name: "invalid_sid",
+			args: []string{"-conf", "../../configs.tmpl"},
+			env: []string{
+				"PANTHEON_SCHEMA_MODE=verify",
+				"PANTHEON_NODE=broadcaster-0",
+				"PANTHEON_POD_IP=10.42.0.2",
+				"PANTHEON_COLOR=hidden-sid-color",
+				"PANTHEON_REDIS_ADDR=127.0.0.1:6379",
+				"PANTHEON_ETCD_ENDPOINT=127.0.0.1:2379",
+				"PANTHEON_MULTI_SID=1",
+				"PANTHEON_SID=07",
+			},
+			wantCode:  1,
+			wantStage: startup.StageConfigRequired,
+			forbidden: []string{"hidden-sid-color", "broadcaster-0", "PANTHEON_SID", "07", "panic"},
 		},
 		{
 			name: "dependency_init_after_xlog",
@@ -332,7 +366,7 @@ func TestBroadcasterRuntimeLogGateRegisterFailureAndSuccess(t *testing.T) {
 			Color:   "blue",
 			Node:    nodeSentinel,
 		}
-		app, err := newApp(node, web("8100"), rpc, hs, label, reg, gate)
+		app, err := newApp(node, web("8100"), rpc, hs, label, reg, gate, core.SingleServerScope())
 		require.NoError(t, err)
 
 		if registerErr != nil {
@@ -433,7 +467,7 @@ func TestBroadcasterLifecycle(t *testing.T) {
 			rpc := grpc.NewServer(grpc.Listener(bufconn.Listen(1024)), grpc.Endpoint(&url.URL{Scheme: "grpc", Host: "10.42.0.2:9100"}))
 			hs := &health.Server{Server: web("8000")}
 			label := &conf.Label{Service: server.ServiceName, Version: "v1", Profile: "DEV", Color: "blue", Node: "broadcaster-0"}
-			app, err := newApp(node, web("8100"), rpc, hs, label, reg, gate)
+			app, err := newApp(node, web("8100"), rpc, hs, label, reg, gate, core.SingleServerScope())
 			require.NoError(t, err)
 			ready := func(want int) {
 				t.Helper()
@@ -511,7 +545,7 @@ func TestBroadcasterFastStopBeforeGRPCServe(t *testing.T) {
 	rpc := grpc.NewServer(grpc.Listener(lis), grpc.Endpoint(&url.URL{Scheme: "grpc", Host: "10.42.0.2:9100"}))
 	hs := &health.Server{Server: web("8000")}
 	label := &conf.Label{Service: server.ServiceName, Version: "v1", Profile: "DEV", Color: "blue", Node: "broadcaster-0"}
-	app, err := newApp(node, web("8100"), rpc, hs, label, reg, gate)
+	app, err := newApp(node, web("8100"), rpc, hs, label, reg, gate, core.SingleServerScope())
 	require.NoError(t, err)
 
 	result := make(chan error, 1)
@@ -569,7 +603,7 @@ func TestBroadcasterPreservesStartupGRPCError(t *testing.T) {
 	rpc.GracefulStop()
 	hs := &health.Server{Server: web("8000")}
 	label := &conf.Label{Service: server.ServiceName, Version: "v1", Profile: "DEV", Color: "blue", Node: "broadcaster-0"}
-	app, err := newApp(node, web("8100"), rpc, hs, label, reg, gate)
+	app, err := newApp(node, web("8100"), rpc, hs, label, reg, gate, core.SingleServerScope())
 	require.NoError(t, err)
 
 	result := make(chan error, 1)
@@ -599,5 +633,109 @@ func TestInvalidBroadcastGatesRejectsStartup(t *testing.T) {
 			err := run("../../configs.tmpl")
 			require.Error(t, err)
 		})
+	}
+}
+
+//nolint:paralleltest // newApp sets the process-wide gRPC endpoint.
+func TestBroadcasterNewAppMetadataAndValidInstance(t *testing.T) {
+	cases := []struct {
+		name      string
+		scope     core.Scope
+		wantKeys  int
+		wantSID   string
+		multiMode bool
+	}{
+		{
+			name:      "single_server_default",
+			scope:     core.SingleServerScope(),
+			wantKeys:  6,
+			multiMode: false,
+		},
+		{
+			name:      "single_server_explicit_sid7",
+			scope:     core.Scope{MultiSID: false, SID: startup.ServerID(7), Color: "blue"},
+			wantKeys:  6,
+			multiMode: false,
+		},
+		{
+			name:      "multi_sid_1",
+			scope:     core.MultiSIDScope(1, "blue"),
+			wantKeys:  7,
+			wantSID:   "1",
+			multiMode: true,
+		},
+		{
+			name:      "multi_sid_7",
+			scope:     core.MultiSIDScope(7, "blue"),
+			wantKeys:  7,
+			wantSID:   "7",
+			multiMode: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			node := new(appNode)
+			gate := admission.New(node)
+			reg := &appRegistry{gate: gate, registered: make(chan *registry.ServiceInstance, 1)}
+			web := func(port string) *http.Server {
+				return http.NewServer(http.Listener(bufconn.Listen(1024)), http.Endpoint(&url.URL{Scheme: "http", Host: "10.42.0.2:" + port}))
+			}
+			rpc := grpc.NewServer(grpc.Listener(bufconn.Listen(1024)), grpc.Endpoint(&url.URL{Scheme: "grpc", Host: "10.42.0.2:9100"}))
+			hs := &health.Server{Server: web("8000")}
+			label := &conf.Label{Service: server.ServiceName, Version: "v1", Profile: "DEV", Color: "blue", Node: "broadcaster-0"}
+
+			app, err := newApp(node, web("8100"), rpc, hs, label, reg, gate, tc.scope)
+			require.NoError(t, err)
+
+			result := make(chan error, 1)
+			go func() { result <- app.Run() }()
+
+			var registered *registry.ServiceInstance
+			select {
+			case registered = <-reg.registered:
+			case err := <-result:
+				t.Fatalf("stopped before registration: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("registration timed out")
+			}
+
+			require.Len(t, registered.Metadata, tc.wantKeys)
+			if tc.multiMode {
+				require.Equal(t, tc.wantSID, registered.Metadata[metadataSIDKey])
+			} else {
+				_, hasSID := registered.Metadata[metadataSIDKey]
+				require.False(t, hasSID)
+			}
+			require.True(t, admission.ValidInstance(registered, node.BootID(), tc.multiMode))
+			require.False(t, admission.ValidInstance(registered, node.BootID(), !tc.multiMode))
+
+			gate.Refresh(t.Context(), func(context.Context) error { return nil })
+			require.NoError(t, app.Stop())
+			select {
+			case err := <-result:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("shutdown timed out")
+			}
+		})
+	}
+
+	// Invalid multi-SID scopes must fail before app creation.
+	node := new(appNode)
+	gate := admission.New(node)
+	web := func(port string) *http.Server {
+		return http.NewServer(http.Listener(bufconn.Listen(1024)), http.Endpoint(&url.URL{Scheme: "http", Host: "10.42.0.2:" + port}))
+	}
+	rpc := grpc.NewServer(grpc.Listener(bufconn.Listen(1024)), grpc.Endpoint(&url.URL{Scheme: "grpc", Host: "10.42.0.2:9100"}))
+	hs := &health.Server{Server: web("8000")}
+	label := &conf.Label{Service: server.ServiceName, Version: "v1", Profile: "DEV", Color: "blue", Node: "broadcaster-0"}
+	for _, bad := range []core.Scope{
+		core.MultiSIDScope(0, "blue"),
+		core.MultiSIDScope(7, ""),
+		core.MultiSIDScope(7, "green"),
+	} {
+		_, err := newApp(node, web("8100"), rpc, hs, label, &appRegistry{}, gate, bad)
+		require.Error(t, err)
 	}
 }
