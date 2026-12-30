@@ -11,14 +11,18 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 
 	"github.com/go-pantheon/fabrica-kit/profile"
+	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	db "github.com/go-pantheon/roma/gen/api/db/player/v1"
+	gatev1 "github.com/go-pantheon/roma/gen/api/server/gate/intra/v1"
 	intra "github.com/go-pantheon/roma/gen/api/server/player/intra/v1"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/startup"
+	"github.com/go-pantheon/roma/pkg/universe/life"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -29,10 +33,13 @@ import (
 )
 
 const (
-	sidDemoUID          = int64(1114368) // xid.BuildUID(17, 1)
-	sidDemoName         = "Nova73"
-	sidProbeHeader      = "pantheon-probe"
-	sidControlLineLimit = 64
+	sidDemoUID                  = int64(1114368) // xid.BuildUID(17, 1)
+	sidDemoName                 = "Nova73"
+	sidDemoClientSID            = int64(7)
+	sidDemoWrongServerSID       = int64(1)
+	sidMismatchRejectionMessage = "invalid player server identity"
+	sidProbeHeader              = "pantheon-probe"
+	sidControlLineLimit         = 64
 )
 
 type sidRuntimeFactory func(*memoryUserRepo, startup.ServerID) (*core.Manager, intra.TunnelServiceServer)
@@ -224,7 +231,7 @@ func (s *sidJourneyServer) Tunnel(stream intra.TunnelService_TunnelServer) error
 	}
 
 	if !repoChanged(before, after) {
-		if streamErr != nil && !isProbeStream(stream.Context()) && isDownstreamRejection(streamErr) {
+		if isExpectedWrongSIDRejection(stream.Context(), s.sid, streamErr) {
 			s.rejected++
 		}
 		return streamErr
@@ -297,13 +304,40 @@ func hasRepoActivity(snap repoSnapshot) bool {
 	return snap.exists || snap.held || snap.acquires > 0 || snap.saves > 0 || snap.releases > 0 || snap.version > 0
 }
 
-func isProbeStream(ctx context.Context) bool {
-	return len(metadata.ValueFromIncomingContext(ctx, sidProbeHeader)) != 0
+func isSingleExactMetadata(md metadata.MD, key, want string) bool {
+	vals := md.Get(key)
+	return len(vals) == 1 && vals[0] == want
 }
 
-func isDownstreamRejection(err error) bool {
-	code := status.Code(err)
-	return code == codes.PermissionDenied || code == codes.InvalidArgument
+func isExpectedWrongSIDRejection(ctx context.Context, serverSID startup.ServerID, err error) bool {
+	if serverSID.Int64() != sidDemoWrongServerSID {
+		return false
+	}
+	st, ok := status.FromError(err)
+	if !ok || st.Code() != codes.PermissionDenied || st.Message() != sidMismatchRejectionMessage {
+		return false
+	}
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok || len(md.Get(sidProbeHeader)) != 0 {
+		return false
+	}
+	incomingSID, parseErr := ownership.ParseIncomingSID(ctx)
+	if parseErr != nil || incomingSID != sidDemoClientSID {
+		return false
+	}
+	uidStr := strconv.FormatInt(sidDemoUID, 10)
+	gateStatusStr := strconv.FormatInt(int64(gatev1.OnlineStatus_ONLINE_STATUS_GATE), 10)
+	if !isSingleExactMetadata(md, xcontext.CtxUID, uidStr) ||
+		!isSingleExactMetadata(md, xcontext.CtxOID, uidStr) ||
+		!isSingleExactMetadata(md, xcontext.CtxColor, demoColor) ||
+		!isSingleExactMetadata(md, xcontext.CtxStatus, gateStatusStr) {
+		return false
+	}
+	serverCtx := xcontext.TransferToServerContext(ctx)
+	return life.IsGateContext(serverCtx) &&
+		xcontext.Color(serverCtx) == demoColor &&
+		xcontext.UIDOrZero(serverCtx) == sidDemoUID &&
+		xcontext.OIDOrZero(serverCtx) == sidDemoUID
 }
 
 func checkSIDManagerDrain(mgr *core.Manager, valid bool, stopErr error) error {

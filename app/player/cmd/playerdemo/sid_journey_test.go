@@ -387,30 +387,22 @@ func TestSIDJourneyEndToEndSaved(t *testing.T) {
 func TestSIDJourneyEndToEndRejected(t *testing.T) {
 	t.Parallel()
 
-	for _, tc := range []struct {
-		name      string
-		serverSID startup.ServerID
-		clientSID int64
-	}{
-		{name: "sid_7_rejected_by_server_1", serverSID: 1, clientSID: 7},
-		{name: "sid_1_rejected_by_server_7", serverSID: 7, clientSID: 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			d := startSIDJourneyServer(t, tc.serverSID, journeyRuntimeWithSID)
-			cc := dialSIDJourney(t, d.addr)
+	d := startSIDJourneyServer(t, startup.ServerID(1), journeyRuntimeWithSID)
+	cc := dialSIDJourney(t, d.addr)
 
-			// Valid UID and color, mismatched SID must be rejected by the formal TunnelService.
-			stream, err := openSIDTunnel(t.Context(), cc, sidDemoUID, tc.clientSID)
-			require.NoError(t, err)
-			_, err = stream.Recv()
-			require.Equal(t, codes.PermissionDenied, status.Code(err))
+	// Valid UID/OID (1114368), color (blue), Gate status (1), and canonical SID=7
+	// must be rejected by target server 1's formal TunnelService with zero writes.
+	stream, err := openSIDTunnel(t.Context(), cc, sidDemoUID, 7)
+	require.NoError(t, err)
+	_, err = stream.Recv()
+	st, ok := status.FromError(err)
+	require.True(t, ok)
+	require.Equal(t, codes.PermissionDenied, st.Code())
+	require.Equal(t, sidMismatchRejectionMessage, st.Message())
 
-			rest, err := d.stopWithLine(t, "STOP\n")
-			require.NoError(t, err)
-			require.Equal(t, fmt.Sprintf("SID_REJECTED %d\n", tc.serverSID.Int64()), rest)
-		})
-	}
+	rest, err := d.stopWithLine(t, "STOP\n")
+	require.NoError(t, err)
+	require.Equal(t, "SID_REJECTED 1\n", rest)
 }
 
 func TestSIDJourneyNegativeCases(t *testing.T) {
@@ -543,6 +535,169 @@ func TestSIDJourneyNegativeCases(t *testing.T) {
 	}
 }
 
+func TestSIDJourneyWrongRejectionSpoofCases(t *testing.T) {
+	t.Parallel()
+
+	t.Run("invalid_argument_bad_bind_cannot_spoof_rejected", func(t *testing.T) {
+		t.Parallel()
+		d := startSIDJourneyServer(t, 1, journeyRuntimeWithSID)
+		cc := dialSIDJourney(t, d.addr)
+
+		stream, err := openSIDTunnel(t.Context(), cc, sidDemoUID, 1)
+		require.NoError(t, err)
+		require.NoError(t, stream.Send(&intra.TunnelRequest{Obj: 0}))
+		_, err = stream.Recv()
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+
+		rest, err := d.stopWithLine(t, "STOP\n")
+		require.ErrorContains(t, err, "未观测到玩家存档或下游拒绝")
+		assertNoSIDMarker(t, rest)
+	})
+
+	t.Run("wrong_target_server_7_cannot_spoof_rejected", func(t *testing.T) {
+		t.Parallel()
+		d := startSIDJourneyServer(t, 7, journeyRuntimeWithSID)
+		cc := dialSIDJourney(t, d.addr)
+
+		stream, err := openSIDTunnel(t.Context(), cc, sidDemoUID, 1)
+		require.NoError(t, err)
+		_, err = stream.Recv()
+		require.Equal(t, codes.PermissionDenied, status.Code(err))
+
+		rest, err := d.stopWithLine(t, "STOP\n")
+		require.ErrorContains(t, err, "未观测到玩家存档或下游拒绝")
+		assertNoSIDMarker(t, rest)
+	})
+
+	uidStr := strconv.FormatInt(sidDemoUID, 10)
+	badMetadataCases := []struct {
+		name     string
+		md       metadata.MD
+		wantCode codes.Code
+	}{
+		{
+			name: "wrong_client_sid_2",
+			md: metadata.Pairs(
+				xcontext.CtxUID, uidStr, xcontext.CtxOID, uidStr,
+				xcontext.CtxStatus, "1", xcontext.CtxColor, demoColor, xcontext.CtxSID, "2",
+			),
+			wantCode: codes.PermissionDenied,
+		},
+		{
+			name: "missing_sid",
+			md: metadata.Pairs(
+				xcontext.CtxUID, uidStr, xcontext.CtxOID, uidStr,
+				xcontext.CtxStatus, "1", xcontext.CtxColor, demoColor,
+			),
+			wantCode: codes.PermissionDenied,
+		},
+		{
+			name: "non_canonical_sid_07",
+			md: metadata.Pairs(
+				xcontext.CtxUID, uidStr, xcontext.CtxOID, uidStr,
+				xcontext.CtxStatus, "1", xcontext.CtxColor, demoColor, xcontext.CtxSID, "07",
+			),
+			wantCode: codes.PermissionDenied,
+		},
+		{
+			name: "duplicate_sid_7",
+			md: metadata.Pairs(
+				xcontext.CtxUID, uidStr, xcontext.CtxOID, uidStr,
+				xcontext.CtxStatus, "1", xcontext.CtxColor, demoColor,
+				xcontext.CtxSID, "7", xcontext.CtxSID, "7",
+			),
+			wantCode: codes.PermissionDenied,
+		},
+		{
+			name: "wrong_color",
+			md: metadata.Pairs(
+				xcontext.CtxUID, uidStr, xcontext.CtxOID, uidStr,
+				xcontext.CtxStatus, "1", xcontext.CtxColor, "green", xcontext.CtxSID, "7",
+			),
+			wantCode: codes.PermissionDenied,
+		},
+		{
+			name: "duplicate_color",
+			md: metadata.Pairs(
+				xcontext.CtxUID, uidStr, xcontext.CtxOID, uidStr,
+				xcontext.CtxStatus, "1", xcontext.CtxColor, demoColor, xcontext.CtxColor, demoColor,
+				xcontext.CtxSID, "7",
+			),
+			wantCode: codes.PermissionDenied,
+		},
+		{
+			name: "wrong_gate_status",
+			md: metadata.Pairs(
+				xcontext.CtxUID, uidStr, xcontext.CtxOID, uidStr,
+				xcontext.CtxStatus, "2", xcontext.CtxColor, demoColor, xcontext.CtxSID, "7",
+			),
+			wantCode: codes.PermissionDenied,
+		},
+		{
+			name: "duplicate_gate_status",
+			md: metadata.Pairs(
+				xcontext.CtxUID, uidStr, xcontext.CtxOID, uidStr,
+				xcontext.CtxStatus, "1", xcontext.CtxStatus, "1",
+				xcontext.CtxColor, demoColor, xcontext.CtxSID, "7",
+			),
+			wantCode: codes.PermissionDenied,
+		},
+		{
+			name: "wrong_uid_with_sid_7",
+			md: metadata.Pairs(
+				xcontext.CtxUID, strconv.FormatInt(demoUID, 10),
+				xcontext.CtxOID, strconv.FormatInt(demoUID, 10),
+				xcontext.CtxStatus, "1", xcontext.CtxColor, demoColor, xcontext.CtxSID, "7",
+			),
+			wantCode: codes.PermissionDenied,
+		},
+		{
+			name: "mismatched_oid_with_sid_7",
+			md: metadata.Pairs(
+				xcontext.CtxUID, uidStr,
+				xcontext.CtxOID, strconv.FormatInt(demoUID, 10),
+				xcontext.CtxStatus, "1", xcontext.CtxColor, demoColor, xcontext.CtxSID, "7",
+			),
+			wantCode: codes.PermissionDenied,
+		},
+		{
+			name: "duplicate_uid_with_sid_7",
+			md: metadata.Pairs(
+				xcontext.CtxUID, uidStr, xcontext.CtxUID, uidStr,
+				xcontext.CtxOID, uidStr,
+				xcontext.CtxStatus, "1", xcontext.CtxColor, demoColor, xcontext.CtxSID, "7",
+			),
+			wantCode: codes.PermissionDenied,
+		},
+		{
+			name: "probe_header_with_sid_7_identity",
+			md: metadata.Pairs(
+				xcontext.CtxUID, uidStr, xcontext.CtxOID, uidStr,
+				xcontext.CtxStatus, "1", xcontext.CtxColor, demoColor, xcontext.CtxSID, "7",
+				sidProbeHeader, "dev/roma.player.service/blue/n1/1",
+			),
+			wantCode: codes.FailedPrecondition,
+		},
+	}
+
+	for _, tc := range badMetadataCases {
+		t.Run("reject_spoof_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := startSIDJourneyServer(t, 1, journeyRuntimeWithSID)
+			cc := dialSIDJourney(t, d.addr)
+
+			stream, err := intra.NewTunnelServiceClient(cc).Tunnel(metadata.NewOutgoingContext(t.Context(), tc.md))
+			require.NoError(t, err)
+			_, err = stream.Recv()
+			require.Equal(t, tc.wantCode, status.Code(err))
+
+			rest, err := d.stopWithLine(t, "STOP\n")
+			require.ErrorContains(t, err, "未观测到玩家存档或下游拒绝")
+			assertNoSIDMarker(t, rest)
+		})
+	}
+}
+
 func seedSIDRepo(t *testing.T, bootID string) (*memoryUserRepo, repoSnapshot) {
 	t.Helper()
 	node := newLocalNode(bootID)
@@ -648,6 +803,26 @@ func TestSIDVerifyInvariants(t *testing.T) {
 		t.Parallel()
 		err := runSIDJourneyServer(t.Context(), startup.ServerID(0), strings.NewReader("STOP\n"), io.Discard, journeyRuntimeWithSID)
 		require.ErrorIs(t, err, startup.ErrInvalidServerID)
+	})
+
+	t.Run("wrong_sid_rejection_matcher_requires_exact_status_reason_and_identity", func(t *testing.T) {
+		t.Parallel()
+		uidStr := strconv.FormatInt(sidDemoUID, 10)
+		goodCtx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(
+			xcontext.CtxUID, uidStr,
+			xcontext.CtxOID, uidStr,
+			xcontext.CtxStatus, "1",
+			xcontext.CtxColor, demoColor,
+			xcontext.CtxSID, "7",
+		))
+		exactErr := status.Error(codes.PermissionDenied, sidMismatchRejectionMessage)
+		require.True(t, isExpectedWrongSIDRejection(goodCtx, startup.ServerID(1), exactErr))
+		require.False(t, isExpectedWrongSIDRejection(goodCtx, startup.ServerID(7), exactErr))
+		require.False(t, isExpectedWrongSIDRejection(goodCtx, startup.ServerID(1), nil))
+		require.False(t, isExpectedWrongSIDRejection(goodCtx, startup.ServerID(1), status.Error(codes.InvalidArgument, sidMismatchRejectionMessage)))
+		require.False(t, isExpectedWrongSIDRejection(goodCtx, startup.ServerID(1), status.Error(codes.PermissionDenied, "invalid player gate identity")))
+		require.False(t, isExpectedWrongSIDRejection(goodCtx, startup.ServerID(1), status.Error(codes.PermissionDenied, "other denied")))
+		require.False(t, isExpectedWrongSIDRejection(goodCtx, startup.ServerID(1), status.Error(codes.FailedPrecondition, "invalid probe context")))
 	})
 }
 

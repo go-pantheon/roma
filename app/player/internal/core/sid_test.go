@@ -258,33 +258,38 @@ func TestPlayerSIDConcurrentFirstConnectAndUnknownRelease(t *testing.T) {
 
 	t.Run("concurrent_cold_wrong_doc_single_acquire_and_release", func(t *testing.T) {
 		t.Parallel()
-		r := &sidTestRepo{
-			doc:          committedPlayerWithSID(t, 1),
-			acquireBlock: make(chan struct{}),
-			acquireHit:   make(chan struct{}, 1),
-		}
-		m, stop := NewManagerWithSID(slog.Default(), &r.node, domain.NewUserDomain(r), startup.ServerID(7))
-		defer stop()
+		synctest.Test(t, func(t *testing.T) {
+			r := &sidTestRepo{
+				doc:          committedPlayerWithSID(t, 1),
+				acquireBlock: make(chan struct{}),
+				acquireHit:   make(chan struct{}, 1),
+			}
+			m, stop := NewManagerWithSID(slog.Default(), &r.node, domain.NewUserDomain(r), startup.ServerID(7))
+			defer stop()
 
-		const callers = 8
-		errs := make([]error, callers)
-		var wg sync.WaitGroup
-		for i := range callers {
-			wg.Go(func() {
-				_, errs[i] = m.Connect(gateWithSID(t.Context(), "7"), 17, NewResponser(mockSendFunc))
-			})
-		}
-		<-r.acquireHit
-		close(r.acquireBlock)
-		wg.Wait()
+			const callers = 8
+			errs := make([]error, callers)
+			var wg sync.WaitGroup
+			for i := range callers {
+				wg.Go(func() {
+					_, errs[i] = m.Connect(gateWithSID(t.Context(), "7"), 17, NewResponser(mockSendFunc))
+				})
+			}
+			<-r.acquireHit
+			// Wait until the leader is blocked in Acquire and all 7 followers
+			// are durably blocked on the shared flight before unblocking.
+			synctest.Wait()
+			close(r.acquireBlock)
+			wg.Wait()
 
-		for _, err := range errs {
-			require.ErrorIs(t, err, ownership.ErrWrongServer)
-		}
-		require.Equal(t, 1, r.acquires)
-		require.Empty(t, r.writes)
-		require.Equal(t, []int64{100}, r.releases)
-		require.True(t, r.node.Valid())
+			for _, err := range errs {
+				require.ErrorIs(t, err, ownership.ErrWrongServer)
+			}
+			require.Equal(t, 1, r.acquires)
+			require.Empty(t, r.writes)
+			require.Equal(t, []int64{100}, r.releases)
+			require.True(t, r.node.Valid())
+		})
 	})
 
 	t.Run("cold_wrong_doc_release_unknown_retires_node", func(t *testing.T) {

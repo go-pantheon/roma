@@ -1,5 +1,5 @@
 """Unit tests for run.py --guild orchestration and strict validation."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import os
 from pathlib import Path
@@ -1040,6 +1040,233 @@ class RunSidOrchestrationTests(unittest.TestCase):
                     bad = self._run_cli(pkg, "--sid", *conflict)
                     self.assertEqual(bad.returncode, 2)
                     self.assertEqual(bad.stdout, "")
+
+    def test_never_echoes_unparsed_account_tickets_on_nonzero_bad_json_or_timeout(self):
+        # 1) Account nonzero exit & 2) Account bad JSON — both default and --verbose.
+        for case_name, payload, exit_code, expected_stage, sim_ticket in (
+            (
+                "account_nonzero",
+                '{"uid":1114368,"color":"blue","sid":7,"login_token":"SIM-OUT-NONZERO","reissued_token":"SIM-OUT-NONZERO-2"}\n',
+                1,
+                "stage=account_issue",
+                "SIM-UNPARSED-TICKET-NONZERO",
+            ),
+            (
+                "account_bad_json",
+                '{"uid":1114368,"broken":"SIM-OUT-BADJSON"\n',
+                0,
+                "stage=account_parse",
+                "SIM-UNPARSED-TICKET-BADJSON",
+            ),
+        ):
+            for verbose_flag in ((), ("--verbose",)):
+                with self.subTest(case=case_name, verbose=bool(verbose_flag)), tempfile.TemporaryDirectory() as tmp:
+                    janus_called = Path(tmp) / "janus.called"
+                    pid_dir = Path(tmp) / "pids"
+                    pid_dir.mkdir()
+                    pkg_dir = Path(tmp) / "pkg"
+                    pkg_dir.mkdir()
+                    pkg = self._make_package(
+                        pkg_dir,
+                        self._default_player_body(
+                            pid_dir=pid_dir,
+                            sid7_stderr="SIM-P7-RAW-STDERR\n",
+                            sid1_stderr="SIM-P1-RAW-STDERR\n",
+                        ),
+                        self._default_account_body(
+                            json_payload=payload,
+                            stderr=f"account debug ticket={sim_ticket}\n",
+                            exit_code=exit_code,
+                        ),
+                        f"import pathlib\npathlib.Path({str(janus_called)!r}).write_text('yes', encoding='utf-8')\n",
+                    )
+                    res = self._run_cli(pkg, "--sid", *verbose_flag)
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertNotIn("SID_OK", res.stdout)
+                    self.assertIn(expected_stage, res.stderr)
+                    self.assertFalse(janus_called.exists())
+                    for forbidden in (
+                        sim_ticket,
+                        "SIM-OUT-NONZERO",
+                        "SIM-OUT-BADJSON",
+                        "SIM-P7-RAW-STDERR",
+                        "SIM-P1-RAW-STDERR",
+                        "account debug",
+                    ):
+                        self.assertNotIn(forbidden, res.stdout)
+                        self.assertNotIn(forbidden, res.stderr)
+                    for name in ("player-7.pid", "player-1.pid"):
+                        pid = int((pid_dir / name).read_text(encoding="utf-8"))
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(pid, 0)
+
+        # 3) Account timeout — simulated ticket flushed to stderr must never echo; all children reaped.
+        sim_timeout_ticket = "SIM-UNPARSED-TICKET-TIMEOUT"
+        for verbose in (False, True):
+            with self.subTest(case="account_timeout", verbose=verbose), tempfile.TemporaryDirectory() as tmp:
+                pid_dir = Path(tmp) / "pids"
+                pid_dir.mkdir()
+                pkg_dir = Path(tmp) / "pkg"
+                pkg_dir.mkdir()
+                acc_pid_file = pid_dir / "account.pid"
+                hanging_account = (
+                    "import os, sys, time\n"
+                    f"with open({str(acc_pid_file)!r}, 'w', encoding='utf-8') as f:\n"
+                    "    f.write(str(os.getpid()))\n"
+                    f"sys.stderr.write('timeout leak {sim_timeout_ticket}\\n')\n"
+                    "sys.stderr.flush()\n"
+                    "time.sleep(30)\n"
+                )
+                pkg = self._make_package(
+                    pkg_dir,
+                    self._default_player_body(
+                        pid_dir=pid_dir,
+                        sid7_stderr="SIM-P7-TIMEOUT-STDERR\n",
+                        sid1_stderr="SIM-P1-TIMEOUT-STDERR\n",
+                    ),
+                    hanging_account,
+                    self._default_janus_body(),
+                )
+                out_buf = io.StringIO()
+                err_buf = io.StringIO()
+                with redirect_stdout(out_buf), redirect_stderr(err_buf), self.assertRaises(TimeoutError) as ctx:
+                    run.run_sid(
+                        verbose,
+                        root=pkg,
+                        ready_timeout=5,
+                        account_timeout=1.0,
+                        janus_timeout=5,
+                        shutdown_timeout=2,
+                    )
+                self.assertIn("stage=account_issue", str(ctx.exception))
+                combined = out_buf.getvalue() + err_buf.getvalue() + str(ctx.exception)
+                for forbidden in (
+                    "SID_OK",
+                    sim_timeout_ticket,
+                    "timeout leak",
+                    "SIM-P7-TIMEOUT-STDERR",
+                    "SIM-P1-TIMEOUT-STDERR",
+                ):
+                    self.assertNotIn(forbidden, combined)
+                if verbose:
+                    self.assertIn("sid stage=account_issue failed", err_buf.getvalue())
+                for name in ("account.pid", "player-7.pid", "player-1.pid"):
+                    pid_file = pid_dir / name
+                    self.assertTrue(pid_file.exists(), name)
+                    pid = int(pid_file.read_text(encoding="utf-8"))
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+
+    def test_adjacent_verbose_and_gateway_or_player_failures_never_echo_raw_child_output(self):
+        # Happy path with --verbose: none of the four children's raw stderr is echoed; only fixed stage lines.
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg_dir = Path(tmp) / "pkg"
+            pkg_dir.mkdir()
+            pkg = self._make_package(
+                pkg_dir,
+                self._default_player_body(
+                    sid7_stderr="RAW-P7-VERBOSE-SECRET\n",
+                    sid1_stderr="RAW-P1-VERBOSE-SECRET\n",
+                ),
+                self._default_account_body(stderr="RAW-ACCOUNT-VERBOSE-SECRET\n"),
+                self._default_janus_body(stderr="RAW-JANUS-VERBOSE-SECRET\n"),
+            )
+            res = self._run_cli(pkg, "--sid", "--verbose")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            check.verify_sid_demo_output(res.stdout, res.stderr, res.returncode)
+            self.assertEqual(
+                res.stderr.splitlines(),
+                [
+                    "sid stage=player7_ready ok",
+                    "sid stage=player1_ready ok",
+                    "sid stage=account_issue ok",
+                    "sid stage=janus_sid ok",
+                    "sid stage=player7_stop ok",
+                    "sid stage=player1_stop ok",
+                ],
+            )
+            for raw_marker in (
+                "RAW-P7-VERBOSE-SECRET",
+                "RAW-P1-VERBOSE-SECRET",
+                "RAW-ACCOUNT-VERBOSE-SECRET",
+                "RAW-JANUS-VERBOSE-SECRET",
+            ):
+                self.assertNotIn(raw_marker, res.stdout)
+                self.assertNotIn(raw_marker, res.stderr)
+
+        # Gateway failure (stdout + stderr contain unknown ticket) & timeout never echo raw output.
+        for verbose_flag in ((), ("--verbose",)):
+            with self.subTest(case="janus_failure", verbose=bool(verbose_flag)), tempfile.TemporaryDirectory() as tmp:
+                pkg_dir = Path(tmp) / "pkg"
+                pkg_dir.mkdir()
+                pkg = self._make_package(
+                    pkg_dir,
+                    self._default_player_body(sid7_stderr="RAW-P7-ON-JANUS-FAIL\n"),
+                    self._default_account_body(stderr="RAW-ACC-ON-JANUS-FAIL\n"),
+                    self._default_janus_body(
+                        stdout_bytes=b"RAW-JANUS-OUT-TICKET\n",
+                        stderr="RAW-JANUS-ERR-TICKET\n",
+                        exit_code=1,
+                    ),
+                )
+                res = self._run_cli(pkg, "--sid", *verbose_flag)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertNotIn("SID_OK", res.stdout)
+                self.assertIn("stage=janus_sid", res.stderr)
+                for forbidden in (
+                    "RAW-JANUS-OUT-TICKET",
+                    "RAW-JANUS-ERR-TICKET",
+                    "RAW-ACC-ON-JANUS-FAIL",
+                    "RAW-P7-ON-JANUS-FAIL",
+                ):
+                    self.assertNotIn(forbidden, res.stdout)
+                    self.assertNotIn(forbidden, res.stderr)
+
+        # Player bad READY (addr contains secret) & player stop failure never echo raw child output.
+        for case_name, player_kwargs, expected_stage, forbidden_marker in (
+            (
+                "player7_bad_ready",
+                {"sid7_ready": "READY RAW-READY-SECRET-TOKEN boot\n", "sid7_stderr": "RAW-P7-READY-ERR\n"},
+                "stage=player7_ready",
+                "RAW-READY-SECRET-TOKEN",
+            ),
+            (
+                "player7_stop_fail",
+                {"sid7_final": "RAW-P7-STOP-OUT-SECRET\n", "sid7_stderr": "RAW-P7-STOP-ERR-SECRET\n", "sid7_exit": 1},
+                "stage=player7_stop",
+                "RAW-P7-STOP-ERR-SECRET",
+            ),
+            (
+                "player1_stop_fail",
+                {"sid1_final": "RAW-P1-STOP-OUT-SECRET\n", "sid1_stderr": "RAW-P1-STOP-ERR-SECRET\n", "sid1_exit": 1},
+                "stage=player1_stop",
+                "RAW-P1-STOP-ERR-SECRET",
+            ),
+        ):
+            for verbose_flag in ((), ("--verbose",)):
+                with self.subTest(case=case_name, verbose=bool(verbose_flag)), tempfile.TemporaryDirectory() as tmp:
+                    pkg_dir = Path(tmp) / "pkg"
+                    pkg_dir.mkdir()
+                    pkg = self._make_package(
+                        pkg_dir,
+                        self._default_player_body(**player_kwargs),
+                        self._default_account_body(stderr="RAW-ACC-ON-PLAYER-FAIL\n"),
+                        self._default_janus_body(stderr="RAW-JANUS-ON-PLAYER-FAIL\n"),
+                    )
+                    res = self._run_cli(pkg, "--sid", *verbose_flag)
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn(expected_stage, res.stderr)
+                    for forbidden in (
+                        "SID_OK",
+                        forbidden_marker,
+                        "RAW-P7-READY-ERR",
+                        "RAW-P7-STOP-OUT-SECRET",
+                        "RAW-P1-STOP-OUT-SECRET",
+                        "RAW-ACC-ON-PLAYER-FAIL",
+                        "RAW-JANUS-ON-PLAYER-FAIL",
+                    ):
+                        self.assertNotIn(forbidden, res.stdout)
+                        self.assertNotIn(forbidden, res.stderr)
 
 
 if __name__ == "__main__":

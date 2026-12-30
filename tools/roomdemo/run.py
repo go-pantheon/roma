@@ -485,15 +485,6 @@ def _reject_duplicate_json_keys(pairs):
     return obj
 
 
-def _scrub_secrets(text, secret_values):
-    if not text or not secret_values:
-        return text
-    out = text
-    for secret in sorted({s for s in secret_values if s}, key=len, reverse=True):
-        out = out.replace(secret, "[REDACTED]")
-    return out
-
-
 def _contains_secret(data, secret_values):
     if not data or not secret_values:
         return False
@@ -506,6 +497,11 @@ def _contains_secret(data, secret_values):
         if secret and secret in data:
             return True
     return False
+
+
+def _emit_sid_stage(verbose, stage, status):
+    if verbose:
+        print(f"sid stage={stage} {status}", file=sys.stderr, flush=True)
 
 
 def _read_remaining_stdout(stream, deadline, stage, max_bytes=65536):
@@ -585,35 +581,35 @@ class _ManagedMemoryProc:
 
 def parse_sid_account_json(raw_stdout):
     if not raw_stdout or b"\r" in raw_stdout or not raw_stdout.endswith(b"\n"):
-        raise RuntimeError("账号服务输出必须为单行 LF 结尾 JSON")
+        raise RuntimeError("stage=account_parse 账号服务输出必须为单行 LF 结尾 JSON")
     if raw_stdout.count(b"\n") != 1:
-        raise RuntimeError("账号服务输出包含多余行")
+        raise RuntimeError("stage=account_parse 账号服务输出包含多余行")
     try:
         json_line = raw_stdout[:-1].decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise RuntimeError("账号服务输出不是合法 UTF-8") from exc
+    except UnicodeDecodeError:
+        raise RuntimeError("stage=account_parse 账号服务输出不是合法 UTF-8") from None
     try:
         doc = json.loads(json_line, object_pairs_hook=_reject_duplicate_json_keys)
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise RuntimeError("账号服务输出 JSON 格式无效") from exc
+    except (json.JSONDecodeError, ValueError):
+        raise RuntimeError("stage=account_parse 账号服务输出 JSON 格式无效") from None
     if not isinstance(doc, dict) or set(doc.keys()) != _SID_JSON_KEYS:
-        raise RuntimeError("账号服务输出 JSON 字段不匹配")
+        raise RuntimeError("stage=account_parse 账号服务输出 JSON 字段不匹配")
     if type(doc["uid"]) is not int or doc["uid"] != _SID_UID:
-        raise RuntimeError("账号服务返回的 UID 不符合预期")
+        raise RuntimeError("stage=account_parse 账号服务返回的 UID 不符合预期")
     if doc["color"] != _SID_COLOR:
-        raise RuntimeError("账号服务返回的 color 不符合预期")
+        raise RuntimeError("stage=account_parse 账号服务返回的 color 不符合预期")
     if type(doc["sid"]) is not int or doc["sid"] != _SID_TARGET:
-        raise RuntimeError("账号服务返回的 sid 不符合预期")
+        raise RuntimeError("stage=account_parse 账号服务返回的 sid 不符合预期")
     tokens = []
     for field in ("login_token", "reissued_token"):
         tok = doc[field]
         if not isinstance(tok, str) or not tok.strip() or "\r" in tok or "\n" in tok:
-            raise RuntimeError("账号服务返回的票据字段无效")
+            raise RuntimeError("stage=account_parse 账号服务返回的票据字段无效")
         tokens.append(tok)
     return json_line, tokens[0], tokens[1]
 
 
-def _finish_sid_player(managed, expected_marker, forbidden_markers, secret_values, shutdown_timeout, label):
+def _finish_sid_player(managed, expected_marker, forbidden_markers, secret_values, shutdown_timeout, label, stage):
     proc = managed.proc
     try:
         proc.stdin.write(b"STOP\n")
@@ -622,15 +618,25 @@ def _finish_sid_player(managed, expected_marker, forbidden_markers, secret_value
     except BrokenPipeError:
         pass
     deadline = time.monotonic() + shutdown_timeout
-    raw_out = _read_remaining_stdout(proc.stdout, deadline, f"{label}退出")
+    try:
+        raw_out = _read_remaining_stdout(proc.stdout, deadline, f"{label}退出")
+    except TimeoutError:
+        raise TimeoutError(f"stage={stage} 等待{label}退出超时") from None
+    except RuntimeError:
+        raise RuntimeError(f"stage={stage} {label}退出输出超出限制") from None
     remaining = max(0.05, deadline - time.monotonic())
     try:
         proc.wait(timeout=remaining)
-    except subprocess.TimeoutExpired as exc:
-        raise TimeoutError(f"等待{label}退出超时") from exc
+    except subprocess.TimeoutExpired:
+        raise TimeoutError(f"stage={stage} 等待{label}退出超时") from None
     stderr_text = managed.drain_stderr()
-    if _contains_secret(raw_out, secret_values) or _contains_secret(stderr_text, secret_values):
-        raise RuntimeError(f"{label}输出包含敏感凭据")
+    if (
+        _contains_secret(raw_out, secret_values)
+        or _contains_secret(stderr_text, secret_values)
+        or b"login_token" in raw_out
+        or b"reissued_token" in raw_out
+    ):
+        raise RuntimeError(f"stage={stage} {label}输出包含敏感凭据")
     lines = _split_strict_lf_lines(raw_out)
     marker_prefix = expected_marker.split(" ", 1)[0]
     ok = (
@@ -643,8 +649,8 @@ def _finish_sid_player(managed, expected_marker, forbidden_markers, secret_value
         and all(tok not in line for line in lines for tok in forbidden_markers)
     )
     if not ok:
-        raise RuntimeError(f"{label}未确认结束状态（期望末行 {expected_marker}）")
-    return lines[:-1], stderr_text
+        raise RuntimeError(f"stage={stage} {label}未确认结束状态（期望末行 {expected_marker}）")
+    return lines[:-1]
 
 
 def run_sid(verbose, root=HERE, ready_timeout=15, account_timeout=20,
@@ -655,11 +661,11 @@ def run_sid(verbose, root=HERE, ready_timeout=15, account_timeout=20,
     janus_bin = root / "janus-room"
     for binary in (player_bin, account_bin, janus_bin):
         if not binary.is_file() or binary.is_symlink():
-            raise FileNotFoundError(f"缺少可执行文件：{binary.name}")
+            raise FileNotFoundError(f"stage=binaries 缺少可执行文件：{binary.name}")
 
     aes_key = secrets.token_hex(16)
     if not _SID_KEY_RE.fullmatch(aes_key):
-        raise RuntimeError("内部密钥生成异常")
+        raise RuntimeError("stage=init 内部密钥生成异常")
     secret_values = [aes_key]
 
     env_sid7 = dict(os.environ, PANTHEON_SID=str(_SID_TARGET))
@@ -667,25 +673,41 @@ def run_sid(verbose, root=HERE, ready_timeout=15, account_timeout=20,
     print(_SID_BANNER, flush=True)
 
     succeeded = False
-    captured_stderrs = []
+    stage = "player7_ready"
     with (
         _ManagedMemoryProc([player_bin, "--sid-journey"], env=env_sid7) as player7,
         _ManagedMemoryProc([player_bin, "--sid-journey"], env=env_sid1) as player1,
     ):
         try:
-            raw_ready7 = read_event_line(player7.proc, ready_timeout, "7 服玩家启动")
+            stage = "player7_ready"
+            try:
+                raw_ready7 = read_event_line(player7.proc, ready_timeout, "7 服玩家启动")
+            except TimeoutError:
+                raise TimeoutError("stage=player7_ready 等待 7 服玩家启动超时") from None
             if player7.proc.poll() is not None:
-                raise RuntimeError("7 服玩家服务未确认启动")
-            addr7, boot7 = parse_ready_line(raw_ready7)
+                raise RuntimeError("stage=player7_ready 7 服玩家服务未确认启动")
+            try:
+                addr7, boot7 = parse_ready_line(raw_ready7)
+            except RuntimeError:
+                raise RuntimeError("stage=player7_ready 7 服玩家启动输出无效") from None
+            _emit_sid_stage(verbose, stage, "ok")
 
-            raw_ready1 = read_event_line(player1.proc, ready_timeout, "1 服玩家启动")
+            stage = "player1_ready"
+            try:
+                raw_ready1 = read_event_line(player1.proc, ready_timeout, "1 服玩家启动")
+            except TimeoutError:
+                raise TimeoutError("stage=player1_ready 等待 1 服玩家启动超时") from None
             if player1.proc.poll() is not None:
-                raise RuntimeError("1 服玩家服务未确认启动")
-            addr1, boot1 = parse_ready_line(raw_ready1)
-
+                raise RuntimeError("stage=player1_ready 1 服玩家服务未确认启动")
+            try:
+                addr1, boot1 = parse_ready_line(raw_ready1)
+            except RuntimeError:
+                raise RuntimeError("stage=player1_ready 1 服玩家启动输出无效") from None
             if addr7 == addr1:
-                raise RuntimeError("7 服与 1 服监听地址冲突")
+                raise RuntimeError("stage=player1_ready 7 服与 1 服监听地址冲突")
+            _emit_sid_stage(verbose, stage, "ok")
 
+            stage = "account_issue"
             try:
                 account_res = subprocess.run(
                     [account_bin, "--sid"],
@@ -694,25 +716,24 @@ def run_sid(verbose, root=HERE, ready_timeout=15, account_timeout=20,
                     env=env_sid7,
                     timeout=account_timeout,
                 )
-            except subprocess.TimeoutExpired as exc:
-                if exc.stderr:
-                    captured_stderrs.append(exc.stderr.decode("utf-8", errors="replace"))
-                raise TimeoutError("等待账号服务签发权威选服票据超时") from None
+            except subprocess.TimeoutExpired:
+                raise TimeoutError("stage=account_issue 等待账号服务签发权威选服票据超时") from None
 
             account_stderr = (account_res.stderr or b"").decode("utf-8", errors="replace")
-            if account_stderr:
-                captured_stderrs.append(account_stderr)
             if _contains_secret(account_stderr, secret_values):
-                raise RuntimeError("账号服务错误输出包含敏感凭据")
+                raise RuntimeError("stage=account_issue 账号服务错误输出包含敏感凭据")
             if account_res.returncode != 0 or "panic:" in account_stderr:
-                raise RuntimeError("账号服务未完成权威选服票据签发")
+                raise RuntimeError("stage=account_issue 账号服务未完成权威选服票据签发")
 
+            stage = "account_parse"
             raw_account_stdout = account_res.stdout or b""
             json_line, login_token, reissued_token = parse_sid_account_json(raw_account_stdout)
             secret_values.extend((json_line, login_token, reissued_token))
             if _contains_secret(account_stderr, secret_values):
-                raise RuntimeError("账号服务错误输出包含敏感凭据")
+                raise RuntimeError("stage=account_parse 账号服务错误输出包含敏感凭据")
+            _emit_sid_stage(verbose, "account_issue", "ok")
 
+            stage = "janus_sid"
             janus_stdin = (aes_key + "\n").encode("ascii") + raw_account_stdout
             try:
                 janus_res = subprocess.run(
@@ -729,17 +750,18 @@ def run_sid(verbose, root=HERE, ready_timeout=15, account_timeout=20,
                     env=env_sid7,
                     timeout=janus_timeout,
                 )
-            except subprocess.TimeoutExpired as exc:
-                if exc.stderr:
-                    captured_stderrs.append(exc.stderr.decode("utf-8", errors="replace"))
-                raise TimeoutError("等待网关权威选服演示超时") from None
+            except subprocess.TimeoutExpired:
+                raise TimeoutError("stage=janus_sid 等待网关权威选服演示超时") from None
 
             janus_stderr = (janus_res.stderr or b"").decode("utf-8", errors="replace")
-            if janus_stderr:
-                captured_stderrs.append(janus_stderr)
             raw_janus_stdout = janus_res.stdout or b""
-            if _contains_secret(raw_janus_stdout, secret_values) or _contains_secret(janus_stderr, secret_values):
-                raise RuntimeError("网关输出包含敏感凭据")
+            if (
+                _contains_secret(raw_janus_stdout, secret_values)
+                or _contains_secret(janus_stderr, secret_values)
+                or b"login_token" in raw_janus_stdout
+                or b"reissued_token" in raw_janus_stdout
+            ):
+                raise RuntimeError("stage=janus_sid 网关输出包含敏感凭据")
 
             janus_lines = _split_strict_lf_lines(raw_janus_stdout)
             janus_ok = (
@@ -751,29 +773,32 @@ def run_sid(verbose, root=HERE, ready_timeout=15, account_timeout=20,
                 and sum(1 for line in janus_lines if "SID_OK" in line) == 1
             )
             if not janus_ok:
-                if janus_lines is not None:
-                    safe = [line for line in janus_lines if "SID_OK" not in line]
-                    if safe:
-                        print(_scrub_secrets("\n".join(safe), secret_values), file=sys.stderr)
-                raise RuntimeError("网关权威选服演示未确认完成（期望末行 SID_OK 7）")
+                raise RuntimeError("stage=janus_sid 网关权威选服演示未确认完成（期望末行 SID_OK 7）")
+            _emit_sid_stage(verbose, stage, "ok")
 
-            p7_lines, _ = _finish_sid_player(
+            stage = "player7_stop"
+            p7_lines = _finish_sid_player(
                 player7,
                 f"SID_SAVED {_SID_TARGET}",
                 ("SID_REJECTED", "SID_OK"),
                 secret_values,
                 shutdown_timeout,
                 "7 服玩家服务",
+                stage,
             )
+            _emit_sid_stage(verbose, stage, "ok")
 
-            p1_lines, _ = _finish_sid_player(
+            stage = "player1_stop"
+            p1_lines = _finish_sid_player(
                 player1,
                 f"SID_REJECTED {_SID_WRONG}",
                 ("SID_SAVED", "SID_OK"),
                 secret_values,
                 shutdown_timeout,
                 "1 服玩家服务",
+                stage,
             )
+            _emit_sid_stage(verbose, stage, "ok")
 
             for line in (*janus_lines[:-1], *p7_lines, *p1_lines):
                 if line:
@@ -785,14 +810,9 @@ def run_sid(verbose, root=HERE, ready_timeout=15, account_timeout=20,
                     managed.proc.kill()
                     managed.proc.wait()
             for managed in (player7, player1):
-                err = managed.drain_stderr()
-                if err:
-                    captured_stderrs.append(err)
-            if verbose or not succeeded:
-                for err in captured_stderrs:
-                    scrubbed = _scrub_secrets(err, secret_values)
-                    if scrubbed:
-                        print(scrubbed, end="" if scrubbed.endswith("\n") else "\n", file=sys.stderr)
+                managed.drain_stderr()
+            if not succeeded:
+                _emit_sid_stage(verbose, stage, "failed")
 
     print(_SID_DONE_LINE, flush=True)
     print(f"SID_OK {_SID_TARGET}", flush=True)
