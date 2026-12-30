@@ -1265,19 +1265,21 @@ func verifyBlockedHeadDiagnosis(
 	if rep.Head == nil || rep.Head.Status != settlement.DeliveryDiagBlockedPrize || rep.Head.PrizeStatus != settlement.PrizeDiagExceedsItemMax || !rep.Head.Blocked {
 		return fmt.Errorf("毒单队首诊断异常: %+v", rep.Head)
 	}
-	if rep.Order == nil || rep.Order.Status != settlement.DeliveryDiagBlockedBehindHead || !rep.Order.BlockedByHead || rep.Order.HeadSeq != 101 {
+	if rep.Order == nil || rep.Order.Status != settlement.DeliveryDiagBlockedBehindHead || !rep.Order.Blocked || !rep.Order.BlockedByHead || rep.Order.HeadSeq == nil || *rep.Order.HeadSeq != 101 {
 		return fmt.Errorf("后单被挡诊断异常: %+v", rep.Order)
 	}
 
-	// 2. Corrupt head digest must not mask later healthy order.
-	corruptHead := settlement.SnapshotDeliveryRow(makeOrder(103, demoUID, "tx-diag-corrupt", map[int64]uint64{deliveryPrimaryItemID: 10}), false, nil)
+	// 2. Corrupt head (including seq=0 before laterGood seq=102) must block later order without masking it.
+	corruptHead := settlement.SnapshotDeliveryRow(makeOrder(0, demoUID, "tx-diag-corrupt", map[int64]uint64{deliveryPrimaryItemID: 10}), false, nil)
 	corruptHead.Digest = "tampered"
 	repCorrupt := settlement.DiagnoseDeliverySnapshot(demoUID, scope, 2, &corruptHead, &laterGood, true, lookup)
-	if repCorrupt.Head == nil || repCorrupt.Head.Status != settlement.DeliveryDiagCorruptRow || repCorrupt.Head.FrozenOK {
+	if repCorrupt.Head == nil || repCorrupt.Head.Seq == nil || *repCorrupt.Head.Seq != 0 || repCorrupt.Head.Status != settlement.DeliveryDiagCorruptRow || repCorrupt.Head.FrozenOK {
 		return fmt.Errorf("损坏队首诊断异常: %+v", repCorrupt.Head)
 	}
-	if repCorrupt.Order == nil || !repCorrupt.Order.Found || !repCorrupt.Order.FrozenOK {
-		return fmt.Errorf("损坏队首遮挡了后单诊断: %+v", repCorrupt.Order)
+	if repCorrupt.Order == nil || !repCorrupt.Order.Found || !repCorrupt.Order.FrozenOK ||
+		repCorrupt.Order.Status != settlement.DeliveryDiagBlockedBehindHead || !repCorrupt.Order.Blocked || !repCorrupt.Order.BlockedByHead ||
+		repCorrupt.Order.HeadSeq == nil || *repCorrupt.Order.HeadSeq != 0 {
+		return fmt.Errorf("损坏队首未正确阻断后单或遮挡后单诊断: %+v", repCorrupt.Order)
 	}
 	return nil
 }

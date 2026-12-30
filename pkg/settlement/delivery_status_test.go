@@ -57,7 +57,8 @@ func TestDiagnoseDeliverySnapshotMatrix(t *testing.T) {
 
 		rep := DiagnoseDeliverySnapshot(42, scope, 2, &head, &later, true, catalog)
 		require.NotNil(t, rep.Head)
-		require.EqualValues(t, 10, rep.Head.Seq)
+		require.NotNil(t, rep.Head.Seq)
+		require.EqualValues(t, 10, *rep.Head.Seq)
 		require.Equal(t, DeliveryDiagBlockedPrize, rep.Head.Status)
 		require.Equal(t, PrizeDiagExceedsItemMax, rep.Head.PrizeStatus)
 		require.True(t, rep.Head.Blocked)
@@ -65,12 +66,14 @@ func TestDiagnoseDeliverySnapshotMatrix(t *testing.T) {
 
 		require.NotNil(t, rep.Order)
 		require.True(t, rep.Order.Found)
-		require.EqualValues(t, 11, rep.Order.Seq)
+		require.NotNil(t, rep.Order.Seq)
+		require.EqualValues(t, 11, *rep.Order.Seq)
 		require.Equal(t, DeliveryDiagBlockedBehindHead, rep.Order.Status)
 		require.Equal(t, PrizeDiagOK, rep.Order.PrizeStatus)
 		require.True(t, rep.Order.Blocked)
 		require.True(t, rep.Order.BlockedByHead)
-		require.EqualValues(t, 10, rep.Order.HeadSeq)
+		require.NotNil(t, rep.Order.HeadSeq)
+		require.EqualValues(t, 10, *rep.Order.HeadSeq)
 
 		raw, err := json.Marshal(rep)
 		require.NoError(t, err)
@@ -94,7 +97,58 @@ func TestDiagnoseDeliverySnapshotMatrix(t *testing.T) {
 		require.Equal(t, DeliveryDiagBlockedBehindHead, rep.Order.Status)
 		require.True(t, rep.Order.FrozenOK)
 		require.True(t, rep.Order.BlockedByHead)
-		require.EqualValues(t, 20, rep.Order.HeadSeq)
+		require.NotNil(t, rep.Order.HeadSeq)
+		require.EqualValues(t, 20, *rep.Order.HeadSeq)
+	})
+
+	t.Run("non_positive_head_seq_blocks_later_order_and_preserves_zero_head_seq", func(t *testing.T) {
+		t.Parallel()
+		for _, badSeq := range []int64{0, -5} {
+			head := SnapshotDeliveryRow(makeOrder(badSeq, 42, "tx-bad-seq-head", map[int64]uint64{1: 10}), false, nil)
+			later := SnapshotDeliveryRow(makeOrder(8, 42, "tx-good-seq-8", map[int64]uint64{1: 10}), false, nil)
+			doneOrder := makeOrder(9, 42, "tx-done-seq-9", map[int64]uint64{1: 10})
+			doneRow := SnapshotDeliveryRow(doneOrder, true, &DeliveryProof{
+				Order:        doneOrder,
+				Version:      3,
+				Epoch:        1,
+				BootID:       "boot-1",
+				ActivationID: "act-1",
+			})
+
+			repLater := DiagnoseDeliverySnapshot(42, scope, 2, &head, &later, true, catalog)
+			require.NotNil(t, repLater.Head)
+			require.NotNil(t, repLater.Head.Seq)
+			require.Equal(t, badSeq, *repLater.Head.Seq)
+			require.Equal(t, DeliveryDiagCorruptRow, repLater.Head.Status)
+			require.True(t, repLater.Head.Blocked)
+			require.NotNil(t, repLater.Order)
+			require.Equal(t, DeliveryDiagBlockedBehindHead, repLater.Order.Status)
+			require.True(t, repLater.Order.Blocked)
+			require.True(t, repLater.Order.BlockedByHead)
+			require.NotNil(t, repLater.Order.HeadSeq)
+			require.Equal(t, badSeq, *repLater.Order.HeadSeq)
+
+			raw, err := json.Marshal(repLater)
+			require.NoError(t, err)
+			if badSeq == 0 {
+				require.Contains(t, string(raw), `"seq":0`)
+				require.Contains(t, string(raw), `"head_seq":0`)
+			}
+
+			// Querying the non-positive head itself is not marked blocked_by_head.
+			repSame := DiagnoseDeliverySnapshot(42, scope, 2, &head, &head, true, catalog)
+			require.Equal(t, DeliveryDiagCorruptRow, repSame.Order.Status)
+			require.True(t, repSame.Order.Blocked)
+			require.False(t, repSame.Order.BlockedByHead)
+			require.Nil(t, repSame.Order.HeadSeq)
+
+			// Delivered order is unaffected by non-positive pending head.
+			repDone := DiagnoseDeliverySnapshot(42, scope, 2, &head, &doneRow, true, catalog)
+			require.Equal(t, DeliveryDiagDelivered, repDone.Order.Status)
+			require.True(t, repDone.Order.ProofValid)
+			require.False(t, repDone.Order.BlockedByHead)
+			require.Nil(t, repDone.Order.HeadSeq)
+		}
 	})
 
 	t.Run("delivered_valid_proof_survives_catalog_change_or_missing_catalog", func(t *testing.T) {

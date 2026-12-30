@@ -204,7 +204,9 @@ WHERE scope=$1 AND store='GooglePlay' AND trans_id='tx-corrupt-head-77'`, scope)
 		require.True(t, rep.Order.Found)
 		require.Equal(t, settlement.DeliveryDiagBlockedBehindHead, rep.Order.Status)
 		require.True(t, rep.Order.BlockedByHead)
-		require.Equal(t, rep.Head.Seq, rep.Order.HeadSeq)
+		require.NotNil(t, rep.Head.Seq)
+		require.NotNil(t, rep.Order.HeadSeq)
+		require.Equal(t, *rep.Head.Seq, *rep.Order.HeadSeq)
 		require.NotContains(t, raw, "tx-poison-secret-42")
 		require.NotContains(t, raw, "tx-later-secret-42")
 		require.NotContains(t, raw, scope)
@@ -285,4 +287,83 @@ WHERE scope=$1 AND store='GooglePlay' AND trans_id='tx-corrupt-head-77'`, scope)
 		`SELECT string_agg(seq::text || ':' || state || ':' || digest, ',' ORDER BY seq) FROM payment_deliveries`,
 	).Scan(&afterDigestSum))
 	require.Equal(t, beforeDigestSum, afterDigestSum)
+
+	// Counterexample on raw schema: seq=0 and negative seq corrupt heads must block healthy later seq=8 order
+	// (matching NextPending ORDER BY seq ASC stopping on non-positive seq), while leaving same-row and delivered unaffected.
+	seedOrder(88, pkg.StoreGoogle, "tx-uid88-seq8", 1, 99, map[int64]uint64{1: 500})
+	seedOrder(88, pkg.StoreApple, "tx-uid88-done", 1, 99, map[int64]uint64{1: 500})
+	// Ack tx-uid88-done cleanly by setting seq=8 on tx-uid88-seq8 and acking tx-uid88-done via formal DeliveryStore after ordering.
+	done88 := settlement.Delivery{
+		Scope:   scope,
+		Store:   string(pkg.StoreApple),
+		TransID: "tx-uid88-done",
+		UID:     88,
+		Seq:     9,
+		Product: 1,
+		Cents:   99,
+		Prize:   map[int64]uint64{1: 500},
+	}
+	_, err = adminDB.ExecContext(ctx, `UPDATE payment_deliveries SET seq=8 WHERE scope=$1 AND store='GooglePlay' AND trans_id='tx-uid88-seq8'`, scope)
+	require.NoError(t, err)
+	_, err = adminDB.ExecContext(ctx, `UPDATE payment_deliveries SET seq=9 WHERE scope=$1 AND store='AppleAppStore' AND trans_id='tx-uid88-done'`, scope)
+	require.NoError(t, err)
+	require.NoError(t, adminStore.Ack(ctx, settlement.DeliveryProof{
+		Order:        done88,
+		Version:      3,
+		Epoch:        1,
+		BootID:       "boot-88",
+		ActivationID: "act-88",
+	}))
+
+	_, err = adminDB.ExecContext(ctx, `INSERT INTO payment_deliveries(seq,scope,store,trans_id,uid,product,cents,prize,digest,state)
+VALUES (0,$1,'GooglePlay','tx-uid88-seq0',88,1,99,'{"1":100}'::jsonb,'corrupt-seq0-digest','pending')`, scope)
+	require.NoError(t, err)
+
+	// Confirm real NextPending actually stops with ErrConflict on seq=0 head.
+	_, err = adminStore.NextPending(ctx, 88)
+	require.ErrorIs(t, err, settlement.ErrConflict)
+
+	rep88Later, raw88Later, err := invokeDeliveryStatusCLI(t, cfgDir, catalogDir, `{"uid":88,"store":"GooglePlay","transaction":"tx-uid88-seq8"}`)
+	require.NoError(t, err, raw88Later)
+	require.NotNil(t, rep88Later.Head)
+	require.NotNil(t, rep88Later.Head.Seq)
+	require.EqualValues(t, 0, *rep88Later.Head.Seq)
+	require.Equal(t, settlement.DeliveryDiagCorruptRow, rep88Later.Head.Status)
+	require.True(t, rep88Later.Head.Blocked)
+	require.NotNil(t, rep88Later.Order)
+	require.NotNil(t, rep88Later.Order.Seq)
+	require.EqualValues(t, 8, *rep88Later.Order.Seq)
+	require.Equal(t, settlement.DeliveryDiagBlockedBehindHead, rep88Later.Order.Status)
+	require.True(t, rep88Later.Order.Blocked)
+	require.True(t, rep88Later.Order.BlockedByHead)
+	require.NotNil(t, rep88Later.Order.HeadSeq)
+	require.EqualValues(t, 0, *rep88Later.Order.HeadSeq)
+	require.Contains(t, raw88Later, `"seq":0`)
+	require.Contains(t, raw88Later, `"head_seq":0`)
+
+	rep88Same, raw88Same, err := invokeDeliveryStatusCLI(t, cfgDir, catalogDir, `{"uid":88,"store":"GooglePlay","transaction":"tx-uid88-seq0"}`)
+	require.NoError(t, err, raw88Same)
+	require.Equal(t, settlement.DeliveryDiagCorruptRow, rep88Same.Order.Status)
+	require.True(t, rep88Same.Order.Blocked)
+	require.False(t, rep88Same.Order.BlockedByHead)
+	require.Nil(t, rep88Same.Order.HeadSeq)
+
+	rep88Done, raw88Done, err := invokeDeliveryStatusCLI(t, cfgDir, catalogDir, `{"uid":88,"store":"AppleAppStore","transaction":"tx-uid88-done"}`)
+	require.NoError(t, err, raw88Done)
+	require.Equal(t, settlement.DeliveryDiagDelivered, rep88Done.Order.Status)
+	require.True(t, rep88Done.Order.ProofValid)
+	require.False(t, rep88Done.Order.BlockedByHead)
+	require.Nil(t, rep88Done.Order.HeadSeq)
+
+	// Negative seq head (-2) also blocks seq=8 and reports head_seq=-2.
+	_, err = adminDB.ExecContext(ctx, `UPDATE payment_deliveries SET seq=-2 WHERE scope=$1 AND store='GooglePlay' AND trans_id='tx-uid88-seq0'`, scope)
+	require.NoError(t, err)
+	rep88Neg, raw88Neg, err := invokeDeliveryStatusCLI(t, cfgDir, catalogDir, `{"uid":88,"store":"GooglePlay","transaction":"tx-uid88-seq8"}`)
+	require.NoError(t, err, raw88Neg)
+	require.Equal(t, settlement.DeliveryDiagBlockedBehindHead, rep88Neg.Order.Status)
+	require.True(t, rep88Neg.Order.Blocked)
+	require.True(t, rep88Neg.Order.BlockedByHead)
+	require.NotNil(t, rep88Neg.Order.HeadSeq)
+	require.EqualValues(t, -2, *rep88Neg.Order.HeadSeq)
+	require.Contains(t, raw88Neg, `"head_seq":-2`)
 }

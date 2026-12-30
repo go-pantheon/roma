@@ -109,12 +109,12 @@ func SnapshotDeliveryRow(order Delivery, delivered bool, proof *DeliveryProof) D
 // targeted order without exposing raw transaction IDs, scopes, or node tokens.
 type DeliveryRecordDiagnosis struct {
 	Found         bool   `json:"found"`
-	Seq           int64  `json:"seq,omitempty"`
+	Seq           *int64 `json:"seq,omitempty"`
 	State         string `json:"state,omitempty"`
 	Status        string `json:"status"`
 	Blocked       bool   `json:"blocked"`
 	BlockedByHead bool   `json:"blocked_by_head,omitempty"`
-	HeadSeq       int64  `json:"head_seq,omitempty"`
+	HeadSeq       *int64 `json:"head_seq,omitempty"`
 	FrozenOK      bool   `json:"frozen_ok"`
 	PrizeStatus   string `json:"prize_status,omitempty"`
 	ProofValid    bool   `json:"proof_valid"`
@@ -173,9 +173,10 @@ func diagnoseDeliveryRow(
 	head *DeliveryRecordDiagnosis,
 	itemMax ItemMaxLookup,
 ) DeliveryRecordDiagnosis {
+	seqVal := row.Seq
 	diag := DeliveryRecordDiagnosis{
 		Found: true,
-		Seq:   row.Seq,
+		Seq:   &seqVal,
 		State: row.State,
 	}
 	prize, prizeErr := decodeRawPrize(row.PrizeRaw)
@@ -254,10 +255,11 @@ func diagnosePendingRow(
 	head *DeliveryRecordDiagnosis,
 	itemMax ItemMaxLookup,
 ) DeliveryRecordDiagnosis {
-	behindHead := head != nil && head.Found && head.Seq > 0 && row.Seq > 0 && head.Seq < row.Seq
+	behindHead := head != nil && head.Found && head.Seq != nil && *head.Seq < row.Seq
 	if behindHead {
 		diag.BlockedByHead = true
-		diag.HeadSeq = head.Seq
+		hs := *head.Seq
+		diag.HeadSeq = &hs
 	}
 	hasStrayProof := row.DeliveredAtSet || row.ProofVersion != nil || row.ProofEpoch != nil ||
 		row.ProofBootID != nil || row.ProofActivationID != nil
