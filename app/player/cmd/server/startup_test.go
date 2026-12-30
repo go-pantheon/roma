@@ -62,8 +62,8 @@ func TestPlayerConfigLoadValidationAndLogRestoration(t *testing.T) {
 	var bc conf.Bootstrap
 	var rc conf.Registry
 	require.NoError(t, loadPlayerConfig(absConf, &bc, &rc))
-	require.NoError(t, validatePlayerBootstrap(&bc, false))
-	require.NoError(t, validatePlayerBootstrap(&bc, true))
+	require.NoError(t, validatePlayerBootstrap(&bc, &rc, false))
+	require.NoError(t, validatePlayerBootstrap(&bc, nil, true))
 	require.Equal(t, "roma.player.service", bc.GetLabel().GetService())
 	require.Equal(t, "127.0.0.1:6379", bc.GetData().GetRedis().GetAddr())
 
@@ -111,7 +111,7 @@ etcd: "not-a-registry-object"
 
 	var bc conf.Bootstrap
 	require.NoError(t, loadPlayerConfig(dir, &bc))
-	require.NoError(t, validatePlayerBootstrap(&bc, true))
+	require.NoError(t, validatePlayerBootstrap(&bc, nil, true))
 
 	var rc conf.Registry
 	err := loadPlayerConfig(dir, &bc, &rc)
@@ -119,6 +119,48 @@ etcd: "not-a-registry-object"
 	stage, ok := startup.StageOf(err)
 	require.True(t, ok)
 	require.Equal(t, startup.StageConfigScan, stage)
+}
+
+//nolint:paralleltest // mutates process env.
+func TestPlayerMissingEtcdRejectedBeforeSchemaVerify(t *testing.T) {
+	dir := t.TempDir()
+	// Full bootstrap config except etcd is omitted; must fail with config_required
+	// before schema.Verify attempts any DB connection.
+	yaml := `label:
+  service: "roma.player.service"
+  profile: "DEV"
+  color: "local"
+  version: "v0.0.1"
+  node: "player-0"
+trace:
+  endpoint: "otel:4318"
+log:
+  type: "json"
+  level: "error"
+server:
+  health: "0.0.0.0:8000"
+  http:
+    addr: "127.0.0.1:8100"
+  grpc:
+    addr: "127.0.0.1:9100"
+data:
+  postgresql:
+    source: "postgresql://127.0.0.1:1/pantheon"
+    database: "pantheon"
+  mongo:
+    source: "127.0.0.1:1/pantheon"
+    database: "pantheon"
+  redis:
+    addr: "127.0.0.1:1"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(yaml), 0o600))
+	t.Setenv("PANTHEON_SCHEMA_MODE", "verify")
+
+	err := run([]string{"-conf", dir})
+	require.Error(t, err)
+	stage, ok := startup.StageOf(err)
+	require.True(t, ok)
+	require.Equal(t, startup.StageConfigRequired, stage)
 }
 
 type lockedBuffer struct {
@@ -275,7 +317,7 @@ func TestPlayerStartupFailureCLIContract(t *testing.T) {
 	if flag.NArg() >= 2 && flag.Arg(0) == "player-startup-helper" {
 		os.Args = append([]string{"player"}, flag.Args()[1:]...)
 		main()
-		return
+		os.Exit(0)
 	}
 	t.Parallel()
 
@@ -361,6 +403,22 @@ func TestPlayerStartupFailureCLIContract(t *testing.T) {
 			for _, bad := range tc.forbidden {
 				require.NotContains(t, stderr.String(), bad)
 			}
+		})
+	}
+
+	for _, flagArg := range []string{"-h", "--help"} {
+		t.Run("help_"+flagArg, func(t *testing.T) {
+			t.Parallel()
+			cmd := exec.CommandContext(t.Context(), binary, "-test.run=^TestPlayerStartupFailureCLIContract$", "--", "player-startup-helper", flagArg) // #nosec G204 -- Re-exec this test binary with fixed help flag.
+			cmd.Env = []string{}
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			require.NoError(t, cmd.Run())
+			require.Empty(t, stdout.String())
+			require.Contains(t, stderr.String(), "Usage of player:")
+			require.Contains(t, stderr.String(), "-conf")
+			require.Contains(t, stderr.String(), "-gamedata")
 		})
 	}
 }

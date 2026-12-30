@@ -273,11 +273,11 @@ func run(op, path, dir string, in io.Reader, out io.Writer) (err error) {
 	confDB := bc.GetData().GetPostgresql()
 	pool, cleanup, err := pg.NewPool(pg.NewConfig(confDB.Source, confDB.Database))
 	if err != nil {
-		return err
+		return startup.Fail(startup.StageDependencyInit, err)
 	}
 	defer cleanup()
 	if pool.Config().ConnConfig.Database != confDB.Database {
-		return errors.New("database mismatch")
+		return startup.Fail(startup.StageDependencyInit, errors.New("database mismatch"))
 	}
 	logState.Restore()
 	var ctx context.Context
@@ -317,12 +317,21 @@ func report(err error) string {
 	}
 }
 
+const settleUsage = "usage: settle [flags] init|authorize|purchase|order|cancel-order|entitlement|register|settle|cancel|match|recover|worker"
+
 func runCLI(args []string, in io.Reader, out io.Writer) error {
 	flags := flag.NewFlagSet("settle", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	path := flags.String("conf", "app/player/configs", "player configuration")
 	dir := flags.String("gamedata", "gen/gamedata/json", "catalog directory")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 1 {
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			startup.WriteUsage(os.Stderr, settleUsage, flags)
+			return nil
+		}
+		return startup.Fail(startup.StageArguments, errors.New("invalid settle arguments"))
+	}
+	if flags.NArg() != 1 {
 		return startup.Fail(startup.StageArguments, errors.New("invalid settle arguments"))
 	}
 	return run(flags.Arg(0), *path, *dir, in, out)

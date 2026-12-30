@@ -115,7 +115,14 @@ func runArgs(args []string) error {
 	flags.SetOutput(io.Discard)
 	path := flags.String("conf", "app/broadcaster/configs", "config path")
 	flags.String("gamedata", "gen/gamedata/json", "gamedata path")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			startup.WriteUsage(os.Stderr, "Usage of broadcaster:", flags)
+			return nil
+		}
+		return startup.Fail(startup.StageArguments, errors.New("invalid broadcaster arguments"))
+	}
+	if flags.NArg() != 0 {
 		return startup.Fail(startup.StageArguments, errors.New("invalid broadcaster arguments"))
 	}
 	return run(*path)
@@ -136,7 +143,7 @@ func loadConfig(path string, bc *conf.Bootstrap, rc *conf.Registry) error {
 	)
 }
 
-func validateBroadcasterBootstrap(bc *conf.Bootstrap) error {
+func validateBroadcasterBootstrap(bc *conf.Bootstrap, rc *conf.Registry) error {
 	if bc == nil {
 		return errors.New("missing broadcaster bootstrap configuration")
 	}
@@ -147,6 +154,9 @@ func validateBroadcasterBootstrap(bc *conf.Bootstrap) error {
 		bc.Server.GetHealth() == "" || bc.Server.GetHttp().GetAddr() == "" || bc.Server.GetGrpc().GetAddr() == "" ||
 		bc.Data.GetRedis().GetAddr() == "" || bc.Trace == nil || bc.Log == nil {
 		return errors.New("incomplete broadcaster configuration")
+	}
+	if _, err := ownership.ParseRegistryEnv(rc.GetEtcd().GetEndpoints()); err != nil {
+		return err
 	}
 	return nil
 }
@@ -170,7 +180,7 @@ func run(path string) (err error) {
 	if err := loadConfig(path, &bc, &rc); err != nil {
 		return err
 	}
-	if err := validateBroadcasterBootstrap(&bc); err != nil {
+	if err := validateBroadcasterBootstrap(&bc, &rc); err != nil {
 		return startup.Fail(startup.StageConfigRequired, err)
 	}
 	healthServer, err := admission.NewHealthServer(server.ServiceName, bc.Label.Service, bc.Label.Node,

@@ -62,7 +62,7 @@ func TestRoomConfigSnapshotValidationAndLogRestoration(t *testing.T) {
 	var bc conf.Bootstrap
 	var rc conf.Registry
 	require.NoError(t, loadRoomConfig(absConf, &bc, &rc))
-	require.NoError(t, validateRoomBootstrap(&bc))
+	require.NoError(t, validateRoomBootstrap(&bc, &rc))
 	require.Equal(t, "roma.room.service", bc.GetLabel().GetService())
 	require.Equal(t, "127.0.0.1:6379", bc.GetData().GetRedis().GetAddr())
 
@@ -79,6 +79,43 @@ func TestRoomConfigSnapshotValidationAndLogRestoration(t *testing.T) {
 func TestRoomRequiredValidatedBeforeSchemaVerify(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("{}\n"), 0o600))
+	t.Setenv("PANTHEON_SCHEMA_MODE", "verify")
+
+	err := run([]string{"-conf", dir})
+	require.Error(t, err)
+	stage, ok := startup.StageOf(err)
+	require.True(t, ok)
+	require.Equal(t, startup.StageConfigRequired, stage)
+}
+
+//nolint:paralleltest // mutates process env.
+func TestRoomMissingEtcdRejectedBeforeSchemaVerify(t *testing.T) {
+	dir := t.TempDir()
+	yaml := `label:
+  service: "roma.room.service"
+  profile: "DEV"
+  color: "local"
+  version: "v0.0.1"
+  node: "room-0"
+trace:
+  endpoint: "otel:4318"
+log:
+  type: "json"
+  level: "error"
+server:
+  health: "0.0.0.0:8000"
+  http:
+    addr: "127.0.0.1:8100"
+  grpc:
+    addr: "127.0.0.1:9100"
+data:
+  mongo:
+    source: "127.0.0.1:1/pantheon"
+    database: "pantheon"
+  redis:
+    addr: "127.0.0.1:1"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(yaml), 0o600))
 	t.Setenv("PANTHEON_SCHEMA_MODE", "verify")
 
 	err := run([]string{"-conf", dir})
@@ -240,7 +277,7 @@ func TestRoomStartupFailureCLIContract(t *testing.T) {
 	if flag.NArg() >= 2 && flag.Arg(0) == "room-startup-helper" {
 		os.Args = append([]string{"room"}, flag.Args()[1:]...)
 		main()
-		return
+		os.Exit(0)
 	}
 	t.Parallel()
 
@@ -326,6 +363,22 @@ func TestRoomStartupFailureCLIContract(t *testing.T) {
 			for _, bad := range tc.forbidden {
 				require.NotContains(t, stderr.String(), bad)
 			}
+		})
+	}
+
+	for _, flagArg := range []string{"-h", "--help"} {
+		t.Run("help_"+flagArg, func(t *testing.T) {
+			t.Parallel()
+			cmd := exec.CommandContext(t.Context(), binary, "-test.run=^TestRoomStartupFailureCLIContract$", "--", "room-startup-helper", flagArg) // #nosec G204 -- Re-exec this test binary with fixed help flag.
+			cmd.Env = []string{}
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			require.NoError(t, cmd.Run())
+			require.Empty(t, stdout.String())
+			require.Contains(t, stderr.String(), "Usage of room:")
+			require.Contains(t, stderr.String(), "-conf")
+			require.Contains(t, stderr.String(), "-gamedata")
 		})
 	}
 }

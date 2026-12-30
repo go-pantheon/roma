@@ -142,7 +142,7 @@ func loadRoomConfig(confPath string, bc *conf.Bootstrap, rc *conf.Registry) erro
 	)
 }
 
-func validateRoomBootstrap(bc *conf.Bootstrap) error {
+func validateRoomBootstrap(bc *conf.Bootstrap, rc *conf.Registry) error {
 	if bc == nil || bc.Label == nil || bc.Data == nil || bc.Server == nil || bc.Trace == nil || bc.Log == nil {
 		return errors.New("missing room service configuration")
 	}
@@ -152,6 +152,9 @@ func validateRoomBootstrap(bc *conf.Bootstrap) error {
 		bc.Data.GetRedis().GetAddr() == "" ||
 		bc.Server.GetHttp().GetAddr() == "" || bc.Server.GetGrpc().GetAddr() == "" {
 		return errors.New("incomplete room service configuration")
+	}
+	if _, err := ownership.ParseRegistryEnv(rc.GetEtcd().GetEndpoints()); err != nil {
+		return err
 	}
 	return nil
 }
@@ -219,8 +222,15 @@ func run(args []string) (err error) {
 	flags := flag.NewFlagSet("room", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	confPath := flags.String("conf", "app/room/configs", "config path, eg: -conf config.yaml")
-	gameDataDir := flags.String("gamedata", "gen/gamedata/json", "gamedata path, eg: -gamedata json")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+	gameDataDir := flags.String("gamedata", "gen/gamedata/json", "config path, eg: -gamedata json")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			startup.WriteUsage(os.Stderr, "Usage of room:", flags)
+			return nil
+		}
+		return startup.Fail(startup.StageArguments, errors.New("invalid room arguments"))
+	}
+	if flags.NArg() != 0 {
 		return startup.Fail(startup.StageArguments, errors.New("invalid room arguments"))
 	}
 	if _, err := admission.SchemaMode(false); err != nil {
@@ -245,7 +255,7 @@ func run(args []string) (err error) {
 	if err := loadRoomConfig(absConf, &bc, &rc); err != nil {
 		return err
 	}
-	if err := validateRoomBootstrap(&bc); err != nil {
+	if err := validateRoomBootstrap(&bc, &rc); err != nil {
 		return startup.Fail(startup.StageConfigRequired, err)
 	}
 	return serveRoom(&bc, &rc, absGameData, logState)

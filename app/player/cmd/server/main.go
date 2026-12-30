@@ -119,7 +119,7 @@ func loadPlayerConfig(confPath string, targets ...any) error {
 	)
 }
 
-func validatePlayerBootstrap(bc *conf.Bootstrap, initialize bool) error {
+func validatePlayerBootstrap(bc *conf.Bootstrap, rc *conf.Registry, initialize bool) error {
 	if bc == nil || bc.Data == nil {
 		return errors.New("missing player data configuration")
 	}
@@ -137,6 +137,9 @@ func validatePlayerBootstrap(bc *conf.Bootstrap, initialize bool) error {
 		bc.Server == nil || bc.Server.GetHttp().GetAddr() == "" || bc.Server.GetGrpc().GetAddr() == "" ||
 		bc.Trace == nil || bc.Log == nil {
 		return errors.New("incomplete player service configuration")
+	}
+	if _, err := ownership.ParseRegistryEnv(rc.GetEtcd().GetEndpoints()); err != nil {
+		return err
 	}
 	return nil
 }
@@ -158,7 +161,14 @@ func run(args []string) (err error) {
 	flags.SetOutput(io.Discard)
 	confPath := flags.String("conf", "app/player/configs", "config path, eg: -conf config.yaml")
 	gameDataDir := flags.String("gamedata", "gen/gamedata/json", "gamedata path, eg: -gamedata json")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			startup.WriteUsage(os.Stderr, "Usage of player:", flags)
+			return nil
+		}
+		return startup.Fail(startup.StageArguments, errors.New("invalid player arguments"))
+	}
+	if flags.NArg() != 0 {
 		return startup.Fail(startup.StageArguments, errors.New("invalid player arguments"))
 	}
 	initialize, err := admission.SchemaMode(true)
@@ -190,7 +200,7 @@ func run(args []string) (err error) {
 			return err
 		}
 	}
-	if err := validatePlayerBootstrap(&bc, initialize); err != nil {
+	if err := validatePlayerBootstrap(&bc, &rc, initialize); err != nil {
 		return startup.Fail(startup.StageConfigRequired, err)
 	}
 

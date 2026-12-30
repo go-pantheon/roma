@@ -6,6 +6,7 @@ package startup
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -108,6 +109,22 @@ func WriteFailure(w io.Writer, service, stage string) {
 		w = os.Stderr
 	}
 	_, _ = fmt.Fprintln(w, FormatFailure(service, stage))
+}
+
+// WriteUsage writes static usage text and registered flag defaults to w
+// (defaulting to os.Stderr when w is nil), then restores fs output to discard.
+func WriteUsage(w io.Writer, header string, fs *flag.FlagSet) {
+	if w == nil {
+		w = os.Stderr
+	}
+	if header != "" {
+		_, _ = fmt.Fprintln(w, header)
+	}
+	if fs != nil {
+		fs.SetOutput(w)
+		fs.PrintDefaults()
+		fs.SetOutput(io.Discard)
+	}
 }
 
 // Recover converts an unexpected panic into a sanitized startup_panic error.

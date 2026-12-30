@@ -92,7 +92,7 @@ func TestSettleInitFailsOfflineBeforePGNewPool(t *testing.T) {
 	if flag.NArg() >= 2 && flag.Arg(0) == "settle-startup-helper" {
 		os.Args = append([]string{"settle"}, flag.Args()[1:]...)
 		main()
-		return
+		os.Exit(0)
 	}
 	t.Parallel()
 
@@ -116,6 +116,19 @@ func TestSettleInitFailsOfflineBeforePGNewPool(t *testing.T) {
 
 	emptyDir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(emptyDir, "config.yaml"), []byte("{}\n"), 0o600))
+
+	badDSNDir := t.TempDir()
+	const badDSNSentinel = "R57-SETTLE-BAD-DSN-MARKER"
+	require.NoError(t, os.WriteFile(filepath.Join(badDSNDir, "config.yaml"), []byte(`label:
+  profile: "DEV"
+  color: "local"
+data:
+  postgresql:
+    source: "://invalid-dsn-`+badDSNSentinel+`"
+    database: "pantheon"
+  mongo:
+    database: "pantheon"
+`), 0o600))
 
 	cases := []struct {
 		name      string
@@ -158,6 +171,14 @@ func TestSettleInitFailsOfflineBeforePGNewPool(t *testing.T) {
 			forbidden: []string{reqSentinel, reqDir, "panic"},
 		},
 		{
+			name:      "invalid_pg_dsn_dependency_init",
+			args:      []string{"-conf", badDSNDir, "init"},
+			stdin:     "{}\n",
+			wantCode:  1,
+			wantStage: startup.StageDependencyInit,
+			forbidden: []string{badDSNSentinel, badDSNDir, "unconfirmed", "panic"},
+		},
+		{
 			name:      "invalid_flag",
 			args:      []string{"-bad=R57-SETTLE-ARG-SECRET", "init"},
 			stdin:     "{}\n",
@@ -186,6 +207,22 @@ func TestSettleInitFailsOfflineBeforePGNewPool(t *testing.T) {
 			for _, bad := range tc.forbidden {
 				require.NotContains(t, stderr.String(), bad)
 			}
+		})
+	}
+
+	for _, flagArg := range []string{"-h", "--help"} {
+		t.Run("help_"+flagArg, func(t *testing.T) {
+			t.Parallel()
+			cmd := exec.CommandContext(t.Context(), binary, "-test.run=^TestSettleInitFailsOfflineBeforePGNewPool$", "--", "settle-startup-helper", flagArg) // #nosec G204 -- Re-exec this test binary with fixed help flag.
+			cmd.Env = []string{}
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			require.NoError(t, cmd.Run())
+			require.Empty(t, stdout.String())
+			require.Contains(t, stderr.String(), settleUsage)
+			require.Contains(t, stderr.String(), "-conf")
+			require.Contains(t, stderr.String(), "-gamedata")
 		})
 	}
 }

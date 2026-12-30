@@ -52,7 +52,7 @@ func TestInvalidConfigurationExit(t *testing.T) {
 	if flag.NArg() >= 2 && flag.Arg(0) == "invalid-config" {
 		os.Args = append([]string{"broadcaster"}, flag.Args()[1:]...)
 		main()
-		return
+		os.Exit(0)
 	}
 	t.Parallel()
 	binary, err := os.Executable()
@@ -67,6 +67,29 @@ func TestInvalidConfigurationExit(t *testing.T) {
 	reqDir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(reqDir, "config.yaml"),
 		[]byte("label:\n  node: \"hidden-req-marker\"\n"), 0o600))
+
+	missingEtcdDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(missingEtcdDir, "config.yaml"), []byte(`label:
+  service: "roma.broadcaster.service"
+  profile: "DEV"
+  color: "local"
+  version: "v0.0.1"
+  node: "broadcaster-0"
+trace:
+  endpoint: "otel:4318"
+log:
+  type: "json"
+  level: "error"
+server:
+  health: "0.0.0.0:8000"
+  http:
+    addr: "127.0.0.1:8100"
+  grpc:
+    addr: "127.0.0.1:9100"
+data:
+  redis:
+    addr: "127.0.0.1:6379"
+`), 0o600))
 
 	cases := []struct {
 		name      string
@@ -99,6 +122,14 @@ func TestInvalidConfigurationExit(t *testing.T) {
 			wantCode:  1,
 			wantStage: startup.StageConfigRequired,
 			forbidden: []string{"hidden-req-marker", reqDir, "panic"},
+		},
+		{
+			name:      "missing_etcd_config_required",
+			args:      []string{"-conf", missingEtcdDir},
+			env:       []string{"PANTHEON_SCHEMA_MODE=verify"},
+			wantCode:  1,
+			wantStage: startup.StageConfigRequired,
+			forbidden: []string{missingEtcdDir, "broadcaster-0", "panic"},
 		},
 		{
 			name:      "invalid_mode",
@@ -170,6 +201,22 @@ func TestInvalidConfigurationExit(t *testing.T) {
 			}
 		})
 	}
+
+	for _, flagArg := range []string{"-h", "--help"} {
+		t.Run("help_"+flagArg, func(t *testing.T) {
+			t.Parallel()
+			cmd := exec.CommandContext(t.Context(), binary, "-test.run=^TestInvalidConfigurationExit$", "--", "invalid-config", flagArg) // #nosec G204 -- Re-exec this test binary with fixed help flag.
+			cmd.Env = []string{}
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			require.NoError(t, cmd.Run())
+			require.Empty(t, stdout.String())
+			require.Contains(t, stderr.String(), "Usage of broadcaster:")
+			require.Contains(t, stderr.String(), "-conf")
+			require.Contains(t, stderr.String(), "-gamedata")
+		})
+	}
 }
 
 //nolint:paralleltest // mutates process env, default slog, and stdlib log.
@@ -195,7 +242,7 @@ func TestLoadConfigRestoresLogs(t *testing.T) {
 	var bc conf.Bootstrap
 	var rc conf.Registry
 	require.NoError(t, loadConfig("../../configs.tmpl", &bc, &rc))
-	require.NoError(t, validateBroadcasterBootstrap(&bc))
+	require.NoError(t, validateBroadcasterBootstrap(&bc, &rc))
 	require.Equal(t, log.LUTC, log.Flags())
 	require.Equal(t, &stdBuf, log.Writer())
 	slog.Info("broadcaster-normal-log")
