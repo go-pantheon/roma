@@ -93,7 +93,7 @@ class StartupPackagingTests(unittest.TestCase):
     def test_startup_binary_manifest_and_checker_present(self):
         self.assertEqual(
             [name for _, _, name in build.STARTUP_BINARIES],
-            ["player", "room", "settle", "broadcaster", "gate", "account", "notice"],
+            ["player", "room", "settle", "broadcaster", "gate", "account", "notice", "mercury"],
         )
         checker = build.HERE / build.STARTUP_CHECK_SOURCE
         self.assertTrue(checker.is_file())

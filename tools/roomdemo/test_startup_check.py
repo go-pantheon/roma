@@ -3,6 +3,7 @@ import io
 from contextlib import redirect_stdout
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -20,6 +21,15 @@ def _write_executable(path: Path, body: str):
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
 
+def _write_minimal_catalog(directory: Path):
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "ResourceItem.json").write_text('[{"ID":1,"Max":100}]\n', encoding="utf-8")
+    (directory / "RechargeProduct.json").write_text(
+        '[{"ID":1,"Name":"Gift","ProductID":1,"Price":99,"Prize":{"1":100}}]\n',
+        encoding="utf-8",
+    )
+
+
 def _write_stub_binary(
     directory: Path,
     name: str,
@@ -29,6 +39,7 @@ def _write_stub_binary(
     gamedata_symbol=None,
     help_includes_gamedata: bool = True,
     fail_bad_gamedata: bool = False,
+    mercury_secret_before_catalog: bool = False,
 ):
     if gamedata_symbol is None:
         gamedata_symbol = name == "player"
@@ -36,9 +47,9 @@ def _write_stub_binary(
         "# github.com/go-pantheon/roma/gamedata.Load\n" if gamedata_symbol else ""
     )
     help_text = (
-        "Usage of room:\\n  -conf string\\n  -gamedata string\\n"
+        f"Usage of {name}:\\n  -conf string\\n  -gamedata string\\n"
         if help_includes_gamedata
-        else "Usage of room:\\n  -conf string\\n"
+        else f"Usage of {name}:\\n  -conf string\\n"
     )
     script = f"""#!{sys.executable}
 {symbol_comment}import os
@@ -46,7 +57,7 @@ import sys
 from pathlib import Path
 
 args = sys.argv[1:]
-if {name == "room"!r}:
+if {name in ("room", "mercury")!r}:
     if len(args) == 1 and args[0] in ("-h", "--help"):
         sys.stderr.write("{help_text}")
         sys.exit(0)
@@ -79,18 +90,44 @@ if {name == "settle"!r}:
     if len(args) < 3 or args[-1] != "init" or sys.stdin.read().strip() != "{{}}":
         sys.stderr.write("{name} startup failed stage=arguments\\n")
         sys.exit(2)
-body = (conf / "config.yaml").read_text(encoding="utf-8")
-if "broken: [" in body:
-    stage = "config_load"
-elif 'data: "' in body:
-    stage = "config_scan"
-elif "endpoints:" in body and {name == "room"!r}:
-    if {fail_bad_gamedata!r} and gamedata is not None and not (gamedata / "ResourceItem.json").is_file():
-        stage = "dependency_init"
+if {name == "mercury"!r}:
+    if conf is None or not conf.is_dir() or not (conf / "config.yaml").is_file():
+        stage = "config_load"
     else:
-        stage = "schema_verify"
+        body = (conf / "config.yaml").read_text(encoding="utf-8")
+        if "broken: [" in body:
+            stage = "config_load"
+        elif 'label: "' in body:
+            stage = "config_scan"
+        elif (
+            "account_aes_key:" not in body
+            or "9223372036854775807" in body
+            or "heartbeat_interval: 0s" in body
+        ):
+            stage = "config_required"
+        elif {mercury_secret_before_catalog!r}:
+            stage = "dependency_init"
+        elif (
+            gamedata is None
+            or not (gamedata / "RechargeProduct.json").is_file()
+            or '"Prize":{{}}' in (gamedata / "RechargeProduct.json").read_text(encoding="utf-8")
+        ):
+            stage = "catalog_load"
+        else:
+            stage = "dependency_init"
 else:
-    stage = "config_required"
+    body = (conf / "config.yaml").read_text(encoding="utf-8")
+    if "broken: [" in body:
+        stage = "config_load"
+    elif 'data: "' in body:
+        stage = "config_scan"
+    elif "endpoints:" in body and {name == "room"!r}:
+        if {fail_bad_gamedata!r} and gamedata is not None and not (gamedata / "ResourceItem.json").is_file():
+            stage = "dependency_init"
+        else:
+            stage = "schema_verify"
+    else:
+        stage = "config_required"
 if {exit_zero!r}:
     sys.exit(0)
 sys.stderr.write(f"{name} startup failed stage={{stage}}{leak}\\n")
@@ -100,9 +137,12 @@ sys.exit(1)
 
 
 class StartupCheckTests(unittest.TestCase):
-    def test_accepts_all_seven_compliant_binaries(self):
+    def test_accepts_all_eight_compliant_binaries(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            base = Path(tmp)
+            root = base / "startup"
+            root.mkdir()
+            _write_minimal_catalog(base / "catalog")
             for name in startup_check.ALL_TARGETS:
                 _write_stub_binary(root, name)
             buf = io.StringIO()
@@ -162,6 +202,34 @@ class StartupCheckTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "stage mismatch"):
                 startup_check.check_directory(root, targets=("room",))
 
+    def test_rejects_mercury_leaks_help_and_wrong_stage_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "startup"
+            root.mkdir()
+            _write_minimal_catalog(base / "catalog")
+            _write_stub_binary(root, "mercury", leak=" R64-MERCURY-AES-SECRET")
+            with self.assertRaisesRegex(RuntimeError, "leaked forbidden token"):
+                startup_check.check_directory(root, targets=("mercury",))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "startup"
+            root.mkdir()
+            _write_minimal_catalog(base / "catalog")
+            _write_stub_binary(root, "mercury", help_includes_gamedata=False)
+            with self.assertRaisesRegex(RuntimeError, "help missing '-gamedata'"):
+                startup_check.check_directory(root, targets=("mercury",))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "startup"
+            root.mkdir()
+            _write_minimal_catalog(base / "catalog")
+            _write_stub_binary(root, "mercury", mercury_secret_before_catalog=True)
+            with self.assertRaisesRegex(RuntimeError, "stage mismatch"):
+                startup_check.check_directory(root, targets=("mercury",))
+
     def test_real_roma_formal_binaries(self):
         env = dict(os.environ, GOWORK="off", GOTOOLCHAIN="local", CGO_ENABLED="0")
         roma_targets = (
@@ -169,9 +237,13 @@ class StartupCheckTests(unittest.TestCase):
             ("./app/room/cmd/server", "room"),
             ("./app/player/cmd/settle", "settle"),
             ("./app/broadcaster/cmd/server", "broadcaster"),
+            ("./mercury/cmd", "mercury"),
         )
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            base = Path(tmp)
+            root = base / "startup"
+            root.mkdir()
+            shutil.copytree(ROMA / "gen/gamedata/json", base / "catalog")
             for source, name in roma_targets:
                 subprocess.run(
                     [
@@ -184,7 +256,10 @@ class StartupCheckTests(unittest.TestCase):
                 )
             buf = io.StringIO()
             with redirect_stdout(buf):
-                startup_check.check_directory(root, targets=("player", "room", "settle", "broadcaster"))
+                startup_check.check_directory(
+                    root,
+                    targets=("player", "room", "settle", "broadcaster", "mercury"),
+                )
             lines = buf.getvalue().splitlines()
             self.assertEqual(lines[-1], "STARTUP_OK")
             self.assertEqual(
@@ -194,6 +269,7 @@ class StartupCheckTests(unittest.TestCase):
                     "startup ok: room",
                     "startup ok: settle",
                     "startup ok: broadcaster",
+                    "startup ok: mercury",
                 ],
             )
 

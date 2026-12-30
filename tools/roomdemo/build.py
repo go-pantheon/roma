@@ -45,6 +45,7 @@ STARTUP_BINARIES = (
     ("janus", "./app/gate/cmd/server", "gate"),
     ("lares", "./app/account/cmd/server", "account"),
     ("lares", "./app/notice/cmd/server", "notice"),
+    ("roma", "./mercury/cmd", "mercury"),
 )
 ACCOUNT_README = "app/account/README.md"
 ACCOUNT_TEMPLATE_DIR = "app/account/configs.tmpl"

@@ -1,9 +1,9 @@
 """Offline startup configuration error classification and log-protection check.
 
-Runs each formal service binary in a clean temporary environment with invalid
-configuration fixtures (zero external network access) and verifies non-zero
-exit, exact stage=... classification, empty stdout, and zero leaked secrets,
-DSNs, paths, or panic traces.
+Runs each formal service binary (plus the legacy mercury CLI) in a clean
+temporary environment with invalid configuration fixtures (zero external
+network access) and verifies non-zero exit, exact stage=... classification,
+empty stdout, and zero leaked secrets, DSNs, paths, or panic traces.
 
 For the formal Room binary, also performs a dual-proof offline decoupling check:
 1. Binary symbol check: Room must not link gamedata.Load / loadGameData /
@@ -12,11 +12,18 @@ For the formal Room binary, also performs a dual-proof offline decoupling check:
    argument/mode rejection, and reaches stage=schema_verify (pre-connect UUID
    rejection) with valid single-endpoint etcd config across omitted, valid,
    empty, missing, and broken-prize -gamedata directories.
+
+For the legacy Mercury CLI binary (startup/mercury), verifies -h/--help,
+argument/positional rejection, missing/broken/type-mismatched/incomplete
+configs, bad catalog (stage=catalog_load before security.Init), and valid
+catalog with placeholder invalid secrets (stage=dependency_init) with zero
+real credentials or network access.
 """
 import argparse
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,6 +36,7 @@ ALL_TARGETS = (
     "gate",
     "account",
     "notice",
+    "mercury",
 )
 
 _LOAD_SENTINEL = "R57-LOAD-SECRET-SENTINEL"
@@ -39,6 +47,48 @@ _ROOM_MONGO_SENTINEL = "R60-ROOM-MONGO-SECRET"
 _ROOM_ARG_SENTINEL = "R60-ROOM-ARG-SECRET"
 _ROOM_MISSING_SENTINEL = "R60-ROOM-MISSING-GAMEDATA-SECRET"
 _ROOM_BAD_PRIZE_SENTINEL = "R60-ROOM-BADPRIZE-GAMEDATA-SECRET"
+_MERCURY_ARG_SENTINEL = "R64-MERCURY-ARG-SECRET"
+_MERCURY_POS_SENTINEL = "R64-MERCURY-POS-SECRET"
+_MERCURY_MISSING_CONF_SENTINEL = "R64-MERCURY-MISSING-CONF-SECRET"
+_MERCURY_SCAN_SENTINEL = "R64-MERCURY-SCAN-LABEL-SECRET"
+_MERCURY_AES_SENTINEL = "R64-MERCURY-AES-SECRET"
+_MERCURY_KEY_SENTINEL = "R64-MERCURY-KEY-SECRET"
+_MERCURY_CERT_SENTINEL = "R64-MERCURY-CERT-SECRET"
+_MERCURY_MISSING_CAT_SENTINEL = "R64-MERCURY-MISSING-CAT-SECRET"
+_MERCURY_BAD_CAT_SENTINEL = "R64-MERCURY-BADPRIZE-CAT-SECRET"
+
+_VALID_MERCURY_CONFIG = (
+    'label:\n'
+    '  profile: "DEV"\n'
+    '  color: "local"\n'
+    '  unencrypted: false\n'
+    'gate:\n'
+    '  addr:\n'
+    '    - "127.0.0.1:17001"\n'
+    'log:\n'
+    '  type: "json"\n'
+    '  level: "error"\n'
+    'app:\n'
+    '  first_uid: 1\n'
+    '  server_id: 0\n'
+    '  worker_count: 1\n'
+    '  login_interval: 1s\n'
+    '  heartbeat_interval: 5s\n'
+    '  work_min_interval: 1s\n'
+    f'account_aes_key: "{_MERCURY_AES_SENTINEL}"\n'
+    f'client_cert_private_key: "{_MERCURY_KEY_SENTINEL}"\n'
+    f'server_cert: "{_MERCURY_CERT_SENTINEL}"\n'
+)
+
+_MERCURY_OVERFLOW_CONFIG = _VALID_MERCURY_CONFIG.replace(
+    '  first_uid: 1\n  server_id: 0\n  worker_count: 1\n',
+    '  first_uid: 9223372036854775807\n  server_id: 0\n  worker_count: 2\n',
+)
+
+_MERCURY_BAD_HB_CONFIG = _VALID_MERCURY_CONFIG.replace(
+    '  heartbeat_interval: 5s\n',
+    '  heartbeat_interval: 0s\n',
+)
 
 _PLAYER_REQUIRED_GAMEDATA_SYMBOL = b"github.com/go-pantheon/roma/gamedata.Load"
 _ROOM_FORBIDDEN_GAMEDATA_SYMBOLS = (
@@ -306,6 +356,161 @@ def _verify_room_entrypoint(startup_dir, room_binary, env, timeout):
             )
 
 
+def _resolve_valid_catalog(startup_dir):
+    packaged = startup_dir.parent / "catalog"
+    if packaged.is_dir():
+        return packaged
+    repo_catalog = Path(__file__).resolve().parents[2] / "gen" / "gamedata" / "json"
+    if repo_catalog.is_dir():
+        return repo_catalog
+    raise FileNotFoundError(
+        f"missing catalog directory required for mercury startup check: {packaged}"
+    )
+
+
+def _verify_mercury_entrypoint(startup_dir, mercury_binary, env, timeout):
+    for help_flag in ("-h", "--help"):
+        result = _run_binary(
+            "mercury", f"help {help_flag}", [str(mercury_binary), help_flag], env, timeout
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"mercury ({help_flag}) expected exit 0, got {result.returncode}; stderr={result.stderr!r}"
+            )
+        if result.stdout:
+            raise RuntimeError(f"mercury ({help_flag}) wrote unexpected stdout: {result.stdout!r}")
+        for required in ("Usage of mercury:", "-conf", "-gamedata"):
+            if required not in result.stderr:
+                raise RuntimeError(
+                    f"mercury ({help_flag}) help missing {required!r}: {result.stderr!r}"
+                )
+
+    arg_cases = (
+        ("invalid_flag", [str(mercury_binary), f"-bad={_MERCURY_ARG_SENTINEL}"], (_MERCURY_ARG_SENTINEL, "bad")),
+        ("missing_conf_value", [str(mercury_binary), "-conf"], ("conf",)),
+        ("missing_gamedata_value", [str(mercury_binary), "-gamedata"], ("gamedata",)),
+        ("positional_arg", [str(mercury_binary), _MERCURY_POS_SENTINEL], (_MERCURY_POS_SENTINEL,)),
+    )
+    for label, argv, extra_forbidden in arg_cases:
+        result = _run_binary("mercury", label, argv, env, timeout)
+        _verify_result("mercury", "arguments", None, extra_forbidden, result, expected_code=2)
+
+    valid_catalog = _resolve_valid_catalog(startup_dir)
+    secret_sentinels = (_MERCURY_AES_SENTINEL, _MERCURY_KEY_SENTINEL, _MERCURY_CERT_SENTINEL)
+
+    with tempfile.TemporaryDirectory(prefix="r64-mercury-") as tmp:
+        tmp_path = Path(tmp)
+
+        missing_conf = tmp_path / _MERCURY_MISSING_CONF_SENTINEL
+        res = _run_binary(
+            "mercury",
+            "missing_conf",
+            [str(mercury_binary), "-conf", str(missing_conf), "-gamedata", str(valid_catalog)],
+            env,
+            timeout,
+        )
+        _verify_result(
+            "mercury",
+            "config_load",
+            missing_conf,
+            (_MERCURY_MISSING_CONF_SENTINEL, str(valid_catalog)),
+            res,
+            expected_code=1,
+        )
+
+        config_cases = (
+            (
+                "config_load",
+                (
+                    f'password: "{_LOAD_SENTINEL}"\n'
+                    f'source: "postgresql://r64user:{_LOAD_DSN_PASS}@127.0.0.1:1/pantheon"\n'
+                    "broken: [unterminated\n"
+                ),
+                (_LOAD_SENTINEL, _LOAD_DSN_PASS, "postgresql://", "yaml:"),
+            ),
+            (
+                "config_scan",
+                f'label: "{_MERCURY_SCAN_SENTINEL}"\n',
+                (_MERCURY_SCAN_SENTINEL, "json:"),
+            ),
+            ("config_required", "{}\n", ()),
+            (
+                "config_required",
+                f'label:\n  profile: "{_REQ_SENTINEL}"\n',
+                (_REQ_SENTINEL,),
+            ),
+            ("config_required", _MERCURY_OVERFLOW_CONFIG, secret_sentinels),
+            ("config_required", _MERCURY_BAD_HB_CONFIG, secret_sentinels),
+        )
+        for idx, (expected_stage, yaml_body, extra_forbidden) in enumerate(config_cases):
+            conf_dir = tmp_path / f"conf-{idx}"
+            conf_dir.mkdir()
+            (conf_dir / "config.yaml").write_text(yaml_body, encoding="utf-8")
+            res = _run_binary(
+                "mercury",
+                f"{expected_stage}_{idx}",
+                [str(mercury_binary), "-conf", str(conf_dir), "-gamedata", str(valid_catalog)],
+                env,
+                timeout,
+            )
+            _verify_result(
+                "mercury",
+                expected_stage,
+                conf_dir,
+                (*extra_forbidden, str(valid_catalog)),
+                res,
+                expected_code=1,
+            )
+
+        valid_conf = tmp_path / "valid-conf"
+        valid_conf.mkdir()
+        (valid_conf / "config.yaml").write_text(_VALID_MERCURY_CONFIG, encoding="utf-8")
+
+        missing_catalog = tmp_path / _MERCURY_MISSING_CAT_SENTINEL
+        bad_prize_catalog = tmp_path / _MERCURY_BAD_CAT_SENTINEL
+        shutil.copytree(valid_catalog, bad_prize_catalog)
+        (bad_prize_catalog / "RechargeProduct.json").write_text(
+            '[{"ID":1,"Name":"Gift","ProductID":1,"Price":99,"Prize":{}}]\n',
+            encoding="utf-8",
+        )
+
+        for label, bad_dir, sentinel in (
+            ("missing_catalog", missing_catalog, _MERCURY_MISSING_CAT_SENTINEL),
+            ("bad_prize_catalog", bad_prize_catalog, _MERCURY_BAD_CAT_SENTINEL),
+        ):
+            res = _run_binary(
+                "mercury",
+                label,
+                [str(mercury_binary), "-conf", str(valid_conf), "-gamedata", str(bad_dir)],
+                env,
+                timeout,
+            )
+            _verify_result(
+                "mercury",
+                "catalog_load",
+                valid_conf,
+                (*secret_sentinels, sentinel, str(bad_dir), "RechargeProduct"),
+                res,
+                expected_code=1,
+            )
+
+        res = _run_binary(
+            "mercury",
+            "valid_catalog_bad_secret",
+            [str(mercury_binary), "-conf", str(valid_conf), "-gamedata", str(valid_catalog)],
+            env,
+            timeout,
+        )
+        _verify_result(
+            "mercury",
+            "dependency_init",
+            valid_conf,
+            (*secret_sentinels, str(valid_catalog)),
+            res,
+            expected_code=1,
+        )
+
+
 def check_directory(startup_dir, targets=ALL_TARGETS, timeout=10):
     startup_dir = Path(startup_dir)
     if not startup_dir.is_dir():
@@ -323,6 +528,10 @@ def check_directory(startup_dir, targets=ALL_TARGETS, timeout=10):
     env = _clean_env()
     for target in selected:
         binary = startup_dir / target
+        if target == "mercury":
+            _verify_mercury_entrypoint(startup_dir, binary, env, timeout)
+            print(f"startup ok: {target}")
+            continue
         for expected_stage, yaml_body, extra_forbidden in _CASES:
             with tempfile.TemporaryDirectory(prefix=f"r57-{target}-") as tmp:
                 conf_dir = Path(tmp)
@@ -346,7 +555,7 @@ def main(argv=None):
     )
     parser.add_argument(
         "--only",
-        help="comma-separated subset of binaries to verify (default: all 7)",
+        help="comma-separated subset of binaries to verify (default: all 8)",
     )
     args = parser.parse_args(argv)
     targets = ALL_TARGETS
