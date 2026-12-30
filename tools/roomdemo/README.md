@@ -550,7 +550,7 @@ python3 -B roomdemo/registry/config_check.py
 
 核对契约与内容：
 
-1. **双不可变 Secret 拆分**：`deploy/apps.py` 为全部四个默认运行角色（`account`、`room*`、`player*`、`gate-*`）生成仅含唯一键 `config.json` 的不可变 `Secret/{name}`，并以直接只读卷挂载到 `/conf`（移除 `secret.items` 映射）；仅为 `room*` 与 `player*` 另行生成独立不可变 `Secret/{name}-uuids`（仅含 `user_uuid` 与 `spaces_uuid`），不挂载至任何卷，仅经由环境变量 `secretKeyRef` 注入 `PANTHEON_USER_UUID` 与 `PANTHEON_SPACES_UUID`。自 R67 起，`room*` 仅保留 `/conf` 挂载、UUID Secret 与精确启动参数 `-conf /conf`（不再携带或要求 `/gamedata`），而 `player*`（含 `player-init`）继续保留游戏表与 `-gamedata /gamedata`。`deploy/local.py` 将 `{name}-uuids` 一并纳入成组创建、计划清单、恢复与预览脱敏，不漏建、不弱化 `registration.py`。
+1. **双不可变 Secret 拆分**：`deploy/apps.py` 为全部四个默认运行角色（`account`、`room*`、`player*`、`gate-*`）生成仅含唯一键 `config.json` 的不可变 `Secret/{name}`，并以直接只读卷挂载到 `/conf`（移除 `secret.items` 映射）；仅为 `room*` 与 `player*` 另行生成独立不可变 `Secret/{name}-uuids`（仅含 `user_uuid` 与 `spaces_uuid`），不挂载至任何卷，仅经由环境变量 `secretKeyRef` 注入 `PANTHEON_USER_UUID` 与 `PANTHEON_SPACES_UUID`。自 R67 起，`room*` 保留 `/conf` 直接只读挂载、可写 `/run/pantheon` 控制卷（`emptyDir`）、独立不可变 UUID Secret 与精确启动参数 `-conf /conf`（不再携带或要求 `/gamedata`），而 `player*`（含 `player-init`）继续保留游戏表与 `-gamedata /gamedata`。`deploy/local.py` 将 `{name}-uuids` 一并纳入成组创建、计划清单、恢复与预览脱敏，不漏建、不弱化 `registration.py`。
 2. **正式注册与严格键集自检**：`config_check.py` 使用真实 `apps.resources` 生成的非删密内存清单，按模拟 Kube 持久化方式将 Secret 交给正式 `registration._pods` 核验挂载与内容，并额外核对精确键集、不可变标志、UUID 引用与值及未挂载边界，覆盖默认四角色以及 `items`、额外配置键、漏 UUID Secret/错引用等反例。全部通过时退出码为 `0` 且末行输出单独一行 `CONFIG_OK`；传入多余参数或任一核验失败均以非零状态退出且不输出 `CONFIG_OK`。
 
 边界与回退说明：本离线自检仅以内存清单模拟 Kube 持久化 Secret，不连接真实集群、不部署服务，也不替代源仓与 `deploy/` 单元测试。如需回退，按 `deploy/` 快照还原并另建空目录整体回退至 R53 独立包（`roomdemo-r53-darwin-arm64.tar.gz`），勿混用各版程序。
