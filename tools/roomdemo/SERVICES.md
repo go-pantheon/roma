@@ -1,6 +1,6 @@
 # 开发服务房间模式
 
-`python3 roomdemo/run.py --service /path/to/service.json` 面向已部署的可信开发服务，使用两个已有账号完成登录、加密 TCP 握手、建房、入房申请、审批和双方重读。它与 `--inspect` 及 9 种本地模式互斥，不能与 `--room`、`--idle`、`--player`、`--player-idle`、`--unlock`、`--admin`、`--inventory`、`--broadcast`、`--guild` 或 `--verbose` 同时使用。
+`python3 roomdemo/run.py --service /path/to/service.json` 面向已部署的可信开发服务，使用两个已有账号完成登录、加密 TCP 握手、建房、入房申请、审批和双方重读。它与 `--inspect` 及全部 10 种本地模式（默认双人房间模式与 9 种显式本地模式）互斥，不能与 `--room`、`--idle`、`--player`、`--player-idle`、`--unlock`、`--admin`、`--inventory`、`--broadcast`、`--guild`、`--guild-health`、`--mercury` 或 `--verbose` 同时使用。
 
 此入口不部署服务、不初始化数据库、不注册账号，也不修改服务端配置。该流程不能替代实机或生产验收。
 
@@ -361,3 +361,9 @@ printf '%s\n' '{"uid":42,"store":"GooglePlay","transaction":"<original-transacti
   1. 正常收发闭环：正式 `Worker.Exchange` 同步等待认证后完成双 UID 公会四操作、连续公告与旧推送按序交付、真实 TCP 空闲公告接收、停机后 `Dialog.Receive()` 干净关闭与 `guild.Runtime.DrainResult()` 快照版本核对。
   2. 握手拒绝闭环：对端返回错配握手帧时经正式路径返回明确认证拒绝错误且 `SentCount() == 0`，绝不误报成功。
 - **离线验证与回退**：R69 中间交付采用自足 `roomdemo/` 目录（不附 `.tar.gz`），复制到干净目录后直接在其父目录运行 `python3 -B roomdemo/check.py roomdemo` 或 `python3 -B roomdemo/run.py --mercury` 即可覆盖上述真实回环 TCP 闭环；本地回环演示仅替代外部网络与持久化依赖，不宣称外部生产网络或高并发压测容量。Roma 源码回退至 `b472d2f`（含原 `deps/fabrica-net` `cd6cd0f`），若仅本地交付目录异常，另建空目录整体回退至 R68 独立包（`roomdemo-r68-darwin-arm64.tar.gz`），勿混用各版程序。
+
+### 公会跨侧开关错配隔离（R70）
+
+- **跨侧错配精准降级（Janus `classifyBindRecvErr`）**：当 Janus 启用 `PANTHEON_GUILD=1` 而目标 Roma Room 未启用公会时，Room 在公会 `Bind` 阶段返回 gRPC `FailedPrecondition` 且消息精确为 `"guild disabled"`。Janus 仅在 `classifyBindRecvErr` 公会绑定接收阶段精确匹配该错误，走既有 `GuildCodeUnavailable`（`code=5`）响应并驱逐本次绑定、不做重试，绝不拆断整条玩家连接，也不泛化吞掉其他 `FailedPrecondition` 错误；其余协议、路由与 `--guild`/`--guild-health` 行为保持不变。
+- **随包组合验证与检查器断言**：R70 中间交付直接提供独立自足的 `roomdemo/` 目录（不附 `.tar.gz` 归档，复制到全新空目录后于父目录运行）。复用既有 `python3 -B roomdemo/run.py --player`（对应 `janus-room --player-journey`，沿用双下游与原有首尾输出），仅在该组合演示的 `demoGateway` 玩家分支启用公会并赋予正 `SID`，对接关闭公会的 `roma-room`：在首个房主连接关闭前验证一次公会请求返回 `code=5`，再在同一连接上验证一次 Room 操作与一次 Player 心跳均成功，最后由 `janus-room` 精确单独打印一行 `GUILD_DISABLED_ISOLATION_OK`（不由宿主或 Python 脚本代答）。`python3 -B roomdemo/check.py roomdemo` 在保留全部原有 `--player` 断言的同时，严格校验 `GUILD_DISABLED_ISOLATION_OK` 恰出现一次独立行（缺漏、重复或前后缀均拒绝）。
+- **边界与回退**：本地 `--player` 仅使用本机回环与进程内内存存储，不构成真实生产集群验收；正式环境仍须按双端协同开关与既有停用顺序操作。源码回退基线为 Janus `96a4bbd`、Roma `a0f5ace`；若仅本地交付目录异常，另建空目录整体回退至 R69 自足交付目录，勿混用各版程序。

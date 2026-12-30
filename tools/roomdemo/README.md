@@ -1,12 +1,12 @@
-# Go Pantheon R69 · 本地演示与开发服务客户端
+# Go Pantheon R70 · 本地演示与开发服务客户端
 
-预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。九种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
+预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。十种本地模式（默认双人房间模式与九种显式本地模式：`--player`、`--player-idle`、`--inventory`、`--admin`、`--unlock`、`--broadcast`、`--guild`、`--guild-health`、`--mercury`）只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
 附带 [Janus 注册配置检查器](SERVICES.md#自定义网关部署)、Roma/Lares 多地址 etcd 注册预检入口（见 [多地址 etcd 注册配置](SERVICES.md#多地址-etcd-注册配置)）、离线多服务配置生成与脱敏预览入口（见 [离线多服务配置生成与校验](#离线多服务配置生成与校验)）、双不可变 Secret 部署配置自检入口（见 [双不可变 Secret 部署配置自检](#双不可变-secret-部署配置自检)）、Lares Account 受控安全模板与使用说明（见 [Lares Account 配置模板与端口对齐](#lares-account-配置模板与端口对齐)）、新结算订单自动兑现离线核对入口（见 [结算订单自动兑现配置](SERVICES.md#结算订单自动兑现配置)）、双网关全服公开广播直连下行核对入口（见 [全服公开广播直连网关下行配置](SERVICES.md#全服公开广播直连网关下行配置)）以及公会独立域同宿本地核对入口（见 [公会独立域与 Room 同宿部署配置](SERVICES.md#公会独立域与-room-同宿部署配置)）。
 
 ## 运行本地演示
 
-R69 中间交付直接提供独立自足的 `roomdemo/` 目录（不附带 `.tar.gz` 归档，验收时复制到全新空目录即可独立运行）。在该目录的父目录直接执行下列命令（首条命令执行完整本地归并检查）：
+R70 中间交付直接提供独立自足的 `roomdemo/` 目录（不附带 `.tar.gz` 归档，验收时复制到全新空目录即可独立运行）。在该目录的父目录直接执行下列命令（首条命令执行完整本地归并检查）：
 
 ```sh
 python3 -B roomdemo/check.py roomdemo
@@ -677,7 +677,7 @@ python3 -B roomdemo/registry/config_check.py
 1. 玩家 17 登录，看到英雄 1 和道具 3 初始余额 10。这里执行正式新玩家初始化。单独的 `--unlock` 从零准备材料，两个模式的起始余额不同。
 2. 开发时间加快 30 分钟，查询应显示偏移后的时间。登录与心跳仍使用实际时间。连续两次正常心跳成功后，偏快 120 秒的请求应被拒绝，再发正常心跳应当成功。
 3. 改名为 Nova17。用本地开发命令准备 1 个礼包 1、5 份道具 5（碎片）并放满道具 1。开包返回礼包号 1 和容量不足。清空道具 1 后再次主动开包，核对奖励明细。必得的碎片使总量达到 6 份，解锁英雄 2 并扣除 6 份。两笔请求分别发起，未确认的命令不会自动重发。
-4. 玩家 17 使用同一连接创建房间 72。玩家 82 申请加入，17 审批。双方分别读取成员。房主在断开前和重连后都能看到本人 17 和成员 82。
+4. 玩家 17 使用同一连接创建房间 72。玩家 82 申请加入，17 审批。双方分别读取成员。自 R70 起，仅在该组合演示（`janus-room --player-journey`）的网关玩家分支启用公会并赋予正 `SID`，对接关闭公会的 `roma-room`：在首个房主连接关闭前，先发送一次公会请求验证返回 `GuildCodeUnavailable`（`code=5`）且不拆断连接，再在同一连接上完成一次 Room 操作与一次 Player 心跳均成功，随后由 `janus-room` 精确单独输出一行 `GUILD_DISABLED_ISOLATION_OK`（由 `roomdemo/check.py` 校验恰出现一次独立行，缺少、重复或带前后缀均拒绝；原有首尾输出、行为及 `--guild`/`--guild-health` 保持不变）。房主在断开前和重连后都能看到本人 17 和成员 82。
 5. 玩家 17 断开。服务保存并释放，再由新管理器从同一存档重载。再次登录核对开包后的余额、已耗尽的礼包、英雄 1 和 2 以及新昵称，开发时间偏移仍为 30 分钟。连续心跳成功后调时归零，查询和心跳都应恢复到实际时间。服务重新保存并核对偏移。
 
 客户端用票据对应的 UID 执行身份核对。玩家资料中的 ID 是编码字符串，房间中的创建者和成员使用十进制字符串。两种表示都必须与相应 UID 一致。房间成员资格以当前房间详情为准。玩家和房间分别确认保存后，才开始第二段。
@@ -767,7 +767,7 @@ Python 启动器仅负责编排子进程启停、回环地址核验、阶段顺�
 
 在包含同版 Roma、Janus、Lares、顶层 `api/api-client` 源码、各自固定的三个 Fabrica 子模块及父目录 `deploy/`（含 `layout.py`、`registration.py`、`controller.py`、`registry_demo.py`、`network.py`、`inventory.py`、`startup_targets.py`、`startup.py`、`apps.py`、`config_check.py`、`config_bundle.py`）的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus`、`lares`、`deploy` 和 `api/api-client`（可通过 `--janus`、`--lares`、`--deploy`、`--api-client` 指定），将 `run.py`、`check.py`（纯标准库包内自足、只读本地检查器，默认 `full` 串联全部本地回归并保留 `--scope r54|r55`）、`README.md`、`SERVICES.md` 与两个示例 JSON 复制到 `roomdemo/` 根目录，将 Roma 的 `gen/gamedata/json` 数据表复制到独立包共享目录 `roomdemo/catalog/`（供 Player、`settle` 与旧 `mercury` 使用，Room 本身已解耦不依赖表目录），将 `deploy/` 上述十一个非 Git 文件按精确快照原样复制到 `roomdemo/registry/`，从 `lares` 仅验证并复制受 Git 跟踪的 `app/account/README.md` 与 `app/account/configs.tmpl/{config.yaml,registry.yaml,secret.yaml}` 到 `roomdemo/account/`（严禁打包未跟踪文件、`app/account/configs/` 或任何真实密钥），将七个正式服务二进制（`player`、`room`、`settle`、`broadcaster`、`gate`、`account`、`notice`）、旧独立命令行工具 `mercury`（`mercury/cmd`，与 R58 公开门面 `mercury/client` 及 `run.py --mercury` 相互独立）及离线启动配置检查脚本 `check.py` 打包至 `roomdemo/startup/`，并将顶层权威四份 `.proto`（`packet/packet.proto`、`module/modules.proto`、`sequence/announcement.proto`、`sequence/guild.proto`）、`docs/client-frames.{json,md}` 与 `SHA256SUMS` 复制至 `roomdemo/contract/`。首次从源码构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
-解包后除分项命令外，可在空目录直接运行单命令本地归并检查 `python3 -B roomdemo/check.py roomdemo`（详见 [SERVICES.md](SERVICES.md#本地检查器归并与双标记断言r68)；仅为本地只读检查，不读取工作区源码、不修改包内文件、非生产门，外层包 `SHA256SUMS` 由包外验收前后比对）。既有分项入口如下——离线权威契约核验与回放、`mercury/client` 发送后失同步保护与换连查证恢复，以及由正式 `Worker.Exchange` 统一管理认证的真实回环 TCP `tcp.NewClient → fabrica-net Dialog → mercury/client → guild.Runtime` 成功收发、空闲公告、干净停机与握手失败拒绝闭环演示（`python3 -B roomdemo/run.py --mercury`；详见 [SERVICES.md](SERVICES.md#公告公会正式协议与-mercury-客户端验证r58)、[SERVICES.md](SERVICES.md#活跃文档协议口径对齐r63) 与 [SERVICES.md](SERVICES.md#mercury-真实-tcp-dialog-帧释放与停机闭环r69)）、通过 `./roomdemo/roma-player --delivery` 与 `roomdemo/startup/settle delivery-status` 执行只读支付异常订单诊断（详见 [SERVICES.md](SERVICES.md#支付异常订单只读诊断与奖励静态预检r59)）、通过 `python3 -B roomdemo/startup/check.py` 完成七服务启动分类、Room 解除全量 `gamedata` 依赖双证与五类路径自检及旧独立 `startup/mercury` CLI 启动保护离线核验（详见 [SERVICES.md](SERVICES.md#room-解除全量配置表依赖与双证自检r60)、[SERVICES.md](SERVICES.md#旧-mercurycmd-cli-启动错误保护与离线自检r64) 与 [SERVICES.md](SERVICES.md#room-交付层与服务入口解耦对齐r67)）、通过 `./roomdemo/roma-player --check-progression` 与 `--admin` 验证 `RechargeProduct` 的 `Price`/`ProductID`（`1..MaxInt64`）启动范围拦截（详见 [SERVICES.md](SERVICES.md#商品价格与-sku-启动范围校验r61)），以及查阅 `settle purchase` 坏表 `stage=catalog_load` 分类与异常订单纯只读人工核对步骤（需另备包外最小只读配置 `$conf/config.yaml`，详见 [SERVICES.md](SERVICES.md#settle-purchase-坏表分类与异常订单纯只读核对r62)）：
+解包后除分项命令外，可在空目录直接运行单命令本地归并检查 `python3 -B roomdemo/check.py roomdemo`（详见 [SERVICES.md](SERVICES.md#本地检查器归并与双标记断言r68) 与 [SERVICES.md](SERVICES.md#公会跨侧开关错配隔离r70)；仅为本地只读检查，不读取工作区源码、不修改包内文件、非生产门，外层包 `SHA256SUMS` 由包外验收前后比对）。既有分项入口如下——离线权威契约核验与回放、`mercury/client` 发送后失同步保护与换连查证恢复，以及由正式 `Worker.Exchange` 统一管理认证的真实回环 TCP `tcp.NewClient → fabrica-net Dialog → mercury/client → guild.Runtime` 成功收发、空闲公告、干净停机与握手失败拒绝闭环演示（`python3 -B roomdemo/run.py --mercury`；详见 [SERVICES.md](SERVICES.md#公告公会正式协议与-mercury-客户端验证r58)、[SERVICES.md](SERVICES.md#活跃文档协议口径对齐r63) 与 [SERVICES.md](SERVICES.md#mercury-真实-tcp-dialog-帧释放与停机闭环r69)）、经 `python3 -B roomdemo/run.py --player` 复现 Janus 启用公会对接关闭公会 Room 时的 `code=5` 不可用隔离与同连接 Room/Player 正常收发（精确独立行 `GUILD_DISABLED_ISOLATION_OK`，详见 [SERVICES.md](SERVICES.md#公会跨侧开关错配隔离r70)）、通过 `./roomdemo/roma-player --delivery` 与 `roomdemo/startup/settle delivery-status` 执行只读支付异常订单诊断（详见 [SERVICES.md](SERVICES.md#支付异常订单只读诊断与奖励静态预检r59)）、通过 `python3 -B roomdemo/startup/check.py` 完成七服务启动分类、Room 解除全量 `gamedata` 依赖双证与五类路径自检及旧独立 `startup/mercury` CLI 启动保护离线核验（详见 [SERVICES.md](SERVICES.md#room-解除全量配置表依赖与双证自检r60)、[SERVICES.md](SERVICES.md#旧-mercurycmd-cli-启动错误保护与离线自检r64) 与 [SERVICES.md](SERVICES.md#room-交付层与服务入口解耦对齐r67)）、通过 `./roomdemo/roma-player --check-progression` 与 `--admin` 验证 `RechargeProduct` 的 `Price`/`ProductID`（`1..MaxInt64`）启动范围拦截（详见 [SERVICES.md](SERVICES.md#商品价格与-sku-启动范围校验r61)），以及查阅 `settle purchase` 坏表 `stage=catalog_load` 分类与异常订单纯只读人工核对步骤（需另备包外最小只读配置 `$conf/config.yaml`，详见 [SERVICES.md](SERVICES.md#settle-purchase-坏表分类与异常订单纯只读核对r62)）：
 
 ```sh
 python3 -B roomdemo/check.py roomdemo
@@ -777,20 +777,21 @@ python3 -B roomdemo/run.py --mercury
 ./roomdemo/janus-room --downlink
 python3 -B roomdemo/run.py --guild
 python3 -B roomdemo/run.py --guild-health
+python3 -B roomdemo/run.py --player
 ./roomdemo/roma-player --check-progression
 ./roomdemo/roma-player --delivery
 ./roomdemo/startup/settle --help
 ./roomdemo/startup/mercury --help
 ```
 
-回退说明：R69 中间交付采用自足 `roomdemo/` 目录（不附 `.tar.gz`），修复 Roma 固定子模块 `deps/fabrica-net` 中 `Dialog` 接收循环逐帧释放、拷贝所有权、可取消入队、`WaitAuthedContext` 认证等待、未认证 `Send` 立即拒绝及 `BaseClient`/`DialContext` 启动停机时序，同时在正式 `mercury/internal/worker` 的 `Exchange` 内按单次原预算等待认证，并在随包 `roma-room --mercury`（经 `python3 -B roomdemo/run.py --mercury` 与 `python3 -B roomdemo/check.py roomdemo` 调用）追加真实回环 TCP `tcp.NewClient → Dialog → mercury/client → guild.Runtime` 的正常收发、空闲公告接收、干净停机与握手失败拒绝闭环（去除宿主认证轮询与额外时限），保留既有输出标记 `MERCURY_OK`、失同步恢复演示与全部其他模式不变；Roma 源码回退须切回 `b472d2f`（含原 `deps/fabrica-net` `cd6cd0f`），若仅本地交付目录异常，另建空目录整体回退至 R68 独立包（`roomdemo-r68-darwin-arm64.tar.gz`），勿混用各版程序。
+回退说明：R70 中间交付采用独立自足 `roomdemo/` 目录（不附 `.tar.gz`），仅在 Janus `classifyBindRecvErr` 公会绑定接收阶段精确匹配 `FailedPrecondition "guild disabled"` 走既有 `GuildCodeUnavailable`（`code=5`）并驱逐不重试（不拆断玩家连接、不泛化其他 `FailedPrecondition`），复用 `python3 -B roomdemo/run.py --player` 验证同连接公会 `code=5` 隔离后 Room 操作与 Player 心跳正常并由 `janus-room` 输出唯一独立行 `GUILD_DISABLED_ISOLATION_OK`，同时在 `roomdemo/check.py` 严格校验该独立行（缺漏、重复或后缀均拒绝）并保留全部既有断言及 `--guild`/`--guild-health` 不变；源码回退须切回 Janus `96a4bbd` 与 Roma `a0f5ace`，若仅本地交付目录异常，另建空目录整体回退至 R69 自足交付目录，勿混用各版程序。
 
 如需自行从源码打包为 `.tar.gz` 归档（可选，解包后再于 `roomdemo/` 的父目录运行 `python3 -B roomdemo/check.py roomdemo`）：
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r69-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r70-darwin-arm64.tar.gz
 # 可选：在空目录解压后执行检查
-tar -xzf roomdemo-r69-darwin-arm64.tar.gz && python3 -B roomdemo/check.py roomdemo
+tar -xzf roomdemo-r70-darwin-arm64.tar.gz && python3 -B roomdemo/check.py roomdemo
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

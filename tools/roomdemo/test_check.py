@@ -1280,5 +1280,64 @@ class ScopeIsolationTests(unittest.TestCase):
                     m.assert_not_called()
 
 
+class VerifyPlayerJourneyTests(unittest.TestCase):
+    VALID_LINES = (
+        "本地玩家 17 · TCP 登录、通信校时与存档重载",
+        "初建英雄 1 · 初始道具 3 余额 10",
+        "连续心跳成功（2 次）",
+        "超差拒绝后正常心跳成功",
+        "礼包 1 容量不足",
+        "礼包 1 开包成功 · 英雄 2 已解锁",
+        "审批后本人 17，成员 82",
+        "GUILD_DISABLED_ISOLATION_OK",
+        "重连后本人 17，成员 82",
+        "重载英雄 1 · 开包重载一致 · 重载昵称 Nova17",
+        "重载后核对偏移 +30 分钟",
+        "连续心跳成功（2 次）",
+        "调时归零",
+        "房间 72 已保存，两次登录均已保存并释放。下面使用另一份空存档。",
+        "完成 · 玩家 17 · 第 1 代 · 已保存并释放",
+    )
+    VALID_OUTPUT = "\n".join(VALID_LINES) + "\n"
+
+    def test_accepts_valid_player_journey_output(self):
+        check.verify_player_journey_output(self.VALID_OUTPUT, "", 0)
+
+    def test_rejects_missing_duplicate_and_non_standalone_isolation_marker(self):
+        idx = self.VALID_LINES.index("GUILD_DISABLED_ISOLATION_OK")
+        without_marker = "\n".join(self.VALID_LINES[:idx] + self.VALID_LINES[idx + 1:]) + "\n"
+        duplicate_marker = "\n".join(
+            self.VALID_LINES[:idx + 1] + ("GUILD_DISABLED_ISOLATION_OK",) + self.VALID_LINES[idx + 1:]
+        ) + "\n"
+        cases = (
+            ("missing_marker", without_marker, "", 0),
+            ("duplicate_marker", duplicate_marker, "", 0),
+            ("trailing_suffix_underscore", self.VALID_OUTPUT.replace("GUILD_DISABLED_ISOLATION_OK", "GUILD_DISABLED_ISOLATION_OK_EXTRA"), "", 0),
+            ("trailing_suffix_space", self.VALID_OUTPUT.replace("GUILD_DISABLED_ISOLATION_OK", "GUILD_DISABLED_ISOLATION_OK extra"), "", 0),
+            ("trailing_whitespace", self.VALID_OUTPUT.replace("GUILD_DISABLED_ISOLATION_OK", "GUILD_DISABLED_ISOLATION_OK "), "", 0),
+            ("leading_prefix", self.VALID_OUTPUT.replace("GUILD_DISABLED_ISOLATION_OK", "PRE_GUILD_DISABLED_ISOLATION_OK"), "", 0),
+            ("leading_whitespace", self.VALID_OUTPUT.replace("GUILD_DISABLED_ISOLATION_OK", " GUILD_DISABLED_ISOLATION_OK"), "", 0),
+            (
+                "standalone_plus_suffixed_extra",
+                "\n".join(self.VALID_LINES[:idx + 1] + ("GUILD_DISABLED_ISOLATION_OK extra",) + self.VALID_LINES[idx + 1:]) + "\n",
+                "",
+                0,
+            ),
+            ("crlf", self.VALID_OUTPUT.replace("\n", "\r\n"), "", 0),
+            ("missing_newline", self.VALID_OUTPUT[:-1], "", 0),
+            ("nonzero_exit", self.VALID_OUTPUT, "", 1),
+            ("panic_stderr", self.VALID_OUTPUT, "panic: SECRET-BOOM\n", 0),
+            ("traceback_stderr", self.VALID_OUTPUT, "Traceback (most recent call last):\n", 0),
+            ("single_heartbeat_only", self.VALID_OUTPUT.replace("连续心跳成功（2 次）", "单次心跳", 1), "", 0),
+            ("missing_existing_milestone", self.VALID_OUTPUT.replace("重载昵称 Nova17", "重载昵称 Other"), "", 0),
+            ("wrong_final_line", self.VALID_OUTPUT + "extra\n", "", 0),
+            ("duplicate_completion", self.VALID_OUTPUT.replace("调时归零", "完成 · 玩家 99"), "", 0),
+        )
+        for name, out, err, code in cases:
+            with self.subTest(case=name), self.assertRaises(check.CheckFailure) as ctx:
+                check.verify_player_journey_output(out, err, code)
+            self.assertNotIn("SECRET-BOOM", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

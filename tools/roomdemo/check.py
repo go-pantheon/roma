@@ -61,6 +61,25 @@ _PLAYER_HTTP_ADMIN_ROUTES = (
     "POST /admin/storage/items/add",
 )
 _PLAYER_START_FAILURE_LINE = "演示失败 · 服务未确认玩家登录"
+_PLAYER_JOURNEY_MARKERS = (
+    "初建英雄 1",
+    "重载英雄 1",
+    "礼包 1 容量不足",
+    "礼包 1 开包成功",
+    "英雄 2 已解锁",
+    "开包重载一致",
+    "审批后本人 17，成员 82",
+    "重连后本人 17，成员 82",
+    "房间 72 已保存",
+    "初始道具 3 余额 10",
+    "超差拒绝后正常心跳成功",
+    "重载昵称 Nova17",
+    "重载后核对偏移 +30 分钟",
+    "调时归零",
+    "两次登录均已保存并释放",
+)
+_PLAYER_JOURNEY_END_LINE = "完成 · 玩家 17 · 第 1 代 · 已保存并释放"
+_GUILD_DISABLED_ISOLATION_MARKER = "GUILD_DISABLED_ISOLATION_OK"
 _CONTRACT_FILES = (
     "docs/client-frames.json",
     "docs/client-frames.md",
@@ -279,6 +298,26 @@ def verify_registry_demo_markers(stdout):
         raise RuntimeError(f"registry controller demo missing standalone MULTI_ENDPOINTS_OK: {lines[-5:]!r}")
     if lines.index("MULTI_ENDPOINTS_OK") >= len(lines) - 1:
         raise RuntimeError("registry controller demo MULTI_ENDPOINTS_OK must appear before REGISTRY_OK")
+
+
+def verify_player_journey_output(stdout, stderr, returncode):
+    if returncode != 0:
+        raise CheckFailure("player", "nonzero exit code")
+    if "panic:" in stderr or "Traceback" in stderr:
+        raise CheckFailure("player", "panic or traceback detected in stderr")
+    if not stdout or "\r" in stdout or not stdout.endswith("\n"):
+        raise CheckFailure("player", "stdout must use LF line endings and end with newline")
+    lines = stdout[:-1].split("\n")
+    marker_hits = [line for line in lines if _GUILD_DISABLED_ISOLATION_MARKER in line]
+    if marker_hits != [_GUILD_DISABLED_ISOLATION_MARKER]:
+        raise CheckFailure("player", "missing, duplicate, or non-standalone GUILD_DISABLED_ISOLATION_OK")
+    if stdout.count("连续心跳成功（2 次）") != 2:
+        raise CheckFailure("player", "heartbeat before or after reload missing")
+    for marker in _PLAYER_JOURNEY_MARKERS:
+        if marker not in stdout:
+            raise CheckFailure("player", "missing required player journey milestone")
+    if stdout.count("完成 · 玩家") != 1 or lines[-1] != _PLAYER_JOURNEY_END_LINE:
+        raise CheckFailure("player", "player completion line mismatch")
 
 
 def verify_player_delivery_output(stdout, stderr, returncode):
@@ -1328,17 +1367,7 @@ def check(package, *, scope="full"):
                 raise RuntimeError(f"conflicting modes accepted: {result}")
         for root in (trial, package):
             result = invoke(sys.executable, "-I", root / "run.py", "--player")
-            if result.stdout.count("连续心跳成功（2 次）") != 2:
-                raise RuntimeError(f"heartbeat before or after reload missing: {result}")
-            for marker in ("初建英雄 1", "重载英雄 1", "礼包 1 容量不足", "礼包 1 开包成功",
-                           "英雄 2 已解锁", "开包重载一致", "审批后本人 17，成员 82",
-                           "重连后本人 17，成员 82", "房间 72 已保存", "初始道具 3 余额 10", "超差拒绝后正常心跳成功", "重载昵称 Nova17",
-                           "重载后核对偏移 +30 分钟", "调时归零", "两次登录均已保存并释放"):
-                if marker not in result.stdout:
-                    raise RuntimeError(f"missing player journey step {marker}: {result}")
-            if (result.returncode or result.stdout.count("完成 · 玩家") != 1 or
-                    not result.stdout.endswith("完成 · 玩家 17 · 第 1 代 · 已保存并释放\n")):
-                raise RuntimeError(f"player reconnect failed: {result}")
+            verify_player_journey_output(result.stdout, result.stderr, result.returncode)
         for flags in (("--idle",), ("--player",), ("--room", "72"), ("--unlock",), ("--broadcast",)):
             result = invoke(*launcher, "--player-idle", *flags)
             if result.returncode != 2 or result.stdout:
