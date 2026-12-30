@@ -2,8 +2,8 @@ package client_test
 
 import (
 	"context"
-	"errors"
 	"log/slog"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,8 +17,9 @@ import (
 
 type stubDialog struct {
 	xnet.ClientDialog
-	recv   chan xnet.Pack
-	onSend func(*clipkt.Packet, chan<- xnet.Pack) error
+	recv      chan xnet.Pack
+	onSend    func(*clipkt.Packet, chan<- xnet.Pack) error
+	onReceive func()
 }
 
 func (d *stubDialog) Send(raw xnet.Pack) error {
@@ -32,7 +33,12 @@ func (d *stubDialog) Send(raw xnet.Pack) error {
 	return nil
 }
 
-func (d *stubDialog) Receive() <-chan xnet.Pack { return d.recv }
+func (d *stubDialog) Receive() <-chan xnet.Pack {
+	if d.onReceive != nil {
+		d.onReceive()
+	}
+	return d.recv
+}
 
 func TestFacadeWorksWithoutGlobalConfig(t *testing.T) {
 	t.Parallel()
@@ -147,7 +153,16 @@ func TestFacadeReentrantCallbackAndConcurrentBusyFailFast(t *testing.T) {
 	require.ErrorIs(t, reentrantRecvErr, client.ErrBusy)
 
 	// Idle ReceiveNotice works when no request is in flight, and concurrent call fails fast with ErrBusy.
-	idleDlg := &stubDialog{recv: make(chan xnet.Pack, 2)}
+	inFlight := make(chan struct{})
+	var signalInFlight sync.Once
+	idleDlg := &stubDialog{
+		recv: make(chan xnet.Pack, 2),
+		onReceive: func() {
+			signalInFlight.Do(func() {
+				close(inFlight)
+			})
+		},
+	}
 	idleCli, err := client.New(client.Config{
 		UID:             18,
 		Logger:          slog.New(slog.DiscardHandler),
@@ -157,29 +172,23 @@ func TestFacadeReentrantCallbackAndConcurrentBusyFailFast(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = idleCli.Stop(t.Context()) }()
 
-	inFlight := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		close(inFlight)
 		n, recvErr := idleCli.ReceiveNotice(t.Context())
 		if recvErr == nil && n.Text != "空闲公告" {
 			recvErr = context.Canceled
 		}
 		done <- recvErr
 	}()
-	<-inFlight
-	// Poll briefly until ReceiveNotice is active, then verify concurrent call returns ErrBusy.
-	deadline := time.Now().Add(time.Second)
-	for {
-		_, busyErr := idleCli.GuildDetail(t.Context(), 72)
-		if errors.Is(busyErr, client.ErrBusy) {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for ErrBusy on concurrent client call")
-		}
-		time.Sleep(time.Millisecond)
+	select {
+	case <-inFlight:
+	case recvErr := <-done:
+		t.Fatalf("ReceiveNotice exited before entering receive: %v", recvErr)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for ReceiveNotice to enter receive")
 	}
+	_, busyErr := idleCli.GuildDetail(t.Context(), 72)
+	require.ErrorIs(t, busyErr, client.ErrBusy)
 	wire, err := proto.Marshal(&clipkt.Packet{
 		Mod:  clientwire.AnnouncementMod,
 		Seq:  clientwire.AnnouncementSeq,
@@ -187,7 +196,12 @@ func TestFacadeReentrantCallbackAndConcurrentBusyFailFast(t *testing.T) {
 	})
 	require.NoError(t, err)
 	idleDlg.recv <- wire
-	require.NoError(t, <-done)
+	select {
+	case recvErr := <-done:
+		require.NoError(t, recvErr)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for idle ReceiveNotice to complete")
+	}
 }
 
 func TestFacadeRejectsSendAfterStop(t *testing.T) {
