@@ -63,14 +63,15 @@ type Runtime struct {
 }
 
 type activation struct {
-	id      int64
-	token   ownership.Token
-	window  ownership.Window
-	retired atomic.Bool
-	readers atomic.Int32
-	refs    int
-	idle    *time.Timer
-	state   State
+	id        int64
+	token     ownership.Token
+	window    ownership.Window
+	published atomic.Bool
+	retired   atomic.Bool
+	readers   atomic.Int32
+	refs      int
+	idle      *time.Timer
+	state     State
 }
 
 // Binding represents one authenticated tunnel stream attached to a guild
@@ -103,7 +104,7 @@ func New(store Store, node ownership.Node) *Runtime {
 }
 
 func (r *Runtime) validActivation(a *activation) bool {
-	return a != nil && !a.retired.Load() && r.node != nil && r.node.Valid() && r.store != nil && r.store.Valid(a.token)
+	return a != nil && a.published.Load() && !a.retired.Load() && r.node != nil && r.node.Valid() && r.store != nil && r.store.Valid(a.token)
 }
 
 // Bind attaches an authenticated actor (uid, sid) to guild id, acquiring or
@@ -144,11 +145,22 @@ func (r *Runtime) checkBindHealth(id int64) error {
 	r.mu.Lock()
 	existing := r.active[id]
 	r.mu.Unlock()
-	if existing != nil && existing.retired.Load() {
-		return ownership.ErrUnknown
-	}
-	if existing != nil && !r.validActivation(existing) {
-		return ownership.ErrFenced
+	if existing != nil {
+		if existing.retired.Load() {
+			return ownership.ErrUnknown
+		}
+		if !existing.published.Load() {
+			if !r.node.Valid() {
+				return ownership.ErrFenced
+			}
+			return ErrDependencyUnavailable
+		}
+		if !r.validActivation(existing) {
+			if existing.retired.Load() {
+				return ownership.ErrUnknown
+			}
+			return ownership.ErrFenced
+		}
 	}
 	return ErrDependencyUnavailable
 }
@@ -241,6 +253,7 @@ func (r *Runtime) acquire(ctx context.Context, id int64, create bool) (*activati
 	}
 
 	a.token, a.state = t, s
+	a.published.Store(true)
 	if !r.validActivation(a) {
 		return nil, r.retire(a, ownership.ErrFenced)
 	}

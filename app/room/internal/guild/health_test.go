@@ -377,6 +377,199 @@ func TestHealthLateSuccessAfterTimeoutRejected(t *testing.T) {
 	require.Equal(t, http.StatusOK, httpReadyCode(t, rt))
 }
 
+type blockingAcquireStore struct {
+	*memoryStore
+	onAcquire func(ctx context.Context, id int64, create bson.M) error
+}
+
+func (s *blockingAcquireStore) Acquire(ctx context.Context, id int64, create bson.M) (ownership.Token, bson.Raw, error) {
+	if s.onAcquire != nil {
+		if err := s.onAcquire(ctx, id, create); err != nil {
+			return ownership.Token{}, nil, err
+		}
+	}
+	return s.memoryStore.Acquire(ctx, id, create)
+}
+
+func TestHealthConcurrentColdAcquireAndDegradedBind(t *testing.T) {
+	t.Parallel()
+	node := newFakeNode("boot-cold-overlap")
+	base := newMemoryStore(node)
+	inAcquire := make(chan struct{})
+	releaseAcquire := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockAcquire := func() { releaseOnce.Do(func() { close(releaseAcquire) }) }
+
+	var blockFirst atomic.Bool
+	blockFirst.Store(true)
+	store := &blockingAcquireStore{
+		memoryStore: base,
+		onAcquire: func(ctx context.Context, _ int64, _ bson.M) error {
+			if blockFirst.Swap(false) {
+				close(inAcquire)
+				select {
+				case <-releaseAcquire:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		},
+	}
+
+	var probeOK atomic.Bool
+	probeOK.Store(true)
+	rt := NewWithProbe(store, node, func(context.Context) error {
+		if !probeOK.Load() {
+			return errCollectionFailed
+		}
+		return nil
+	}, HealthOptions{
+		Interval:  10 * time.Millisecond,
+		Timeout:   100 * time.Millisecond,
+		Freshness: 500 * time.Millisecond,
+		InitialOK: true,
+	})
+	defer func() { _ = rt.Stop(t.Context()) }()
+	defer unblockAcquire()
+
+	type bindRes struct {
+		b   *Binding
+		err error
+	}
+	coldDone := make(chan bindRes, 1)
+	go func() {
+		b, err := rt.Bind(t.Context(), 72, 17, 1, true)
+		coldDone <- bindRes{b: b, err: err}
+	}()
+	select {
+	case <-inAcquire:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for cold Acquire to start")
+	}
+
+	// Degrade while guild 72's cold Acquire is still in-flight (published == false).
+	probeOK.Store(false)
+	waitCondition(t, func() bool { return !rt.Ready() }, "wait degraded during cold Acquire")
+
+	// Concurrent unexecuted same-ID Binds must return ErrDependencyUnavailable (never ErrFenced)
+	// both while Acquire is blocked and across the exact moment Acquire publishes a.token.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	for i := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, err := rt.Bind(t.Context(), 72, int64(20+idx), 2, idx%2 == 0)
+			errCh <- err
+		}(i)
+	}
+	time.Sleep(5 * time.Millisecond)
+	unblockAcquire()
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		require.ErrorIs(t, err, ErrDependencyUnavailable)
+		require.NotErrorIs(t, err, ownership.ErrFenced)
+	}
+
+	select {
+	case res := <-coldDone:
+		require.NoError(t, res.err)
+		require.NotNil(t, res.b)
+		// Published binding stays valid and returns code=5 while degraded.
+		raw, err := res.b.Execute(t.Context(), SeqDetail, []byte{1})
+		require.NoError(t, err)
+		require.Equal(t, []byte{WireVersion, CodeUnavailable}, raw)
+		res.b.Close()
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for cold Bind to finish")
+	}
+	require.Equal(t, 1, base.acquires, "degraded same-ID binds must never trigger extra Acquire")
+}
+
+func TestHealthUnpublishedColdAcquireUnknownRemainsConservative(t *testing.T) {
+	t.Parallel()
+	node := newFakeNode("boot-cold-unknown")
+	base := newMemoryStore(node)
+	inAcquire := make(chan struct{})
+	releaseAcquire := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockAcquire := func() { releaseOnce.Do(func() { close(releaseAcquire) }) }
+
+	var blockFirst atomic.Bool
+	blockFirst.Store(true)
+	store := &blockingAcquireStore{
+		memoryStore: base,
+		onAcquire: func(ctx context.Context, _ int64, _ bson.M) error {
+			if blockFirst.Swap(false) {
+				close(inAcquire)
+				select {
+				case <-releaseAcquire:
+					return ownership.ErrUnknown
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		},
+	}
+
+	var probeOK atomic.Bool
+	probeOK.Store(true)
+	rt := NewWithProbe(store, node, func(context.Context) error {
+		if !probeOK.Load() {
+			return errCollectionFailed
+		}
+		return nil
+	}, HealthOptions{
+		Interval:  10 * time.Millisecond,
+		Timeout:   100 * time.Millisecond,
+		Freshness: 500 * time.Millisecond,
+		InitialOK: true,
+	})
+	defer func() { _ = rt.Stop(t.Context()) }()
+	defer unblockAcquire()
+
+	coldDone := make(chan error, 1)
+	go func() {
+		_, err := rt.Bind(t.Context(), 72, 17, 1, true)
+		coldDone <- err
+	}()
+	select {
+	case <-inAcquire:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for cold Acquire")
+	}
+
+	probeOK.Store(false)
+	waitCondition(t, func() bool { return !rt.Ready() }, "degraded")
+
+	// While unpublished & healthy node, second Bind sees ErrDependencyUnavailable.
+	_, err := rt.Bind(t.Context(), 72, 18, 2, false)
+	require.ErrorIs(t, err, ErrDependencyUnavailable)
+
+	// First Acquire fails with ErrUnknown -> pins retired=true while published=false.
+	unblockAcquire()
+	select {
+	case err = <-coldDone:
+		require.ErrorIs(t, err, ownership.ErrUnknown)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for unknown Acquire")
+	}
+
+	// Second Bind MUST now report ErrUnknown (not ErrDependencyUnavailable or ErrFenced).
+	_, err = rt.Bind(t.Context(), 72, 18, 2, false)
+	require.ErrorIs(t, err, ownership.ErrUnknown)
+
+	// After probe recovery, pinned key stays ErrUnknown.
+	probeOK.Store(true)
+	waitCondition(t, rt.Ready, "recovered")
+	_, err = rt.Bind(t.Context(), 72, 18, 2, false)
+	require.ErrorIs(t, err, ownership.ErrUnknown)
+}
+
 func TestHealthGlobalRetireUnknownWriteAndStaleTokenNeverUnfrozen(t *testing.T) {
 	t.Parallel()
 

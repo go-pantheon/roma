@@ -49,6 +49,7 @@ type memGuildStore struct {
 	acquireErr error
 	saveErr    error
 	releaseErr error
+	onAcquire  func(ctx context.Context, id int64) error
 	acquires   atomic.Int32
 	saves      atomic.Int32
 	releases   atomic.Int32
@@ -63,8 +64,13 @@ func newMemGuildStore(node ownership.Node) *memGuildStore {
 	}
 }
 
-func (s *memGuildStore) Acquire(_ context.Context, id int64, create bson.M) (ownership.Token, bson.Raw, error) {
+func (s *memGuildStore) Acquire(ctx context.Context, id int64, create bson.M) (ownership.Token, bson.Raw, error) {
 	s.acquires.Add(1)
+	if s.onAcquire != nil {
+		if err := s.onAcquire(ctx, id); err != nil {
+			return ownership.Token{}, nil, err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.acquireErr != nil {
@@ -835,4 +841,116 @@ func TestGuildTunnelDependencyDegradationRecoveryAndIsolation(t *testing.T) {
 	require.NoError(t, fencedStream.Send(guildHello(19, 74, guildSeqCreate)))
 	_, err = fencedStream.Recv()
 	require.Equal(t, codes.Unavailable, status.Code(err))
+}
+
+func TestGuildTunnelColdAcquireOverlapWithDegradedBind(t *testing.T) {
+	t.Parallel()
+	node := &fencableNode{}
+	node.valid.Store(true)
+	store := newMemGuildStore(node)
+
+	inAcquire := make(chan struct{})
+	releaseAcquire := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockAcquire := func() { releaseOnce.Do(func() { close(releaseAcquire) }) }
+	var blockFirst atomic.Bool
+	blockFirst.Store(true)
+	store.onAcquire = func(ctx context.Context, _ int64) error {
+		if blockFirst.Swap(false) {
+			close(inAcquire)
+			select {
+			case <-releaseAcquire:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}
+
+	var probeOK atomic.Bool
+	probeOK.Store(true)
+	uc, drainRooms := biz.NewRoomUseCase(frameRepo{}, node)
+	t.Cleanup(drainRooms)
+	gr := guild.NewWithProbe(store, node, func(context.Context) error {
+		if !probeOK.Load() {
+			return errors.New("simulated outage")
+		}
+		return nil
+	}, guild.HealthOptions{
+		Interval:  10 * time.Millisecond,
+		Timeout:   100 * time.Millisecond,
+		Freshness: 500 * time.Millisecond,
+		InitialOK: true,
+	})
+	t.Cleanup(func() {
+		unblockAcquire()
+		_ = gr.DrainResult()
+	})
+
+	svc := NewGuildTunnelService(
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		services.NewRoomServices(detailServer{}),
+		uc,
+		gr,
+	).(*TunnelService)
+
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer()
+	intra.RegisterTunnelServiceServer(srv, svc)
+	go func() {
+		if err := srv.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			t.Error(err)
+		}
+	}()
+	t.Cleanup(srv.Stop)
+
+	cc, err := grpc.NewClient(
+		"passthrough:///guild-cold-overlap",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cc.Close()) })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	client := intra.NewTunnelServiceClient(cc)
+
+	// Start first cold bind on guild 72; blocks inside Acquire.
+	s1, err := client.Tunnel(metadata.NewOutgoingContext(ctx, guildMetadata("17", "72", "1")))
+	require.NoError(t, err)
+	require.NoError(t, s1.Send(guildHello(17, 72, guildSeqCreate)))
+	s1AckCh := make(chan error, 1)
+	go func() {
+		_, recvErr := s1.Recv()
+		s1AckCh <- recvErr
+	}()
+	select {
+	case <-inAcquire:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first cold Acquire")
+	}
+
+	// Degrade dependency while guild 72 is unpublished.
+	probeOK.Store(false)
+	require.Eventually(t, func() bool { return !gr.Ready() }, 2*time.Second, 5*time.Millisecond)
+
+	// Second concurrent same-ID Bind MUST immediately return exact FailedPrecondition
+	// "guild dependency unavailable" (so Janus maps to code=5 without retry).
+	s2, err := client.Tunnel(metadata.NewOutgoingContext(ctx, guildMetadata("18", "72", "2")))
+	require.NoError(t, err)
+	require.NoError(t, s2.Send(guildHello(18, 72, guildSeqCreate)))
+	_, err = s2.Recv()
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Equal(t, "guild dependency unavailable", status.Convert(err).Message())
+	require.Equal(t, int32(1), store.acquires.Load())
+
+	unblockAcquire()
+	select {
+	case err = <-s1AckCh:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first cold Bind ack")
+	}
+	require.NoError(t, s1.CloseSend())
 }
