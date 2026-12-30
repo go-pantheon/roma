@@ -78,6 +78,69 @@ func isLowerEvenHex(s string) bool {
 	return true
 }
 
+// guildPacketSession forwards decoded client packets directly onto a real
+// in-process guild.Runtime without duplicating guild business logic.
+type guildPacketSession struct {
+	rt      *guild.Runtime
+	uid     int64
+	sid     int64
+	mu      sync.Mutex
+	binding *guild.Binding
+	boundID int64
+}
+
+func (s *guildPacketSession) execute(ctx context.Context, req *clipkt.Packet) ([]byte, error) {
+	s.mu.Lock()
+	b := s.binding
+	boundID := s.boundID
+	s.mu.Unlock()
+
+	if b == nil || boundID != req.RouteId || !b.Valid() {
+		if b != nil {
+			b.Close()
+		}
+		var err error
+		b, err = s.rt.Bind(ctx, req.RouteId, s.uid, s.sid, req.Seq == guild.SeqCreate)
+		if err != nil {
+			if errors.Is(err, ownership.ErrMissing) {
+				return clientwire.EncodeGuildErrorReply(clientwire.GuildCodeNotFound), nil
+			}
+			if errors.Is(err, guild.ErrDependencyUnavailable) {
+				return clientwire.EncodeGuildErrorReply(clientwire.GuildCodeUnavailable), nil
+			}
+			return nil, err
+		}
+		s.mu.Lock()
+		s.binding = b
+		s.boundID = req.RouteId
+		s.mu.Unlock()
+	}
+
+	return b.Execute(ctx, req.Seq, req.Data)
+}
+
+func (s *guildPacketSession) close() {
+	s.mu.Lock()
+	b := s.binding
+	s.binding = nil
+	s.boundID = 0
+	s.mu.Unlock()
+	if b != nil {
+		b.Close()
+	}
+}
+
+func marshalGuildReplyPacket(req *clipkt.Packet, data []byte) ([]byte, error) {
+	return proto.Marshal(&clipkt.Packet{
+		Mod:     req.Mod,
+		Seq:     req.Seq,
+		Index:   req.Index,
+		RouteId: req.RouteId,
+		Obj:     req.RouteId,
+		Data:    data,
+	})
+}
+
 // runtimeGuildDialog bridges a formal Mercury Client directly onto a real
 // in-process guild.Runtime without implementing guild business rules or
 // client-side packet demuxing.
@@ -85,13 +148,9 @@ type runtimeGuildDialog struct {
 	xnet.ClientDialog
 
 	ctx            context.Context
-	rt             *guild.Runtime
-	uid            int64
-	sid            int64
+	session        guildPacketSession
 	recv           chan xnet.Pack
 	mu             sync.Mutex
-	binding        *guild.Binding
-	boundID        int64
 	inject         map[int][]xnet.Pack
 	dropReplyCalls map[int]bool
 	sendSeq        int
@@ -99,10 +158,12 @@ type runtimeGuildDialog struct {
 
 func newRuntimeGuildDialog(ctx context.Context, rt *guild.Runtime, uid, sid int64) *runtimeGuildDialog {
 	return &runtimeGuildDialog{
-		ctx:            ctx,
-		rt:             rt,
-		uid:            uid,
-		sid:            sid,
+		ctx: ctx,
+		session: guildPacketSession{
+			rt:  rt,
+			uid: uid,
+			sid: sid,
+		},
 		recv:           make(chan xnet.Pack, 16),
 		inject:         make(map[int][]xnet.Pack),
 		dropReplyCalls: make(map[int]bool),
@@ -140,60 +201,20 @@ func (d *runtimeGuildDialog) Send(raw xnet.Pack) error {
 	delete(d.inject, callNum)
 	dropReply := d.dropReplyCalls[callNum]
 	delete(d.dropReplyCalls, callNum)
-	b := d.binding
-	boundID := d.boundID
 	d.mu.Unlock()
 
 	for _, frame := range injected {
 		d.recv <- frame
 	}
 
-	if b == nil || boundID != req.RouteId || !b.Valid() {
-		if b != nil {
-			b.Close()
-		}
-		var err error
-		b, err = d.rt.Bind(d.ctx, req.RouteId, d.uid, d.sid, req.Seq == guild.SeqCreate)
-		if err != nil {
-			if errors.Is(err, ownership.ErrMissing) {
-				if dropReply {
-					return nil
-				}
-				return d.pushGuildReply(req, clientwire.EncodeGuildErrorReply(clientwire.GuildCodeNotFound))
-			}
-			if errors.Is(err, guild.ErrDependencyUnavailable) {
-				if dropReply {
-					return nil
-				}
-				return d.pushGuildReply(req, clientwire.EncodeGuildErrorReply(clientwire.GuildCodeUnavailable))
-			}
-			return err
-		}
-		d.mu.Lock()
-		d.binding = b
-		d.boundID = req.RouteId
-		d.mu.Unlock()
-	}
-
-	replyData, err := b.Execute(d.ctx, req.Seq, req.Data)
+	replyData, err := d.session.execute(d.ctx, req)
 	if err != nil {
 		return err
 	}
 	if dropReply {
 		return nil
 	}
-	return d.pushGuildReply(req, replyData)
-}
-
-func (d *runtimeGuildDialog) pushGuildReply(req *clipkt.Packet, data []byte) error {
-	wire, err := proto.Marshal(&clipkt.Packet{
-		Mod:     req.Mod,
-		Seq:     req.Seq,
-		Index:   req.Index,
-		RouteId: req.RouteId,
-		Obj:     req.RouteId,
-		Data:    data,
-	})
+	wire, err := marshalGuildReplyPacket(req, replyData)
 	if err != nil {
 		return err
 	}
@@ -206,14 +227,7 @@ func (d *runtimeGuildDialog) Receive() <-chan xnet.Pack {
 }
 
 func (d *runtimeGuildDialog) CloseBinding() {
-	d.mu.Lock()
-	b := d.binding
-	d.binding = nil
-	d.boundID = 0
-	d.mu.Unlock()
-	if b != nil {
-		b.Close()
-	}
+	d.session.close()
 }
 
 func runMercuryDemo(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -310,6 +324,10 @@ func runMercuryDemo(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 		return err
 	}
 	if err := verifyMercuryDesyncAndRecovery(ctx, logger, node, noticeFrames[0]); err != nil {
+		_ = gr.DrainResult()
+		return err
+	}
+	if err := verifyMercuryTCPDialogLoop(ctx, logger, node, noticeFrames, legacyPushWire); err != nil {
 		_ = gr.DrainResult()
 		return err
 	}

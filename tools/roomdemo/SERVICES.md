@@ -250,7 +250,7 @@ export PANTHEON_GUILD_MONGO_SOURCE="pantheon_guild:<password>@<host>:27017/panth
 
 顶层 `api/api-client` 权威契约随包复制到 `roomdemo/contract/`（保持目录结构，含 `packet/packet.proto`、`module/modules.proto`、`sequence/announcement.proto`、`sequence/guild.proto`、`docs/client-frames.{json,md}` 及覆盖全部契约文件的 `SHA256SUMS`），不改动既有 `Packet` 线格式、`1..6` 模块编号或各仓 `api/client` gitlink。
 
-- **独立包离线校验入口**：`python3 -B roomdemo/run.py --mercury`（与全部其他模式互斥）读取 `roomdemo/contract/docs/client-frames.json` 原文送 `janus-room --client-frames` 标准输入，严格核验退出码 `0`、两行小写十六进制公告 `Packet` 与末行 `CLIENT_FRAMES_OK`，随后仅将前两行公告原样转发给 `roma-room --mercury` 标准输入；`roma-room --mercury` 通过外部公开门面 `mercury/client`（复用正式 `Worker.Exchange` 与四公会任务）直连进程内真实 `guild.Runtime`，演练双 UID 四操作、连续公告按序交付、旧 `1..6` 推送保留及错误关联/畸形帧拒绝，末行输出 `MERCURY_OK` 退出 `0`。原有 `--guild`、`--guild-health`、`--downlink` 与 `startup/check.py` 保持不变。
+- **独立包离线校验入口**：`python3 -B roomdemo/run.py --mercury`（与全部其他模式互斥）读取 `roomdemo/contract/docs/client-frames.json` 原文送 `janus-room --client-frames` 标准输入，严格核验退出码 `0`、两行小写十六进制公告 `Packet` 与末行 `CLIENT_FRAMES_OK`，随后仅将前两行公告原样转发给 `roma-room --mercury` 标准输入；`roma-room --mercury` 除沿用进程内正式 `mercury/client` 直连 `guild.Runtime` 演练双 UID 四操作、连续公告按序交付、旧 `1..6` 推送保留、错误关联/畸形帧拒绝与 R65 失同步换连恢复外，自 R69 起额外经由真实回环 TCP `tcp.NewClient → fabrica-net Dialog → mercury/client → guild.Runtime`（由正式 `Worker.Exchange` 统一管理认证等待，无宿主认证轮询）执行多帧收发、空闲公告接收、干净停机与握手失败拒绝闭环，末行输出 `MERCURY_OK` 退出 `0`。原有 `--guild`、`--guild-health`、`--downlink` 与 `startup/check.py` 保持不变。
 
 ### 支付异常订单只读诊断与奖励静态预检（R59）
 
@@ -353,3 +353,11 @@ printf '%s\n' '{"uid":42,"store":"GooglePlay","transaction":"<original-transacti
   - `--delivery`：允许前置业务输出，但末两行必须依次且唯一为 `DELIVERY_DIAG_OK` 与 `DELIVERY_OK`（拒绝单标记、倒序、间隔、重复、伪后缀及 CRLF）。
 - **原始字节换行保护与脱敏失败摘要**：子进程输出先按原始字节捕获再解码，保留 `\r`/`\r\n` 防止伪行尾通过；CLI 失败仅向 `stderr` 输出固定摘要行并退出 `1`，不回显原始异常、子进程输出或路径。
 - **边界与回退**：本项仅为本地离线归并检查器，不新增在线门槛或生产门；外层发行包 `SHA256SUMS` 前后不变性由包外验收核对。Roma 源码回退至 `6160b4c`，独立包异常时另建空目录整体回退至 R67 独立包（`roomdemo-r67-darwin-arm64.tar.gz`），勿混用各版程序。
+
+### Mercury 真实 TCP Dialog 帧释放与停机闭环（R69）
+
+- **子模块与正式 Worker 修复边界（`roma/deps/fabrica-net`、`roma/mercury/internal/worker`）**：基于 Roma 实际固定谱系修复 `Dialog` 接收循环逐帧释放（单帧 helper `defer` 非空 `free`、解密结果一律独立拷贝、释放后再可取消入队）与停机收尾时序；保留 `xnet.ClientDialog` 接口不变，新增可选方法 `WaitAuthedContext(ctx context.Context) error`，普通 `Send` 未认证立即拒绝，认证失败锁存明确错误。`BaseClient` 同步登记启动并互斥防重复 `Start`，`TCP` 使用 `net.Dialer.DialContext` 且移除多余超时监听，`Stop` 取消在途拨号与连接、并发共用完成结果并按各自 `ctx` 等待、禁止晚发布。正式 `Worker.Exchange`/`sendContext` 在递增序号前对支持 `WaitAuthedContext` 的 `Dialog` 与等待回复共用单次原预算，发前取消或认证失败不推进序号、不标失同步，迟到握手不发出已取消请求，后续有效请求可正常发送。不直接替换顶层 `fabrica-net` 仓，不改协议与默认时效。
+- **随包真实回环 TCP 闭环（`roma-room --mercury`）**：在保留原 `--mercury` 命令行契约、两行十六进制公告输入、进程内公会与 R65 失同步恢复演练及唯一末行输出 `MERCURY_OK` 不变的前提下，追加本机 `127.0.0.1:0` 最小对端帧传输适配（仅复用既有 `Packet` 握手与帧编解码，去除宿主认证轮询与额外时限），直接经由真实 `tcp.NewClient → fabrica-net Dialog → 正式 mercury/client.Client → 真实 guild.Runtime` 完成两类闭环：
+  1. 正常收发闭环：正式 `Worker.Exchange` 同步等待认证后完成双 UID 公会四操作、连续公告与旧推送按序交付、真实 TCP 空闲公告接收、停机后 `Dialog.Receive()` 干净关闭与 `guild.Runtime.DrainResult()` 快照版本核对。
+  2. 握手拒绝闭环：对端返回错配握手帧时经正式路径返回明确认证拒绝错误且 `SentCount() == 0`，绝不误报成功。
+- **离线验证与回退**：R69 中间交付采用自足 `roomdemo/` 目录（不附 `.tar.gz`），复制到干净目录后直接在其父目录运行 `python3 -B roomdemo/check.py roomdemo` 或 `python3 -B roomdemo/run.py --mercury` 即可覆盖上述真实回环 TCP 闭环；本地回环演示仅替代外部网络与持久化依赖，不宣称外部生产网络或高并发压测容量。Roma 源码回退至 `b472d2f`（含原 `deps/fabrica-net` `cd6cd0f`），若仅本地交付目录异常，另建空目录整体回退至 R68 独立包（`roomdemo-r68-darwin-arm64.tar.gz`），勿混用各版程序。

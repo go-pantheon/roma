@@ -402,11 +402,7 @@ func (w *Worker) ReceiveNotice(ctx context.Context) (Notice, error) {
 	if err := w.checkWaitActive(ctx); err != nil {
 		return Notice{}, err
 	}
-	timeout := w.exchangeTimeout
-	if timeout <= 0 {
-		timeout = defaultExchangeTimeout
-	}
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	waitCtx, cancel := context.WithTimeout(ctx, w.exchangeWaitTimeout())
 	defer cancel()
 	for {
 		resp, streamErr, err := w.nextPacket(waitCtx)
@@ -454,20 +450,82 @@ func (w *Worker) Notices() []Notice {
 	return out
 }
 
+type authContextWaiter interface {
+	WaitAuthedContext(ctx context.Context) error
+}
+
+func (w *Worker) exchangeWaitTimeout() time.Duration {
+	if w.exchangeTimeout > 0 {
+		return w.exchangeTimeout
+	}
+	return defaultExchangeTimeout
+}
+
+func (w *Worker) waitAuthed(ctx context.Context) error {
+	if w.dialog == nil {
+		return nil
+	}
+	waiter, ok := w.dialog.(authContextWaiter)
+	if !ok {
+		return nil
+	}
+	if err := w.checkWaitActive(ctx); err != nil {
+		return err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	waitCtx, cancelWait := context.WithTimeout(ctx, w.exchangeWaitTimeout())
+	defer cancelWait()
+
+	authCtx, cancelAuth := context.WithCancelCause(waitCtx)
+	defer cancelAuth(nil)
+
+	if w.Stoppable != nil {
+		stopCh := w.StopTriggered()
+		select {
+		case <-stopCh:
+			return xsync.ErrStopByTrigger
+		default:
+		}
+		stopDone := make(chan struct{})
+		go func() {
+			defer close(stopDone)
+			select {
+			case <-stopCh:
+				cancelAuth(xsync.ErrStopByTrigger)
+			case <-authCtx.Done():
+			}
+		}()
+		defer func() {
+			cancelAuth(nil)
+			<-stopDone
+		}()
+	}
+
+	if err := waiter.WaitAuthedContext(authCtx); err != nil {
+		if errors.Is(err, context.Canceled) && (errors.Is(context.Cause(authCtx), xsync.ErrStopByTrigger) || (w.isStopped() && waitCtx.Err() == nil)) {
+			return xsync.ErrStopByTrigger
+		}
+		return err
+	}
+	return w.checkWaitActive(waitCtx)
+}
+
 func (w *Worker) exchange(ctx context.Context, t task.Taskable) error {
-	req, err := w.sendContext(ctx, t)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, w.exchangeWaitTimeout())
+	defer cancel()
+
+	req, err := w.sendContext(waitCtx, t)
 	if err != nil {
 		return err
 	}
 	if w.partial != nil {
 		return nil
 	}
-	timeout := w.exchangeTimeout
-	if timeout <= 0 {
-		timeout = defaultExchangeTimeout
-	}
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	for {
 		done, err := w.receive(waitCtx, t, req)
 		if err != nil {
@@ -504,6 +562,9 @@ func (w *Worker) sendContext(ctx context.Context, t task.Taskable) (*clipkt.Pack
 	if err := w.checkWaitActive(ctx); err != nil {
 		return nil, err
 	}
+	if w.dialog == nil {
+		return nil, errors.New("client dialog is nil")
+	}
 	routeID, err := t.RouteID(w)
 	if err != nil {
 		return nil, err
@@ -520,12 +581,15 @@ func (w *Worker) sendContext(ctx context.Context, t task.Taskable) (*clipkt.Pack
 	if !validNext(w.partial, pkt) {
 		return nil, errors.New("invalid fragment sequence")
 	}
-	cur := w.session.CSIndex()
-	if cur < 0 || cur == math.MaxInt32 {
-		return nil, errors.Errorf("packet index out of positive range: current=%d", cur)
+	if err := w.waitAuthed(ctx); err != nil {
+		return nil, err
 	}
 	if err := w.checkWaitActive(ctx); err != nil {
 		return nil, err
+	}
+	cur := w.session.CSIndex()
+	if cur < 0 || cur == math.MaxInt32 {
+		return nil, errors.Errorf("packet index out of positive range: current=%d", cur)
 	}
 	nextIndex := cur + 1
 	pkt.Index = nextIndex
