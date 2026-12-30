@@ -237,3 +237,10 @@ export PANTHEON_GUILD_MONGO_SOURCE="pantheon_guild:<password>@<host>:27017/panth
 - **离线验证边界与回退顺序**：
   - 独立发行包保留纯回环编排入口 `python3 -B roomdemo/run.py --guild`（依次编排 `roma-room --guild` 与三段全新 `janus-room --guild setup|approve|restore`，核对 `GUILD_IDLE 3/4/4`、`GUILD_SAVED 4` 并以末行 `GUILD_OK` 退出 `0`），另新增 `python3 -B roomdemo/run.py --guild-health`（编排 `roma-room --guild-health` 与 `janus-room --guild-health`，同一连接创建房间与公会 72，经 `PROBE_DOWN`/`DEGRADED` 与 `PROBE_UP`/`RECOVERED` 验证降级时旧流详情与新绑定均回 `code=5`、同连接房间继续正常、恢复后原公会详情成功，分别以 `GUILD_GATE_OK`、`GUILD_ROOM_OK` 与末行 `GUILD_HEALTH_OK` 退出 `0`），另可运行 `./roomdemo/janus-room --help` 确认退出码 `0`。上述入口仅替身化外部存储与探针，**不构成真实 MongoDB 副本集、多实例接管或生产环境验收**。
   - **回退顺序**：停用或回退公会功能时，必须**先关闭 Janus 侧 `PANTHEON_GUILD` 路由并排空核对在途请求，再关闭 Roma 侧 `PANTHEON_GUILD`**，全程**保留 `pantheon_guild` 数据库与 `guilds` 集合数据**（严禁删库删表）。确需回退服务端代码时分别切换至 Janus `9e7a136` 与 Roma `8b9a9ca`；仅本地演示包异常时另建空目录整体回退至 R52 独立包，勿混用各版程序。
+
+### 正式启动配置错误分类与日志保护（R57）
+
+七个正式服务入口（Roma `player`/`room`/`settle`/`broadcaster`、Janus `gate`、Lares `account`/`notice`）在启动配置加载与校验失败时统一非零退出，并仅在 `stderr` 输出固定单行 `stage=<stage>` 诊断（`config_load`、`config_scan`、`config_required`、`config_close`、`dependency_init`、`startup_panic` 等），不回显配置原值、DSN、路径或原始底层错误；正常运行期业务日志、既有的排空控制命令、`env → file` 优先级、Room 公会环境变量过滤与 Settle 业务错误分类均保持不变。
+
+- **建连前拦截与一次性快照**：配置加载封装 Kratos `Source.Load` 且不启动真实异步 Watch，在静默默认 `slog` 与标准库 `log` 中完成 `Load → Scan → Close` 后恢复日志；Player 与 Room 在 `schema.Verify` 之前完成必填配置校验，Gate 在控制监听之前完成校验，Settle 在 `pg.NewPool` 之前完成 `init` + 标准输入 `{}` 的坏配置拦截；`xlog.Init` 之后的依赖初始化与失败清理同样受启动日志保护，正常运行前恢复正式日志。
+- **独立包离线校验入口**：随包 `roomdemo/startup/{player,room,settle,broadcaster,gate,account,notice}` 对应七个正式二进制，`python3 -B roomdemo/startup/check.py` 在临时干净环境且不连外网条件下依次验证坏 YAML（`config_load`）、`data` 类型错（`config_scan`）与缺段/空对象 `{}`（`config_required`，含 `settle -conf <tmp> init` 标准输入 `{}`），确认非零退出、精确 `stage=` 与零哨兵泄露，末行输出 `STARTUP_OK`。

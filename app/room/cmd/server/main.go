@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -32,17 +33,8 @@ import (
 	"github.com/go-pantheon/roma/gamedata"
 	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/startup"
 )
-
-var (
-	flagConf    string
-	gameDataDir string
-)
-
-func init() {
-	flag.StringVar(&flagConf, "conf", "app/room/configs", "config path, eg: -conf config.yaml")
-	flag.StringVar(&gameDataDir, "gamedata", "gen/gamedata/json", "config path, eg: -gamedata json")
-}
 
 func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, shard placement.Shard, node ownership.Node, rooms *biz.RoomUseCase, guilds *guild.Runtime, gate *admission.Gate) (*kratos.App, error) {
 	health.HandleFunc("/readyz", gate.ReadyHTTP)
@@ -65,8 +57,9 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 
 	profile.SetGRPCEndpoint(url)
 
+	trackedRR, registered := startup.ObserveRegistrar(rr)
 	var app *kratos.App
-	app = admission.NewApp(gate, rr, drainAll(rooms, guilds), []admission.Server{health, hs, gs},
+	app = admission.NewApp(gate, trackedRR, drainAll(rooms, guilds), []admission.Server{health, hs, gs},
 		kratos.ID(node.BootID()),
 		kratos.Name(label.Service),
 		kratos.Version(label.Version),
@@ -74,6 +67,14 @@ func newApp(hs *http.Server, gs *grpc.Server, health *health.Server, label *conf
 		kratos.StopTimeout(3*time.Second),
 		kratos.AfterStart(func(ctx context.Context) error {
 			go stopOnRetirement(ctx, rooms.Done(), node, app.Stop)
+			return nil
+		}),
+		kratos.AfterStart(func(ctx context.Context) error {
+			if !registered() || ctx.Err() != nil || gate.Err() != nil || !node.Valid() {
+				return nil
+			}
+			startup.OpenRuntimeLogs()
+			slog.Info("service is running", "service", label.Service)
 			return nil
 		}),
 	)
@@ -124,10 +125,45 @@ func stopOnRetirement(ctx context.Context, done <-chan struct{}, node ownership.
 func newRoomConfig(confPath string) config.Config {
 	return config.New(
 		config.WithSource(
-			newRoomEnvSource(profile.OrgPrefix),
-			file.NewSource(confPath),
+			startup.SnapshotSource(newRoomEnvSource(profile.OrgPrefix)),
+			startup.SnapshotSource(file.NewSource(confPath)),
 		),
 	)
+}
+
+func loadRoomConfig(confPath string, bc *conf.Bootstrap, rc *conf.Registry) error {
+	return startup.LoadSnapshot(
+		[]config.Source{
+			newRoomEnvSource(profile.OrgPrefix),
+			file.NewSource(confPath),
+		},
+		bc,
+		rc,
+	)
+}
+
+func validateRoomBootstrap(bc *conf.Bootstrap) error {
+	if bc == nil || bc.Label == nil || bc.Data == nil || bc.Server == nil || bc.Trace == nil || bc.Log == nil {
+		return errors.New("missing room service configuration")
+	}
+	if bc.Label.Service == "" || bc.Label.Profile == "" ||
+		bc.Label.Color == "" || bc.Label.Version == "" ||
+		bc.Data.GetMongo().GetSource() == "" || bc.Data.GetMongo().GetDatabase() == "" ||
+		bc.Data.GetRedis().GetAddr() == "" ||
+		bc.Server.GetHttp().GetAddr() == "" || bc.Server.GetGrpc().GetAddr() == "" {
+		return errors.New("incomplete room service configuration")
+	}
+	return nil
+}
+
+func loadGameData(dir string) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = errors.New("gamedata load failed")
+		}
+	}()
+	gamedata.Load(dir)
+	return nil
 }
 
 type roomEnvSource struct {
@@ -177,6 +213,85 @@ func (e *roomEnvSource) Watch() (config.Watcher, error) {
 	return env.NewWatcher()
 }
 
+func run(args []string) (err error) {
+	defer startup.Recover(&err)
+
+	flags := flag.NewFlagSet("room", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	confPath := flags.String("conf", "app/room/configs", "config path, eg: -conf config.yaml")
+	gameDataDir := flags.String("gamedata", "gen/gamedata/json", "gamedata path, eg: -gamedata json")
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+		return startup.Fail(startup.StageArguments, errors.New("invalid room arguments"))
+	}
+	if _, err := admission.SchemaMode(false); err != nil {
+		return startup.Fail(startup.StageMode, err)
+	}
+	absConf, err := filepath.Abs(*confPath)
+	if err != nil {
+		return startup.Fail(startup.StageConfigPath, err)
+	}
+	absGameData, err := filepath.Abs(*gameDataDir)
+	if err != nil {
+		return startup.Fail(startup.StageConfigPath, err)
+	}
+
+	startup.InstallSafeRedisLogger()
+
+	logState := startup.SilenceLogs()
+	defer logState.Restore()
+
+	var bc conf.Bootstrap
+	var rc conf.Registry
+	if err := loadRoomConfig(absConf, &bc, &rc); err != nil {
+		return err
+	}
+	if err := validateRoomBootstrap(&bc); err != nil {
+		return startup.Fail(startup.StageConfigRequired, err)
+	}
+	return serveRoom(&bc, &rc, absGameData, logState)
+}
+
+func serveRoom(bc *conf.Bootstrap, rc *conf.Registry, gameDataDir string, logState startup.LogState) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	err := schema.Verify(ctx, bc.Data)
+	cancel()
+	if err != nil {
+		return startup.Fail(startup.StageSchemaVerify, err)
+	}
+	profile.Init(bc.Label.Service, bc.Label.Profile, bc.Label.Color, bc.Label.Zone, bc.Label.Version, bc.Label.Node)
+	if err := xtime.Init(xtime.Config{
+		Language: xtime.Language(bc.Label.Language),
+	}); err != nil {
+		return startup.Fail(startup.StageDependencyInit, err)
+	}
+	if err := trace.Init(bc.Trace.Endpoint, bc.Label.Service, bc.Label.Profile, bc.Label.Color); err != nil {
+		return startup.Fail(startup.StageDependencyInit, err)
+	}
+	logger, disarmLogs := startup.InstallGatedLogger(func() *slog.Logger {
+		return xlog.Init(bc.Log.Type, bc.Log.Level, bc.Label.Profile, bc.Label.Color, bc.Label.Service, bc.Label.Version, bc.Label.Node)
+	}, logState)
+	defer disarmLogs()
+	metrics.Init(bc.Label.Service)
+	if err := loadGameData(gameDataDir); err != nil {
+		return startup.Fail(startup.StageDependencyInit, err)
+	}
+	healthServer, err := admission.NewHealthServer("roma.room.service", bc.Label.Service, bc.Label.Node,
+		bc.Server.GetHealth(), bc.Server.GetHttp().GetAddr(), bc.Server.GetGrpc().GetAddr())
+	if err != nil {
+		return startup.Fail(startup.StageDependencyInit, err)
+	}
+	app, cleanup, err := initApp(bc.Server, bc.Label, rc, bc.Data, logger, healthServer)
+	if err != nil {
+		return startup.Fail(startup.StageDependencyInit, err)
+	}
+	defer cleanup()
+
+	if err := app.Run(); err != nil {
+		return startup.Fail(startup.StageLifecycle, err)
+	}
+	return nil
+}
+
 func main() {
 	if handled, err := admission.Command(os.Args[1:], os.Stdout); handled {
 		if err != nil {
@@ -184,84 +299,9 @@ func main() {
 		}
 		return
 	}
-	flag.Parse()
-	if flag.NArg() != 0 {
-		os.Exit(2)
-	}
-	_, err := admission.SchemaMode(false)
-	if err != nil {
-		panic(err)
-	}
-
-	flagConf, err := filepath.Abs(flagConf)
-	if err != nil {
-		panic(err)
-	}
-
-	gameDataDir, err = filepath.Abs(gameDataDir)
-	if err != nil {
-		panic(err)
-	}
-
-	c := newRoomConfig(flagConf)
-	defer func() {
-		if err := c.Close(); err != nil {
-			slog.Error("close config", "error", err)
-		}
-	}()
-
-	if err := c.Load(); err != nil {
-		panic(err)
-	}
-
-	var bc conf.Bootstrap
-	if err := c.Scan(&bc); err != nil {
-		panic(err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	err = schema.Verify(ctx, bc.Data)
-	cancel()
-	if err != nil {
-		panic("room schema verification failed")
-	}
-	profile.Init(bc.Label.Service, bc.Label.Profile, bc.Label.Color, bc.Label.Zone, bc.Label.Version, bc.Label.Node)
-
-	if err := xtime.Init(xtime.Config{
-		Language: xtime.Language(bc.Label.Language),
-	}); err != nil {
-		panic(err)
-	}
-
-	var rc conf.Registry
-	if err := c.Scan(&rc); err != nil {
-		panic(err)
-	}
-
-	if err := trace.Init(bc.Trace.Endpoint, bc.Label.Service, bc.Label.Profile, bc.Label.Color); err != nil {
-		panic(err)
-	}
-
-	logger := xlog.Init(bc.Log.Type, bc.Log.Level, bc.Label.Profile, bc.Label.Color, bc.Label.Service, bc.Label.Version, bc.Label.Node)
-	metrics.Init(bc.Label.Service)
-
-	gamedata.Load(gameDataDir)
-
-	healthServer, err := admission.NewHealthServer("roma.room.service", bc.Label.Service, bc.Label.Node,
-		bc.Server.GetHealth(), bc.Server.GetHttp().GetAddr(), bc.Server.GetGrpc().GetAddr())
-	if err != nil {
-		panic(err)
-	}
-
-	app, cleanup, err := initApp(bc.Server, bc.Label, &rc, bc.Data, logger, healthServer)
-	if err != nil {
-		panic(err)
-	}
-	defer cleanup()
-
-	logger.Info("service is running", "service", bc.Label.Service)
-
-	if err = app.Run(); err != nil {
-		panic("room lifecycle failed")
+	if err := run(os.Args[1:]); err != nil {
+		stage, _ := startup.StageOf(err)
+		startup.WriteFailure(os.Stderr, "room", stage)
+		os.Exit(startup.ExitCode(err))
 	}
 }

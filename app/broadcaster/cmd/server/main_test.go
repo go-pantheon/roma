@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
+	"log"
+	"log/slog"
 	"net"
 	"net/http/httptest"
 	"net/url"
@@ -23,6 +26,7 @@ import (
 	"github.com/go-pantheon/roma/app/broadcaster/internal/server"
 	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/stretchr/testify/require"
 	googlegrpc "google.golang.org/grpc"
 	"google.golang.org/grpc/test/bufconn"
@@ -45,24 +49,301 @@ func TestTemplate(t *testing.T) {
 }
 
 func TestInvalidConfigurationExit(t *testing.T) {
-	if flag.NArg() == 2 && flag.Arg(0) == "invalid-config" {
-		os.Args = []string{os.Args[0], "-conf", flag.Arg(1)}
+	if flag.NArg() >= 2 && flag.Arg(0) == "invalid-config" {
+		os.Args = append([]string{"broadcaster"}, flag.Args()[1:]...)
 		main()
 		return
 	}
 	t.Parallel()
 	binary, err := os.Executable()
 	require.NoError(t, err)
-	path := filepath.Join(t.TempDir(), "config.yaml")
-	require.NoError(t, os.WriteFile(path, []byte("password: hidden-marker\nbroken: ["), 0600))
-	cmd := exec.CommandContext(t.Context(), binary, "-test.run=^TestInvalidConfigurationExit$", "--", "invalid-config", path) // #nosec G204 -- Re-exec this test binary with a private fixture.
-	cmd.Env = []string{"PANTHEON_SCHEMA_MODE=verify"}
-	out, err := cmd.CombinedOutput()
-	var exit *exec.ExitError
-	require.ErrorAs(t, err, &exit)
-	require.Equal(t, 1, exit.ExitCode())
-	require.NotContains(t, string(out), "hidden-marker")
-	require.NotContains(t, string(out), "panic")
+
+	loadDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(loadDir, "config.yaml"),
+		[]byte("password: hidden-marker\nbroken: [\n"), 0o600))
+	scanDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(scanDir, "config.yaml"),
+		[]byte("data: \"hidden-scan-marker\"\n"), 0o600))
+	reqDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(reqDir, "config.yaml"),
+		[]byte("label:\n  node: \"hidden-req-marker\"\n"), 0o600))
+
+	cases := []struct {
+		name      string
+		args      []string
+		env       []string
+		wantCode  int
+		wantStage string
+		forbidden []string
+	}{
+		{
+			name:      "config_load",
+			args:      []string{"-conf", loadDir},
+			env:       []string{"PANTHEON_SCHEMA_MODE=verify"},
+			wantCode:  1,
+			wantStage: startup.StageConfigLoad,
+			forbidden: []string{"hidden-marker", loadDir, "panic"},
+		},
+		{
+			name:      "config_scan",
+			args:      []string{"-conf", scanDir},
+			env:       []string{"PANTHEON_SCHEMA_MODE=verify"},
+			wantCode:  1,
+			wantStage: startup.StageConfigScan,
+			forbidden: []string{"hidden-scan-marker", scanDir, "panic"},
+		},
+		{
+			name:      "config_required",
+			args:      []string{"-conf", reqDir},
+			env:       []string{"PANTHEON_SCHEMA_MODE=verify"},
+			wantCode:  1,
+			wantStage: startup.StageConfigRequired,
+			forbidden: []string{"hidden-req-marker", reqDir, "panic"},
+		},
+		{
+			name:      "invalid_mode",
+			args:      []string{"-conf", reqDir},
+			env:       []string{"PANTHEON_SCHEMA_MODE=init"},
+			wantCode:  1,
+			wantStage: startup.StageMode,
+			forbidden: []string{reqDir, "panic"},
+		},
+		{
+			name:      "invalid_flag",
+			args:      []string{"-bad=hidden-arg-marker"},
+			wantCode:  2,
+			wantStage: startup.StageArguments,
+			forbidden: []string{"hidden-arg-marker", "bad", "panic"},
+		},
+		{
+			name: "dependency_init_after_xlog",
+			args: []string{"-conf", "../../configs.tmpl"},
+			env: []string{
+				"PANTHEON_SCHEMA_MODE=verify",
+				"PANTHEON_NODE=broadcaster-0",
+				"PANTHEON_POD_IP=10.42.0.2",
+				"PANTHEON_COLOR=hidden-xlog-color-marker",
+				"PANTHEON_REDIS_ADDR=127.0.0.1:6379",
+				"PANTHEON_ETCD_ENDPOINT=127.0.0.1:2379",
+				"PANTHEON_BROADCAST_CALLERS=hidden-caller-marker",
+			},
+			wantCode:  1,
+			wantStage: startup.StageDependencyInit,
+			forbidden: []string{"hidden-xlog-color-marker", "hidden-caller-marker", "broadcaster-0", "10.42.0.2", "panic"},
+		},
+		{
+			name: "dependency_init_bad_redis_addr_no_stderr_leak",
+			args: []string{"-conf", "../../configs.tmpl"},
+			env: []string{
+				"PANTHEON_SCHEMA_MODE=verify",
+				"PANTHEON_NODE=broadcaster-0",
+				"PANTHEON_POD_IP=10.42.0.2",
+				"PANTHEON_COLOR=hidden-redis-color",
+				"PANTHEON_REDIS_ADDR=127.0.0.1:R57_REDIS_SENTINEL:6379",
+				"PANTHEON_REDIS_DIAL_TIMEOUT=0.05s",
+				"PANTHEON_ETCD_ENDPOINT=127.0.0.1:2379",
+				"PANTHEON_BROADCAST_CALLERS=127.0.0.1",
+			},
+			wantCode:  1,
+			wantStage: startup.StageDependencyInit,
+			forbidden: []string{"R57_REDIS_SENTINEL", "hidden-redis-color", "broadcaster-0", "redis:", "panic"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cmdArgs := append([]string{"-test.run=^TestInvalidConfigurationExit$", "--", "invalid-config"}, tc.args...)
+			cmd := exec.CommandContext(t.Context(), binary, cmdArgs...) // #nosec G204 -- Re-exec this test binary with a private fixture.
+			cmd.Env = tc.env
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err := cmd.Run()
+			var exit *exec.ExitError
+			require.ErrorAs(t, err, &exit)
+			require.Equal(t, tc.wantCode, exit.ExitCode())
+			require.Empty(t, stdout.String())
+			require.Equal(t, "broadcaster startup failed stage="+tc.wantStage+"\n", stderr.String())
+			for _, bad := range tc.forbidden {
+				require.NotContains(t, stderr.String(), bad)
+			}
+		})
+	}
+}
+
+//nolint:paralleltest // mutates process env, default slog, and stdlib log.
+func TestLoadConfigRestoresLogs(t *testing.T) {
+	t.Setenv("PANTHEON_NODE", "broadcaster-0")
+	t.Setenv("PANTHEON_POD_IP", "10.42.0.2")
+	t.Setenv("PANTHEON_REDIS_ADDR", "cache:6379")
+	t.Setenv("PANTHEON_ETCD_ENDPOINT", "registry:2379")
+
+	var slogBuf, stdBuf bytes.Buffer
+	prevSlog := slog.Default()
+	prevOut := log.Writer()
+	prevFlags := log.Flags()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&slogBuf, nil)))
+	log.SetFlags(log.LUTC)
+	log.SetOutput(&stdBuf)
+	t.Cleanup(func() {
+		slog.SetDefault(prevSlog)
+		log.SetFlags(prevFlags)
+		log.SetOutput(prevOut)
+	})
+
+	var bc conf.Bootstrap
+	var rc conf.Registry
+	require.NoError(t, loadConfig("../../configs.tmpl", &bc, &rc))
+	require.NoError(t, validateBroadcasterBootstrap(&bc))
+	require.Equal(t, log.LUTC, log.Flags())
+	require.Equal(t, &stdBuf, log.Writer())
+	slog.Info("broadcaster-normal-log")
+	log.Print("broadcaster-std-log")
+	require.Contains(t, slogBuf.String(), "broadcaster-normal-log")
+	require.Contains(t, stdBuf.String(), "broadcaster-std-log")
+}
+
+type broadcasterLockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *broadcasterLockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *broadcasterLockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type broadcasterStubRegistrar struct {
+	registerErr error
+	onRegister  func()
+	registered  chan struct{}
+}
+
+func (r *broadcasterStubRegistrar) Register(context.Context, *registry.ServiceInstance) error {
+	if r.onRegister != nil {
+		r.onRegister()
+	}
+	if r.registerErr != nil {
+		return r.registerErr
+	}
+	if r.registered != nil {
+		close(r.registered)
+	}
+	return nil
+}
+
+func (*broadcasterStubRegistrar) Deregister(context.Context, *registry.ServiceInstance) error {
+	return nil
+}
+
+//nolint:paralleltest // mutates default slog, stdlib log, runtime gate, and gRPC endpoint.
+func TestBroadcasterRuntimeLogGateRegisterFailureAndSuccess(t *testing.T) {
+	const (
+		profileSentinel = "R57-BROADCASTER-PROFILE-SENTINEL"
+		nodeSentinel    = "broadcaster-R57-NODE-SENTINEL"
+		cleanupSentinel = "R57-BROADCASTER-CLEANUP-SENTINEL"
+	)
+
+	runCase := func(t *testing.T, registerErr error, retireOnRegister bool) string {
+		t.Helper()
+		var logBuf broadcasterLockedBuffer
+		state := startup.SilenceLogs()
+		defer state.Restore()
+		gatedLogger, disarm := startup.InstallGatedLogger(func() *slog.Logger {
+			raw := slog.New(slog.NewJSONHandler(&logBuf, nil)).With(
+				"profile", profileSentinel,
+				"node", nodeSentinel,
+			)
+			slog.SetDefault(raw)
+			return raw
+		}, state)
+		defer disarm()
+
+		node := new(appNode)
+		gate := admission.New(node)
+		web := func(port string) *http.Server {
+			return http.NewServer(http.Listener(bufconn.Listen(1024)), http.Endpoint(&url.URL{Scheme: "http", Host: "10.42.0.2:" + port}))
+		}
+		rpc := grpc.NewServer(grpc.Listener(bufconn.Listen(1024)), grpc.Endpoint(&url.URL{Scheme: "grpc", Host: "10.42.0.2:9100"}))
+		hs := &health.Server{Server: web("8000")}
+		reg := &broadcasterStubRegistrar{registerErr: registerErr, registered: make(chan struct{})}
+		if retireOnRegister {
+			reg.onRegister = node.Retire
+		}
+		label := &conf.Label{
+			Service: server.ServiceName,
+			Version: "v1",
+			Profile: profileSentinel,
+			Color:   "blue",
+			Node:    nodeSentinel,
+		}
+		app, err := newApp(node, web("8100"), rpc, hs, label, reg, gate)
+		require.NoError(t, err)
+
+		if registerErr != nil {
+			err = app.Run()
+			require.Error(t, err)
+			slog.Error("broadcaster cleanup failed", "error", cleanupSentinel)
+			gatedLogger.Error("direct cleanup failed", "error", cleanupSentinel)
+			return logBuf.String()
+		}
+
+		done := make(chan error, 1)
+		go func() { done <- app.Run() }()
+		select {
+		case <-reg.registered:
+		case err := <-done:
+			t.Fatalf("app exited before registration: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("registration timed out")
+		}
+		if retireOnRegister {
+			select {
+			case err := <-done:
+				require.Error(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("retired shutdown timed out")
+			}
+			slog.Error("retired cleanup failed", "error", cleanupSentinel)
+			gatedLogger.Error("direct retired cleanup failed", "error", cleanupSentinel)
+			return logBuf.String()
+		}
+		require.Eventually(t, func() bool {
+			gatedLogger.Info("broadcaster-steady-state-ok")
+			return bytes.Contains([]byte(logBuf.String()), []byte("broadcaster-steady-state-ok"))
+		}, 5*time.Second, 5*time.Millisecond)
+		require.NoError(t, app.Stop())
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("shutdown timed out")
+		}
+		return logBuf.String()
+	}
+
+	failOut := runCase(t, errors.New("register failed secret"), false)
+	require.Empty(t, failOut)
+	require.NotContains(t, failOut, profileSentinel)
+	require.NotContains(t, failOut, nodeSentinel)
+	require.NotContains(t, failOut, cleanupSentinel)
+
+	retireOut := runCase(t, nil, true)
+	require.Empty(t, retireOut)
+	require.NotContains(t, retireOut, profileSentinel)
+	require.NotContains(t, retireOut, nodeSentinel)
+	require.NotContains(t, retireOut, cleanupSentinel)
+
+	okOut := runCase(t, nil, false)
+	require.Contains(t, okOut, "broadcaster-steady-state-ok")
 }
 
 type appNode struct{ retired atomic.Bool }

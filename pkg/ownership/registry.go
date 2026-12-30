@@ -15,6 +15,7 @@ import (
 	"time"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.uber.org/zap"
 	"google.golang.org/grpc"
 )
 
@@ -193,6 +194,7 @@ func NewRegistryClientWithConfig(cfg RegistryConfig, username, password string, 
 		Endpoints:       validated.Endpoints,
 		Username:        username,
 		Password:        password,
+		Logger:          zap.NewNop(),
 	})
 	if err != nil {
 		return nil, nil, err

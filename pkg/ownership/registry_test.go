@@ -665,3 +665,15 @@ func TestReleaseBootConcurrentDriftRace(t *testing.T) {
 	require.Zero(t, s.writesByMember["unplanned"])
 	s.mu.Unlock()
 }
+
+func TestRegistryClientSilencesIndependentEtcdLogger(t *testing.T) {
+	t.Parallel()
+	cfg := RegistryConfig{Endpoints: []string{"127.0.0.1:1"}}
+	client, cleanup, err := NewRegistryClientWithConfig(cfg, "", "")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cleanup()) })
+
+	require.NotNil(t, client.GetLogger())
+	require.False(t, client.GetLogger().Core().Enabled(0))
+	require.False(t, client.GetLogger().Core().Enabled(2))
+}

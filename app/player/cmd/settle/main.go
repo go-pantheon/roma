@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/app/recharge/pkg"
 	"github.com/go-pantheon/roma/app/player/internal/conf"
 	"github.com/go-pantheon/roma/pkg/settlement"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
@@ -215,24 +217,60 @@ func work(ctx context.Context, svc *settlement.Service) error {
 	}
 }
 
-func run(op, path, dir string, in io.Reader, out io.Writer) (err error) {
-	cmd, err := decode(op, in)
-	if err != nil {
-		return err
-	}
-	c := config.New(config.WithSource(env.NewSource(profile.OrgPrefix), file.NewSource(path)))
-	defer func() { err = errors.Join(err, c.Close()) }()
-	if err = c.Load(); err != nil {
-		return err
-	}
-	var bc conf.Bootstrap
-	if err = c.Scan(&bc); err != nil {
-		return err
-	}
+func validateSettleBootstrap(bc *conf.Bootstrap, op string) error {
 	confDB := bc.GetData().GetPostgresql()
 	if confDB.GetDatabase() == "" || confDB.GetSource() == "" {
 		return errors.New("missing database")
 	}
+	label := bc.GetLabel()
+	mc := bc.GetData().GetMongo()
+	if _, err := settlement.DeliveryScope(label.GetProfile(), label.GetColor(), mc.GetDatabase()); err != nil {
+		return errors.New("missing settlement scope")
+	}
+	if _, err := settlement.DeliveryEnabled(); err != nil {
+		return err
+	}
+	switch op {
+	case "cancel", "register", "settle", "recover", "worker":
+		if mc.GetSource() == "" {
+			return errors.New("missing mongo source")
+		}
+	}
+	return nil
+}
+
+func loadSettleConfig(path string, bc *conf.Bootstrap) error {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return startup.Fail(startup.StageConfigPath, err)
+	}
+	return startup.LoadSnapshot(
+		[]config.Source{
+			env.NewSource(profile.OrgPrefix),
+			file.NewSource(absPath),
+		},
+		bc,
+	)
+}
+
+func run(op, path, dir string, in io.Reader, out io.Writer) (err error) {
+	defer startup.Recover(&err)
+
+	cmd, err := decode(op, in)
+	if err != nil {
+		return err
+	}
+	logState := startup.SilenceLogs()
+	defer logState.Restore()
+
+	var bc conf.Bootstrap
+	if err = loadSettleConfig(path, &bc); err != nil {
+		return err
+	}
+	if err = validateSettleBootstrap(&bc, op); err != nil {
+		return startup.Fail(startup.StageConfigRequired, err)
+	}
+	confDB := bc.GetData().GetPostgresql()
 	pool, cleanup, err := pg.NewPool(pg.NewConfig(confDB.Source, confDB.Database))
 	if err != nil {
 		return err
@@ -241,6 +279,7 @@ func run(op, path, dir string, in io.Reader, out io.Writer) (err error) {
 	if pool.Config().ConnConfig.Database != confDB.Database {
 		return errors.New("database mismatch")
 	}
+	logState.Restore()
 	var ctx context.Context
 	var cancel context.CancelFunc
 	if op == "worker" {
@@ -257,6 +296,9 @@ func run(op, path, dir string, in io.Reader, out io.Writer) (err error) {
 }
 
 func report(err error) string {
+	if stage, ok := startup.StageOf(err); ok {
+		return startup.FormatFailure("settle", stage)
+	}
 	switch {
 	case errors.Is(err, errInput):
 		return "invalid request"
@@ -274,16 +316,21 @@ func report(err error) string {
 		return "unconfirmed; query the original transaction or match ID"
 	}
 }
-func main() {
-	path := flag.String("conf", "app/player/configs", "player configuration")
-	dir := flag.String("gamedata", "gen/gamedata/json", "catalog directory")
-	flag.Parse()
-	if flag.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "usage: settle [flags] init|authorize|purchase|order|cancel-order|entitlement|register|settle|cancel|match|recover|worker")
-		os.Exit(2)
+
+func runCLI(args []string, in io.Reader, out io.Writer) error {
+	flags := flag.NewFlagSet("settle", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	path := flags.String("conf", "app/player/configs", "player configuration")
+	dir := flags.String("gamedata", "gen/gamedata/json", "catalog directory")
+	if err := flags.Parse(args); err != nil || flags.NArg() != 1 {
+		return startup.Fail(startup.StageArguments, errors.New("invalid settle arguments"))
 	}
-	if err := run(flag.Arg(0), *path, *dir, os.Stdin, os.Stdout); err != nil {
+	return run(flags.Arg(0), *path, *dir, in, out)
+}
+
+func main() {
+	if err := runCLI(os.Args[1:], os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, report(err))
-		os.Exit(1)
+		os.Exit(startup.ExitCode(err))
 	}
 }

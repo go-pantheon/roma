@@ -23,7 +23,9 @@ python3 -B roomdemo/registry/config_bundle.py --mode default
 python3 -B roomdemo/registry/config_bundle.py --mode extended
 python3 -B roomdemo/registry/config_check.py
 python3 -B roomdemo/registry/registry_demo.py
+python3 -B roomdemo/startup/check.py
 python3 -B roomdemo/run.py --guild
+python3 -B roomdemo/run.py --guild-health
 python3 roomdemo/run.py --inventory
 python3 roomdemo/run.py --admin
 python3 roomdemo/run.py --admin --verbose
@@ -762,7 +764,7 @@ Python 启动器仅负责编排子进程启停、回环地址核验、阶段顺�
 
 ## 从源码构建
 
-在包含同版 Roma、Janus、Lares 源码、各自固定的三个 Fabrica 子模块及父目录 `deploy/`（含 `layout.py`、`registration.py`、`controller.py`、`registry_demo.py`、`network.py`、`inventory.py`、`startup_targets.py`、`startup.py`、`apps.py`、`config_check.py`、`config_bundle.py`）的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus`、`lares` 和 `deploy`（可通过 `--janus`、`--lares`、`--deploy` 指定），将 Roma 的 `gen/gamedata/json` 数据表复制到 `roomdemo/catalog/`，将 `deploy/` 上述十一个非 Git 文件按精确快照原样复制到 `roomdemo/registry/`，并从 `lares` 仅验证并复制受 Git 跟踪的 `app/account/README.md` 与 `app/account/configs.tmpl/{config.yaml,registry.yaml,secret.yaml}` 到 `roomdemo/account/`（严禁打包未跟踪文件、`app/account/configs/` 或任何真实密钥）。首次从源码构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
+在包含同版 Roma、Janus、Lares 源码、各自固定的三个 Fabrica 子模块及父目录 `deploy/`（含 `layout.py`、`registration.py`、`controller.py`、`registry_demo.py`、`network.py`、`inventory.py`、`startup_targets.py`、`startup.py`、`apps.py`、`config_check.py`、`config_bundle.py`）的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus`、`lares` 和 `deploy`（可通过 `--janus`、`--lares`、`--deploy` 指定），将 Roma 的 `gen/gamedata/json` 数据表复制到 `roomdemo/catalog/`，将 `deploy/` 上述十一个非 Git 文件按精确快照原样复制到 `roomdemo/registry/`，并从 `lares` 仅验证并复制受 Git 跟踪的 `app/account/README.md` 与 `app/account/configs.tmpl/{config.yaml,registry.yaml,secret.yaml}` 到 `roomdemo/account/`（严禁打包未跟踪文件、`app/account/configs/` 或任何真实密钥），并将七个正式服务二进制（`player`、`room`、`settle`、`broadcaster`、`gate`、`account`、`notice`）及离线启动配置检查脚本 `check.py` 打包至 `roomdemo/startup/`。首次从源码构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
 ```sh
 python3 -B roma/tools/roomdemo/build.py roomdemo-r55-darwin-arm64.tar.gz

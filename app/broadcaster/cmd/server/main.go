@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -27,6 +28,7 @@ import (
 	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/downlink"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/startup"
 )
 
 func newApp(node ownership.Node, hs *http.Server, gs *grpc.Server, health *health.Server, label *conf.Label, rr registry.Registrar, gate *admission.Gate) (*kratos.App, error) {
@@ -53,8 +55,9 @@ func newApp(node ownership.Node, hs *http.Server, gs *grpc.Server, health *healt
 		}
 		return err
 	}
+	trackedRR, registered := startup.ObserveRegistrar(rr)
 	var app *kratos.App
-	app = admission.NewApp(gate, rr, drain, []admission.Server{health, hs, gs},
+	app = admission.NewApp(gate, trackedRR, drain, []admission.Server{health, hs, gs},
 		kratos.ID(node.BootID()),
 		kratos.Name(label.Service),
 		kratos.Version(label.Version),
@@ -62,6 +65,13 @@ func newApp(node ownership.Node, hs *http.Server, gs *grpc.Server, health *healt
 		kratos.StopTimeout(5*time.Second),
 		kratos.AfterStart(func(ctx context.Context) error {
 			go stopOnRetirement(ctx, node, app.Stop)
+			return nil
+		}),
+		kratos.AfterStart(func(ctx context.Context) error {
+			if !registered() || ctx.Err() != nil || gate.Err() != nil || !node.Valid() {
+				return nil
+			}
+			startup.OpenRuntimeLogs()
 			return nil
 		}),
 	)
@@ -93,50 +103,42 @@ func main() {
 		}
 		return
 	}
-	path := flag.String("conf", "app/broadcaster/configs", "config path")
-	flag.String("gamedata", "gen/gamedata/json", "gamedata path")
-	flag.Parse()
-	if flag.NArg() != 0 {
-		os.Exit(2)
-	}
-	if err := run(*path); err != nil {
-		slog.Error("broadcaster startup or lifecycle failed")
-		os.Exit(1)
+	if err := runArgs(os.Args[1:]); err != nil {
+		stage, _ := startup.StageOf(err)
+		startup.WriteFailure(os.Stderr, "broadcaster", stage)
+		os.Exit(startup.ExitCode(err))
 	}
 }
 
-func loadConfig(path string, bc *conf.Bootstrap, rc *conf.Registry) (err error) {
-	path, err = filepath.Abs(path)
+func runArgs(args []string) error {
+	flags := flag.NewFlagSet("broadcaster", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	path := flags.String("conf", "app/broadcaster/configs", "config path")
+	flags.String("gamedata", "gen/gamedata/json", "gamedata path")
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+		return startup.Fail(startup.StageArguments, errors.New("invalid broadcaster arguments"))
+	}
+	return run(*path)
+}
+
+func loadConfig(path string, bc *conf.Bootstrap, rc *conf.Registry) error {
+	absPath, err := filepath.Abs(path)
 	if err != nil {
-		return err
+		return startup.Fail(startup.StageConfigPath, err)
 	}
-	// Kratos logs the raw source on a decode error. Read a startup snapshot
-	// before installing the service logger and never echo configuration values.
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.DiscardHandler))
-	defer slog.SetDefault(previous)
-	c := config.New(config.WithSource(env.NewSource(profile.OrgPrefix), file.NewSource(path)))
-	defer func() { err = errors.Join(err, c.Close()) }()
-	if err := c.Load(); err != nil {
-		return err
-	}
-	if err := c.Scan(bc); err != nil {
-		return err
-	}
-	return c.Scan(rc)
+	return startup.LoadSnapshot(
+		[]config.Source{
+			env.NewSource(profile.OrgPrefix),
+			file.NewSource(absPath),
+		},
+		bc,
+		rc,
+	)
 }
 
-func run(path string) error {
-	if _, err := admission.SchemaMode(false); err != nil {
-		return err
-	}
-	if _, err := downlink.LoadGatesFromEnv(); err != nil {
-		return err
-	}
-	var bc conf.Bootstrap
-	var rc conf.Registry
-	if err := loadConfig(path, &bc, &rc); err != nil {
-		return err
+func validateBroadcasterBootstrap(bc *conf.Bootstrap) error {
+	if bc == nil {
+		return errors.New("missing broadcaster bootstrap configuration")
 	}
 	if err := server.ValidateLabel(bc.Label); err != nil {
 		return err
@@ -146,25 +148,56 @@ func run(path string) error {
 		bc.Data.GetRedis().GetAddr() == "" || bc.Trace == nil || bc.Log == nil {
 		return errors.New("incomplete broadcaster configuration")
 	}
+	return nil
+}
+
+func run(path string) (err error) {
+	defer startup.Recover(&err)
+
+	if _, err := admission.SchemaMode(false); err != nil {
+		return startup.Fail(startup.StageMode, err)
+	}
+	if _, err := downlink.LoadGatesFromEnv(); err != nil {
+		return startup.Fail(startup.StageConfigRequired, err)
+	}
+	startup.InstallSafeRedisLogger()
+
+	logState := startup.SilenceLogs()
+	defer logState.Restore()
+
+	var bc conf.Bootstrap
+	var rc conf.Registry
+	if err := loadConfig(path, &bc, &rc); err != nil {
+		return err
+	}
+	if err := validateBroadcasterBootstrap(&bc); err != nil {
+		return startup.Fail(startup.StageConfigRequired, err)
+	}
 	healthServer, err := admission.NewHealthServer(server.ServiceName, bc.Label.Service, bc.Label.Node,
 		bc.Server.Health, bc.Server.Http.Addr, bc.Server.Grpc.Addr)
 	if err != nil {
-		return err
+		return startup.Fail(startup.StageDependencyInit, err)
 	}
 	profile.Init(bc.Label.Service, bc.Label.Profile, bc.Label.Color, bc.Label.Zone, bc.Label.Version, bc.Label.Node)
 	if err := xtime.InitSimple(bc.Label.Language); err != nil {
-		return err
+		return startup.Fail(startup.StageDependencyInit, err)
 	}
 	if err := trace.Init(bc.Trace.Endpoint, bc.Label.Service, bc.Label.Profile, bc.Label.Color); err != nil {
-		return err
+		return startup.Fail(startup.StageDependencyInit, err)
 	}
-	logger := xlog.Init(bc.Log.Type, bc.Log.Level, bc.Label.Profile, bc.Label.Color, bc.Label.Service, bc.Label.Version, bc.Label.Node)
+	logger, disarmLogs := startup.InstallGatedLogger(func() *slog.Logger {
+		return xlog.Init(bc.Log.Type, bc.Log.Level, bc.Label.Profile, bc.Label.Color, bc.Label.Service, bc.Label.Version, bc.Label.Node)
+	}, logState)
+	defer disarmLogs()
 	metrics.Init(bc.Label.Service)
 
 	app, cleanup, err := initApp(bc.Server, bc.Label, &rc, bc.Data, logger, healthServer)
 	if err != nil {
-		return err
+		return startup.Fail(startup.StageDependencyInit, err)
 	}
 	defer cleanup()
-	return app.Run()
+	if err := app.Run(); err != nil {
+		return startup.Fail(startup.StageLifecycle, err)
+	}
+	return nil
 }

@@ -1,0 +1,331 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"flag"
+	"log"
+	"log/slog"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-kratos/kratos/v3/registry"
+	"github.com/go-kratos/kratos/v3/transport/grpc"
+	"github.com/go-kratos/kratos/v3/transport/http"
+	"github.com/go-pantheon/fabrica-net/http/health"
+	"github.com/go-pantheon/roma/app/room/internal/app/room/gate/biz"
+	"github.com/go-pantheon/roma/app/room/internal/conf"
+	"github.com/go-pantheon/roma/app/room/internal/guild"
+	"github.com/go-pantheon/roma/app/room/internal/placement"
+	"github.com/go-pantheon/roma/pkg/admission"
+	"github.com/go-pantheon/roma/pkg/startup"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/test/bufconn"
+)
+
+//nolint:paralleltest // mutates process env, default slog, and stdlib log.
+func TestRoomConfigSnapshotValidationAndLogRestoration(t *testing.T) {
+	t.Setenv("PANTHEON_NODE", "room-0")
+	t.Setenv("PANTHEON_MONGO_SOURCE", "pantheon:pw@127.0.0.1:27017/pantheon")
+	t.Setenv("PANTHEON_MONGO_DATABASE", "pantheon")
+	t.Setenv("PANTHEON_MONGO_DIAL_TIMEOUT", "5s")
+	t.Setenv("PANTHEON_REDIS_ADDR", "127.0.0.1:6379")
+	t.Setenv("PANTHEON_REDIS_DIAL_TIMEOUT", "2s")
+	t.Setenv("PANTHEON_REDIS_READ_TIMEOUT", "2s")
+	t.Setenv("PANTHEON_REDIS_WRITE_TIMEOUT", "2s")
+	t.Setenv("PANTHEON_ETCD_ENDPOINT", "127.0.0.1:2379")
+	t.Setenv(guild.EnvMongoSource, "pantheon_guild:secret-guild-pass@127.0.0.1:27017/pantheon_guild")
+	t.Setenv(guild.EnvCollectionUUID, "0123456789abcdef0123456789abcdef")
+
+	var slogBuf, stdBuf bytes.Buffer
+	prevSlog := slog.Default()
+	prevOut := log.Writer()
+	prevFlags := log.Flags()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&slogBuf, nil)))
+	log.SetFlags(log.LUTC)
+	log.SetOutput(&stdBuf)
+	t.Cleanup(func() {
+		slog.SetDefault(prevSlog)
+		log.SetFlags(prevFlags)
+		log.SetOutput(prevOut)
+	})
+
+	absConf, err := filepath.Abs("../../configs.tmpl")
+	require.NoError(t, err)
+
+	var bc conf.Bootstrap
+	var rc conf.Registry
+	require.NoError(t, loadRoomConfig(absConf, &bc, &rc))
+	require.NoError(t, validateRoomBootstrap(&bc))
+	require.Equal(t, "roma.room.service", bc.GetLabel().GetService())
+	require.Equal(t, "127.0.0.1:6379", bc.GetData().GetRedis().GetAddr())
+
+	// Normal logging must remain active after snapshot load.
+	require.Equal(t, log.LUTC, log.Flags())
+	require.Equal(t, &stdBuf, log.Writer())
+	slog.Info("room-normal-log")
+	log.Print("room-std-log")
+	require.Contains(t, slogBuf.String(), "room-normal-log")
+	require.Contains(t, stdBuf.String(), "room-std-log")
+}
+
+//nolint:paralleltest // mutates process env.
+func TestRoomRequiredValidatedBeforeSchemaVerify(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("{}\n"), 0o600))
+	t.Setenv("PANTHEON_SCHEMA_MODE", "verify")
+
+	err := run([]string{"-conf", dir})
+	require.Error(t, err)
+	stage, ok := startup.StageOf(err)
+	require.True(t, ok)
+	require.Equal(t, startup.StageConfigRequired, stage)
+}
+
+func TestRoomLoadGameDataRecoversPanic(t *testing.T) {
+	t.Parallel()
+	err := loadGameData(filepath.Join(t.TempDir(), "missing-room-gamedata-secret"))
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "missing-room-gamedata-secret")
+}
+
+type roomLockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *roomLockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *roomLockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type roomStubRegistrar struct {
+	registerErr error
+	onRegister  func()
+	registered  chan struct{}
+}
+
+func (r *roomStubRegistrar) Register(context.Context, *registry.ServiceInstance) error {
+	if r.onRegister != nil {
+		r.onRegister()
+	}
+	if r.registerErr != nil {
+		return r.registerErr
+	}
+	if r.registered != nil {
+		close(r.registered)
+	}
+	return nil
+}
+
+func (*roomStubRegistrar) Deregister(context.Context, *registry.ServiceInstance) error { return nil }
+
+//nolint:paralleltest // mutates default slog, stdlib log, runtime gate, and gRPC endpoint.
+func TestRoomRuntimeLogGateRegisterFailureAndSuccess(t *testing.T) {
+	const (
+		profileSentinel = "R57-ROOM-PROFILE-SENTINEL"
+		nodeSentinel    = "R57-ROOM-NODE-SENTINEL"
+		cleanupSentinel = "R57-ROOM-CLEANUP-SENTINEL"
+	)
+
+	runCase := func(t *testing.T, registerErr error, retireOnRegister bool) string {
+		t.Helper()
+		var logBuf roomLockedBuffer
+		state := startup.SilenceLogs()
+		defer state.Restore()
+		gatedLogger, disarm := startup.InstallGatedLogger(func() *slog.Logger {
+			raw := slog.New(slog.NewJSONHandler(&logBuf, nil)).With(
+				"profile", profileSentinel,
+				"node", nodeSentinel,
+			)
+			slog.SetDefault(raw)
+			return raw
+		}, state)
+		defer disarm()
+
+		node := new(shutdownNode)
+		rooms, cleanup := biz.NewRoomUseCase(&shutdownRooms{}, node)
+		defer cleanup()
+
+		web := func() *http.Server {
+			return http.NewServer(http.Listener(bufconn.Listen(1024)), http.Endpoint(&url.URL{Scheme: "http", Host: "localhost"}))
+		}
+		rpc := grpc.NewServer(grpc.Listener(bufconn.Listen(1024)), grpc.Endpoint(&url.URL{Scheme: "grpc", Host: "localhost"}))
+		reg := &roomStubRegistrar{registerErr: registerErr, registered: make(chan struct{})}
+		if retireOnRegister {
+			reg.onRegister = node.Retire
+		}
+		gate := admission.New(node)
+		app, err := newApp(web(), rpc, &health.Server{Server: web()}, &conf.Label{
+			Service: "roma.room.service",
+			Profile: profileSentinel,
+			Node:    nodeSentinel,
+		}, reg, placement.Shard{Count: 1}, node, rooms, nil, gate)
+		require.NoError(t, err)
+
+		if registerErr != nil {
+			err = app.Run()
+			require.Error(t, err)
+			slog.Error("room cleanup failed", "error", cleanupSentinel)
+			gatedLogger.Error("direct cleanup failed", "error", cleanupSentinel)
+			return logBuf.String()
+		}
+
+		done := make(chan error, 1)
+		go func() { done <- app.Run() }()
+		select {
+		case <-reg.registered:
+		case err := <-done:
+			t.Fatalf("app exited before registration: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("registration timed out")
+		}
+		if retireOnRegister {
+			require.NoError(t, app.Stop())
+			select {
+			case err := <-done:
+				require.Error(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("retired shutdown timed out")
+			}
+			slog.Error("retired cleanup failed", "error", cleanupSentinel)
+			gatedLogger.Error("direct retired cleanup failed", "error", cleanupSentinel)
+			return logBuf.String()
+		}
+		require.Eventually(t, func() bool {
+			return bytes.Contains([]byte(logBuf.String()), []byte("service is running"))
+		}, 5*time.Second, 5*time.Millisecond)
+		gatedLogger.Info("room-steady-state-ok")
+		require.NoError(t, app.Stop())
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("shutdown timed out")
+		}
+		return logBuf.String()
+	}
+
+	failOut := runCase(t, errors.New("register failed secret"), false)
+	require.Empty(t, failOut)
+	require.NotContains(t, failOut, profileSentinel)
+	require.NotContains(t, failOut, nodeSentinel)
+	require.NotContains(t, failOut, cleanupSentinel)
+
+	retireOut := runCase(t, nil, true)
+	require.Empty(t, retireOut)
+	require.NotContains(t, retireOut, profileSentinel)
+	require.NotContains(t, retireOut, nodeSentinel)
+	require.NotContains(t, retireOut, cleanupSentinel)
+
+	okOut := runCase(t, nil, false)
+	require.Contains(t, okOut, "service is running")
+	require.Contains(t, okOut, "room-steady-state-ok")
+}
+
+func TestRoomStartupFailureCLIContract(t *testing.T) {
+	if flag.NArg() >= 2 && flag.Arg(0) == "room-startup-helper" {
+		os.Args = append([]string{"room"}, flag.Args()[1:]...)
+		main()
+		return
+	}
+	t.Parallel()
+
+	binary, err := os.Executable()
+	require.NoError(t, err)
+
+	loadDir := t.TempDir()
+	const loadSentinel = "R57-ROOM-LOAD-SECRET"
+	require.NoError(t, os.WriteFile(filepath.Join(loadDir, "config.yaml"),
+		[]byte("password: "+loadSentinel+"\nsource: mongodb://u:pass@127.0.0.1:1/db\nbroken: [\n"), 0o600))
+
+	scanDir := t.TempDir()
+	const scanSentinel = "R57-ROOM-SCAN-SECRET"
+	require.NoError(t, os.WriteFile(filepath.Join(scanDir, "config.yaml"),
+		[]byte("data: \""+scanSentinel+"\"\n"), 0o600))
+
+	reqDir := t.TempDir()
+	const reqSentinel = "R57-ROOM-REQ-SECRET"
+	require.NoError(t, os.WriteFile(filepath.Join(reqDir, "config.yaml"),
+		[]byte("label:\n  node: \""+reqSentinel+"\"\n"), 0o600))
+
+	cases := []struct {
+		name      string
+		args      []string
+		env       []string
+		wantCode  int
+		wantStage string
+		forbidden []string
+	}{
+		{
+			name:      "config_load",
+			args:      []string{"-conf", loadDir},
+			wantCode:  1,
+			wantStage: startup.StageConfigLoad,
+			forbidden: []string{loadSentinel, loadDir, "mongodb://", "panic"},
+		},
+		{
+			name:      "config_scan",
+			args:      []string{"-conf", scanDir},
+			wantCode:  1,
+			wantStage: startup.StageConfigScan,
+			forbidden: []string{scanSentinel, scanDir, "panic"},
+		},
+		{
+			name:      "config_required",
+			args:      []string{"-conf", reqDir},
+			wantCode:  1,
+			wantStage: startup.StageConfigRequired,
+			forbidden: []string{reqSentinel, reqDir, "panic"},
+		},
+		{
+			name:      "init_mode_rejected",
+			args:      []string{"-conf", reqDir},
+			env:       []string{"PANTHEON_SCHEMA_MODE=init"},
+			wantCode:  1,
+			wantStage: startup.StageMode,
+			forbidden: []string{reqDir, "panic"},
+		},
+		{
+			name:      "invalid_flag",
+			args:      []string{"-bad=R57-ROOM-ARG-SECRET"},
+			wantCode:  2,
+			wantStage: startup.StageArguments,
+			forbidden: []string{"R57-ROOM-ARG-SECRET", "bad", "panic"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cmdArgs := append([]string{"-test.run=^TestRoomStartupFailureCLIContract$", "--", "room-startup-helper"}, tc.args...)
+			cmd := exec.CommandContext(t.Context(), binary, cmdArgs...) // #nosec G204 -- Re-exec this test binary with private fixtures.
+			cmd.Env = tc.env
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err := cmd.Run()
+			var exitErr *exec.ExitError
+			require.ErrorAs(t, err, &exitErr)
+			require.Equal(t, tc.wantCode, exitErr.ExitCode())
+			require.Empty(t, stdout.String())
+			require.Equal(t, "room startup failed stage="+tc.wantStage+"\n", stderr.String())
+			for _, bad := range tc.forbidden {
+				require.NotContains(t, stderr.String(), bad)
+			}
+		})
+	}
+}

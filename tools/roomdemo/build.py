@@ -23,6 +23,16 @@ REGISTRY_FILES = (
     "config_check.py",
     "config_bundle.py",
 )
+STARTUP_CHECK_SOURCE = "startup_check.py"
+STARTUP_BINARIES = (
+    ("roma", "./app/player/cmd/server", "player"),
+    ("roma", "./app/room/cmd/server", "room"),
+    ("roma", "./app/player/cmd/settle", "settle"),
+    ("roma", "./app/broadcaster/cmd/server", "broadcaster"),
+    ("janus", "./app/gate/cmd/server", "gate"),
+    ("lares", "./app/account/cmd/server", "account"),
+    ("lares", "./app/notice/cmd/server", "notice"),
+)
 ACCOUNT_README = "app/account/README.md"
 ACCOUNT_TEMPLATE_DIR = "app/account/configs.tmpl"
 ACCOUNT_TEMPLATE_FILES = (
@@ -151,6 +161,19 @@ def build(janus, lares, deploy, output):
             dest = account_root / Path(rel).relative_to("app/account")
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src, dest)
+        startup_dir = package / "startup"
+        startup_dir.mkdir()
+        repo_map = {"roma": ROMA, "janus": janus, "lares": lares}
+        for repo_key, source, name in STARTUP_BINARIES:
+            subprocess.run(
+                ["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false",
+                 "-o", startup_dir / name, source],
+                cwd=repo_map[repo_key], env=env, check=True,
+            )
+        startup_check_src = HERE / STARTUP_CHECK_SOURCE
+        if not startup_check_src.is_file() or startup_check_src.is_symlink():
+            raise FileNotFoundError(f"missing startup check script: {startup_check_src}")
+        shutil.copyfile(startup_check_src, startup_dir / "check.py")
         with tarfile.open(output, "x:gz") as bundle:
             bundle.add(package, arcname=package.name)
     print(output.resolve())
