@@ -250,3 +250,9 @@ export PANTHEON_GUILD_MONGO_SOURCE="pantheon_guild:<password>@<host>:27017/panth
 顶层 `api/api-client` 权威契约随包复制到 `roomdemo/contract/`（保持目录结构，含 `packet/packet.proto`、`module/modules.proto`、`sequence/announcement.proto`、`sequence/guild.proto`、`docs/client-frames.{json,md}` 及覆盖全部契约文件的 `SHA256SUMS`），不改动既有 `Packet` 线格式、`1..6` 模块编号或各仓 `api/client` gitlink。
 
 - **独立包离线校验入口**：`python3 -B roomdemo/run.py --mercury`（与全部其他模式互斥）读取 `roomdemo/contract/docs/client-frames.json` 原文送 `janus-room --client-frames` 标准输入，严格核验退出码 `0`、两行小写十六进制公告 `Packet` 与末行 `CLIENT_FRAMES_OK`，随后仅将前两行公告原样转发给 `roma-room --mercury` 标准输入；`roma-room --mercury` 通过外部公开门面 `mercury/client`（复用正式 `Worker.Exchange` 与四公会任务）直连进程内真实 `guild.Runtime`，演练双 UID 四操作、连续公告按序交付、旧 `1..6` 推送保留及错误关联/畸形帧拒绝，末行输出 `MERCURY_OK` 退出 `0`。原有 `--guild`、`--guild-health`、`--downlink` 与 `startup/check.py` 保持不变。
+
+### 支付异常订单只读诊断与奖励静态预检（R59）
+
+- **商品表奖品静态预检**：`gamedata.Load` 在重复 `RechargeProduct.ID` 校验后同步核验每条商品配置含非空 `Prize`、全部道具正 ID 且存在于 `ResourceItem`、数量非零且不超过 `min(MaxInt64, item.Max())`，从源头拦截新毒单；历史已冻结订单原值不变。
+- **正式只读诊断命令（`roomdemo/startup/settle delivery-status`）**：输入 `{uid}` 或成对 `{uid, store, transaction}`，仅需独立只读 PostgreSQL 角色（`USAGE` schema 及 `settlement_scope`/`payment_deliveries` 的 `SELECT` 权限），绕过 `PANTHEON_PAYMENT_DELIVERY` 开关与 Mongo 连接，在单一只读一致快照内返回队首 `seq`/阻断态、指定单 `seq`/状态/冻结校验及证明有效性（`proof_version`/`proof_epoch`），坏队首不遮挡后单，缺/坏目录表时显式标 `catalog_checked=false` 且不否定有效已兑现证明，不输出原交易号或敏感凭据，不执行 `Ack`/跳单/修库，不推断背包容量。
+- **离线验证与回退**：独立包中无 PG 演示 `./roomdemo/roma-player --delivery` 复用正式 `settlement.DiagnoseDeliverySnapshot` 核对正常幂等与只读诊断场景，依次输出 `DELIVERY_DIAG_OK` 与 `DELIVERY_OK`；真实数据库与纯 `SELECT` 角色权限隔离由源仓 `-tags=localpostgres` 私有临时 PostgreSQL 19 验证。源码回退至 Roma `83dd4b3`，独立包异常时另建空目录整体回退至 R58 独立包（`roomdemo-r58-darwin-arm64.tar.gz`），勿混用各版程序。

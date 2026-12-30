@@ -453,6 +453,9 @@ func runDeliveryDemo(ctx context.Context, out io.Writer) error {
 	if err := deliveryAckUnknownAndTakeover(demoCtx, scope, out); err != nil {
 		return err
 	}
+	if err := deliveryReadOnlyDiagnosis(scope, out); err != nil {
+		return err
+	}
 	_, err = fmt.Fprintln(out, "DELIVERY_OK")
 	return err
 }
@@ -1212,4 +1215,109 @@ func verifyConflictingProofBlocksAdvance(ctx context.Context, scope string) erro
 	}()
 	s.Close()
 	return finishPlayer(ctx, rt.mgr, runErr)
+}
+
+func deliveryReadOnlyDiagnosis(scope string, out io.Writer) error {
+	lookup := func(itemID int64) (uint64, bool) {
+		item := gamedata.GetResourceItemData(itemID)
+		if item == nil {
+			return 0, false
+		}
+		return item.Max(), true
+	}
+
+	makeOrder := func(seq, uid int64, tx string, prize map[int64]uint64) settlement.Delivery {
+		return settlement.Delivery{
+			Scope:   scope,
+			Store:   deliveryDemoStoreName,
+			TransID: tx,
+			UID:     uid,
+			Seq:     seq,
+			Product: deliveryProductGift,
+			Cents:   deliveryPriceGift,
+			Prize:   prize,
+		}
+	}
+
+	laterGood := settlement.SnapshotDeliveryRow(makeOrder(102, demoUID, "tx-diag-later", map[int64]uint64{deliveryPrimaryItemID: 1000}), false, nil)
+	if err := verifyBlockedHeadDiagnosis(scope, makeOrder, laterGood, lookup); err != nil {
+		return err
+	}
+	if err := verifyDeliveredAndFallbackDiagnosis(scope, makeOrder, laterGood, lookup); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(out, "只读异常订单诊断、证明核对与目录未知降级核对通过。"); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintln(out, "DELIVERY_DIAG_OK")
+	return err
+}
+
+func verifyBlockedHeadDiagnosis(
+	scope string,
+	makeOrder func(seq, uid int64, tx string, prize map[int64]uint64) settlement.Delivery,
+	laterGood settlement.DeliveryRowSnapshot,
+	lookup settlement.ItemMaxLookup,
+) error {
+	// 1. Poison head (exceeds item 3 max=100) must not mask later healthy pending order.
+	poisonHead := settlement.SnapshotDeliveryRow(makeOrder(101, demoUID, "tx-diag-poison", map[int64]uint64{deliverySteakItemID: 101}), false, nil)
+	rep := settlement.DiagnoseDeliverySnapshot(demoUID, scope, 2, &poisonHead, &laterGood, true, lookup)
+	if rep.Head == nil || rep.Head.Status != settlement.DeliveryDiagBlockedPrize || rep.Head.PrizeStatus != settlement.PrizeDiagExceedsItemMax || !rep.Head.Blocked {
+		return fmt.Errorf("毒单队首诊断异常: %+v", rep.Head)
+	}
+	if rep.Order == nil || rep.Order.Status != settlement.DeliveryDiagBlockedBehindHead || !rep.Order.BlockedByHead || rep.Order.HeadSeq != 101 {
+		return fmt.Errorf("后单被挡诊断异常: %+v", rep.Order)
+	}
+
+	// 2. Corrupt head digest must not mask later healthy order.
+	corruptHead := settlement.SnapshotDeliveryRow(makeOrder(103, demoUID, "tx-diag-corrupt", map[int64]uint64{deliveryPrimaryItemID: 10}), false, nil)
+	corruptHead.Digest = "tampered"
+	repCorrupt := settlement.DiagnoseDeliverySnapshot(demoUID, scope, 2, &corruptHead, &laterGood, true, lookup)
+	if repCorrupt.Head == nil || repCorrupt.Head.Status != settlement.DeliveryDiagCorruptRow || repCorrupt.Head.FrozenOK {
+		return fmt.Errorf("损坏队首诊断异常: %+v", repCorrupt.Head)
+	}
+	if repCorrupt.Order == nil || !repCorrupt.Order.Found || !repCorrupt.Order.FrozenOK {
+		return fmt.Errorf("损坏队首遮挡了后单诊断: %+v", repCorrupt.Order)
+	}
+	return nil
+}
+
+func verifyDeliveredAndFallbackDiagnosis(
+	scope string,
+	makeOrder func(seq, uid int64, tx string, prize map[int64]uint64) settlement.Delivery,
+	laterGood settlement.DeliveryRowSnapshot,
+	lookup settlement.ItemMaxLookup,
+) error {
+	// 3. Valid delivered proof survives missing catalog or catalog changes; invalid proof reports proof_conflict.
+	deliveredOrder := makeOrder(104, demoUID, "tx-diag-done", map[int64]uint64{99999: 5})
+	deliveredRow := settlement.SnapshotDeliveryRow(deliveredOrder, true, &settlement.DeliveryProof{
+		Order:        deliveredOrder,
+		Version:      5,
+		Epoch:        2,
+		BootID:       "diag-boot",
+		ActivationID: "diag-act",
+	})
+	for _, cat := range []settlement.ItemMaxLookup{lookup, nil} {
+		repDone := settlement.DiagnoseDeliverySnapshot(demoUID, scope, 0, nil, &deliveredRow, true, cat)
+		if repDone.Order == nil || repDone.Order.Status != settlement.DeliveryDiagDelivered || !repDone.Order.ProofValid || repDone.Order.ProofVersion != 5 || repDone.Order.ProofEpoch != 2 {
+			return fmt.Errorf("已兑现有效证明诊断异常: %+v", repDone.Order)
+		}
+	}
+	badProofRow := settlement.SnapshotDeliveryRow(deliveredOrder, true, nil)
+	repBadProof := settlement.DiagnoseDeliverySnapshot(demoUID, scope, 0, nil, &badProofRow, true, lookup)
+	if repBadProof.Order == nil || repBadProof.Order.Status != settlement.DeliveryDiagProofConflict || repBadProof.Order.ProofValid {
+		return fmt.Errorf("损坏证明诊断异常: %+v", repBadProof.Order)
+	}
+
+	// 4. Missing catalog reports catalog_checked=false & pending_catalog_unknown; cross-UID returns not_found.
+	repNoCat := settlement.DiagnoseDeliverySnapshot(demoUID, scope, 1, &laterGood, &laterGood, true, nil)
+	if repNoCat.CatalogChecked || repNoCat.Order == nil || repNoCat.Order.Status != settlement.DeliveryDiagPendingCatalogUnknown {
+		return fmt.Errorf("缺表目录未知诊断异常: %+v", repNoCat)
+	}
+	otherRow := settlement.SnapshotDeliveryRow(makeOrder(105, demoUID+1, "tx-diag-other", map[int64]uint64{deliveryPrimaryItemID: 10}), false, nil)
+	repCross := settlement.DiagnoseDeliverySnapshot(demoUID, scope, 0, nil, &otherRow, true, lookup)
+	if repCross.Order == nil || repCross.Order.Found || repCross.Order.Status != settlement.DeliveryDiagNotFound {
+		return fmt.Errorf("跨 UID 诊断泄露: %+v", repCross.Order)
+	}
+	return nil
 }

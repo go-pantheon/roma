@@ -276,3 +276,109 @@ func runRechargeLoadSubprocess(t *testing.T, dir string) (string, error) {
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
+
+func TestRechargeProductRejectsInvalidPrizesOnLoad(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		prize       map[string]any
+		wantContain string
+	}{
+		{
+			name:        "empty_prize",
+			prize:       map[string]any{},
+			wantContain: "RechargeProduct ID=1: empty prize",
+		},
+		{
+			name:        "non_positive_item_id",
+			prize:       map[string]any{"0": 10},
+			wantContain: "RechargeProduct ID=1: non-positive item ID=0",
+		},
+		{
+			name:        "unknown_item_id",
+			prize:       map[string]any{"99999": 10},
+			wantContain: "RechargeProduct ID=1: unknown item ID=99999",
+		},
+		{
+			name:        "zero_amount",
+			prize:       map[string]any{"1": 0},
+			wantContain: "RechargeProduct ID=1: zero amount for item ID=1",
+		},
+		{
+			name:        "exceeds_item_max",
+			prize:       map[string]any{"3": 101},
+			wantContain: "RechargeProduct ID=1: item ID=3 amount=101 exceeds max=100",
+		},
+		{
+			name:        "exceeds_max_int64",
+			prize:       map[string]any{"1": uint64(DefaultMaxAmount) + 1},
+			wantContain: "RechargeProduct ID=1: item ID=1 amount=9223372036854775808 exceeds max=9223372036854775807",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := copyGameDataCatalog(t)
+			root, err := os.OpenRoot(dir)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, root.Close()) }()
+
+			mutateJSONRows(t, root, "RechargeProduct.json", func(rows []map[string]any) []map[string]any {
+				findRowByID(t, rows, 1)["Prize"] = tc.prize
+				return rows
+			})
+
+			out, err := runRechargeLoadSubprocess(t, dir)
+			require.Error(t, err, out)
+			require.Contains(t, out, tc.wantContain)
+		})
+	}
+
+	t.Run("exact_item_max_allowed", func(t *testing.T) {
+		t.Parallel()
+		dir := copyGameDataCatalog(t)
+		root, err := os.OpenRoot(dir)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, root.Close()) }()
+
+		mutateJSONRows(t, root, "RechargeProduct.json", func(rows []map[string]any) []map[string]any {
+			findRowByID(t, rows, 1)["Prize"] = map[string]any{"1": 1000, "3": 100}
+			return rows
+		})
+
+		out, err := runRechargeLoadSubprocess(t, dir)
+		require.NoError(t, err, out)
+		require.Contains(t, out, "LOADED_RECHARGE count=3")
+	})
+}
+
+//nolint:paralleltest // mutates package-level gamedata globals
+func TestRechargeProductInvalidPrizeClearsGlobalsAndRecovers(t *testing.T) {
+	goodDir := copyGameDataCatalog(t)
+	badDir := copyGameDataCatalog(t)
+	root, err := os.OpenRoot(badDir)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, root.Close()) }()
+
+	mutateJSONRows(t, root, "RechargeProduct.json", func(rows []map[string]any) []map[string]any {
+		findRowByID(t, rows, 1)["Prize"] = map[string]any{"3": 101}
+		return rows
+	})
+
+	Load(goodDir)
+	assertAllLoadedGlobalsPresent(t)
+
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		Load(badDir)
+	}()
+	require.NotNil(t, recovered)
+	require.Contains(t, fmt.Sprint(recovered), "RechargeProduct ID=1: item ID=3 amount=101 exceeds max=100")
+	assertAllLoadedGlobalsCleared(t)
+
+	Load(goodDir)
+	assertAllLoadedGlobalsPresent(t)
+}

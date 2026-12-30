@@ -83,9 +83,14 @@ func TestSettleConfigSnapshotValidationAndLogRestoration(t *testing.T) {
 	require.NoError(t, validateSettleBootstrap(&bc, "init"))
 	require.Error(t, validateSettleBootstrap(&bc, "recover"))
 
-	// Invalid PANTHEON_PAYMENT_DELIVERY must fail config_required before pg.NewPool.
+	// Invalid PANTHEON_PAYMENT_DELIVERY must fail config_required before pg.NewPool
+	// on write/normal ops, while read-only delivery-status bypasses the delivery flag.
 	t.Setenv("PANTHEON_PAYMENT_DELIVERY", "invalid")
 	require.Error(t, validateSettleBootstrap(&bc, "init"))
+	require.NoError(t, validateSettleBootstrap(&bc, "delivery-status"))
+
+	// Local catalog recovery must return nil lookup instead of panicking on missing dir.
+	require.Nil(t, loadCatalogItemMaxLookup(filepath.Join(t.TempDir(), "missing")))
 }
 
 func TestSettleInitFailsOfflineBeforePGNewPool(t *testing.T) {

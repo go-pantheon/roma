@@ -42,12 +42,26 @@ printf '%s\n' '{"match_id":7}' | bin/settle -conf "$conf" match
 | 命令 | JSON 字段 | 作用 |
 | --- | --- | --- |
 | `authorize` | uid、store、transaction、product | 根据可信订单登记固定用户与商品，读取当前状态 |
-| `purchase` | 上述字段加 receipt | 生产配置下按商品表和指定交易验票，原子确认权益、摘要与发件箱 |
+| `purchase` | 上述字段加 receipt | 生产配置下按商品表和指定交易验票，原子确认权益、摘要与发件箱；启用 `PANTHEON_PAYMENT_DELIVERY=1` 时同事务冻结写入 `payment_deliveries` |
 | `order` | uid、store、transaction | 查询登记状态 |
 | `entitlement` | uid、store、transaction | 核对权益归属及原单摘要，读取原价格和奖品，无需当前商品表 |
 | `cancel-order` | 与 authorize 相同 | 仅撤销未决订单，已成交返回 settled，原权益不变 |
+| `delivery-status` | uid（可选成对 store、transaction） | 在单一只读快照内仅以 `SELECT` 诊断队首与指定单的阻塞、摘要与兑现证明状态，不依赖交付开关、不连 Mongo、不做任何写入 |
 
-`product` 是服务端商品表的正整数 ID。Apple 票据可包含多笔交易，只确认指定的一笔，刷新票据外壳不改变已验证的交易身份。Google 传入含签名购买信息的 JSON 字符串。票据通过受控管道传入，禁止写入日志、命令行和环境变量。商店验票前中断由可信订单源同键对账。未接入退款、外部钱包或游戏背包兑现。
+`product` 是服务端商品表的正整数 ID。`gamedata.Load` 启动加载时在重复 ID 校验后对每条 `RechargeProduct` 执行奖品静态预检（要求 `ID > 0`、`Prize` 非空、每项道具 `ID > 0` 且在 `ResourceItem` 中存在、数量非零且不超过 `min(MaxInt64, item.Max())`），防止新毒单入库；历史已冻结订单仍原样保留，不自动改写或跳单。Apple 票据可包含多笔交易，只确认指定的一笔，刷新票据外壳不改变已验证的交易身份。Google 传入含签名购买信息的 JSON 字符串。票据通过受控管道传入，禁止写入日志、命令行和环境变量。商店验票前中断由可信订单源同键对账。已核验新成交订单的背包自动兑现由 `PANTHEON_PAYMENT_DELIVERY=1` 显式开启并经玩家单键 Worker 与不可变持久化证明完成（详述见 [architecture.md](architecture.md#结算自动兑现r51)）；本域仍未接入退款、外部钱包或真实支付渠道。
+
+### 支付异常订单只读诊断（R59）
+
+运行 `settle delivery-status` 仅需独立的最小只读权限账号（对 `settlement_scope` 与 `payment_deliveries` 具备 `SELECT` 及对应 schema 的 `USAGE` 权限，无需 `UPDATE`/`INSERT`/`DELETE`/DDL 权限），不依赖 `PANTHEON_PAYMENT_DELIVERY` 开关、不调用 `OpenDelivery` 或 `init`、不连接 MongoDB，也不推断玩家当前背包容量。
+
+```sh
+printf '%s\n' '{"uid":42}' | bin/settle -conf "$conf" -gamedata gen/gamedata/json delivery-status
+printf '%s\n' '{"uid":42,"store":"AppleAppStore","transaction":"tx-1"}' | bin/settle -conf "$conf" -gamedata gen/gamedata/json delivery-status
+```
+
+- 在单一 `REPEATABLE READ READ ONLY` 事务中先校验 `settlement_scope` 一致性，再读取同 `uid` 的 `pending_count`、最早 `pending` 队首与可选指定单（按 `scope` 与 `uid` 严格隔离，跨 `uid` 返回 `not_found`）；队首损坏或为毒单时不遮挡后单或已兑现单查询。
+- 明确区分无记录（`not_found`）、待发（`pending` / 目录缺失或损坏时的 `pending_catalog_unknown`）、毒单阻塞（`blocked_prize`）、被队首阻挡（`blocked_behind_head`）、行/摘要损坏（`corrupt_row`）、已确认有效证明（`delivered`，含 `proof_version`/`proof_epoch`，且不被现行目录变更或目录缺失否定）与证明冲突（`proof_conflict`）。
+- 输出 JSON 仅含脱敏诊断字段，不打印原交易号、`scope`、`boot_id`、`activation_id`、DSN 或原始数据库错误；绝不执行 `Ack`、跳单或修库。
 
 ## 未知结果和恢复
 
@@ -63,6 +77,7 @@ printf '%s\n' '{"match_id":7}' | bin/settle -conf "$conf" match
 
 ```sh
 go -C roma test -tags=localpostgres -race -count=1 -run '^TestLateResultAndDuplicateProjection$' ./pkg/settlement
+go -C roma test -tags=localpostgres -race -count=1 ./app/player/cmd/settle
 ```
 
 ### 跨库联调

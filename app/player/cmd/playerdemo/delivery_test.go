@@ -62,6 +62,7 @@ func TestDeliveryCLI(t *testing.T) {
 	require.NotContains(t, stdout, "\r")
 	require.True(t, strings.HasSuffix(stdout, "\n"))
 	lines := strings.Split(strings.TrimSuffix(stdout, "\n"), "\n")
+	require.Equal(t, 1, countLines(lines, "DELIVERY_DIAG_OK"))
 	require.Equal(t, 1, countLines(lines, "DELIVERY_OK"))
 	require.Equal(t, "DELIVERY_OK", lines[len(lines)-1])
 
@@ -130,6 +131,12 @@ func TestDeliveryDemoScenarios(t *testing.T) {
 		var out bytes.Buffer
 		require.NoError(t, deliveryAckUnknownAndTakeover(t.Context(), scope, &out))
 		require.Contains(t, out.String(), "Ack 未知重读")
+	})
+	t.Run("readonly_diagnosis", func(t *testing.T) {
+		t.Parallel()
+		var out bytes.Buffer
+		require.NoError(t, deliveryReadOnlyDiagnosis(scope, &out))
+		require.Contains(t, out.String(), "DELIVERY_DIAG_OK")
 	})
 }
 

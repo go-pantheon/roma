@@ -1,4 +1,4 @@
-# Go Pantheon R58 · 本地演示与开发服务客户端
+# Go Pantheon R59 · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。九种本地模式只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
@@ -9,7 +9,7 @@
 在压缩包所在目录执行下列命令。请在空目录中解压，以免与已有目录重名。
 
 ```sh
-tar -xzf roomdemo-r58-darwin-arm64.tar.gz
+tar -xzf roomdemo-r59-darwin-arm64.tar.gz
 ./roomdemo/lares-notice
 ./roomdemo/roma-registry
 ./roomdemo/lares-registry
@@ -766,16 +766,18 @@ Python 启动器仅负责编排子进程启停、回环地址核验、阶段顺�
 
 在包含同版 Roma、Janus、Lares、顶层 `api/api-client` 源码、各自固定的三个 Fabrica 子模块及父目录 `deploy/`（含 `layout.py`、`registration.py`、`controller.py`、`registry_demo.py`、`network.py`、`inventory.py`、`startup_targets.py`、`startup.py`、`apps.py`、`config_check.py`、`config_bundle.py`）的工作区根目录，使用 Go 1.27.5 和 Python 3.9+。构建器默认读取兄弟目录 `janus`、`lares`、`deploy` 和 `api/api-client`（可通过 `--janus`、`--lares`、`--deploy`、`--api-client` 指定），将 Roma 的 `gen/gamedata/json` 数据表复制到 `roomdemo/catalog/`，将 `deploy/` 上述十一个非 Git 文件按精确快照原样复制到 `roomdemo/registry/`，从 `lares` 仅验证并复制受 Git 跟踪的 `app/account/README.md` 与 `app/account/configs.tmpl/{config.yaml,registry.yaml,secret.yaml}` 到 `roomdemo/account/`（严禁打包未跟踪文件、`app/account/configs/` 或任何真实密钥），将七个正式服务二进制（`player`、`room`、`settle`、`broadcaster`、`gate`、`account`、`notice`）及离线启动配置检查脚本 `check.py` 打包至 `roomdemo/startup/`，并将顶层权威四份 `.proto`（`packet/packet.proto`、`module/modules.proto`、`sequence/announcement.proto`、`sequence/guild.proto`）、`docs/client-frames.{json,md}` 与 `SHA256SUMS` 复制至 `roomdemo/contract/`。首次从源码构建需要可访问 Go 模块代理或已准备依赖缓存。构建使用各仓 go.mod 中的本地替换，忽略开发机 go.work。请指定尚不存在的输出文件名。
 
-解包后除既有模式外，可运行离线权威报文与正式 Mercury 客户端校验（详见 [SERVICES.md](SERVICES.md#公告公会正式协议与-mercury-客户端验证r58)）：
+解包后除既有模式外，可运行离线权威报文与正式 Mercury 客户端校验（详见 [SERVICES.md](SERVICES.md#公告公会正式协议与-mercury-客户端验证r58)），并通过 `./roomdemo/roma-player --delivery` 复用正式只读支付异常订单诊断（依次输出 `DELIVERY_DIAG_OK` 与 `DELIVERY_OK`）及 `roomdemo/startup/settle delivery-status` 执行只读诊断命令（详见 [SERVICES.md](SERVICES.md#支付异常订单只读诊断与奖励静态预检r59)）：
 
 ```sh
 python3 -B roomdemo/run.py --mercury
+./roomdemo/roma-player --delivery
+./roomdemo/startup/settle --help
 ```
 
-回退说明：本项新增 `roomdemo/contract/` 权威契约随包、`roma-room --mercury` 与 `run.py --mercury` 校验入口，不改动既有 `Packet` 线格式、`1..6` 模块编号或各仓 `api/client` gitlink；确需回退 Roma 源码须切回 `ecdf17c`，若仅本地演示包异常，另建空目录整体回退至 R57 独立包（`roomdemo-r57-darwin-arm64.tar.gz`），勿混用各版程序。
+回退说明：R59 新增商品奖品静态预检、`settle delivery-status` 只读诊断及 `--delivery` 诊断核对（不改动历史冻结订单、升级语义、既有 `Packet` 或各仓 `api/client` gitlink）；确需回退 Roma 源码须切回 `83dd4b3`，若仅本地演示包异常，另建空目录整体回退至 R58 独立包（`roomdemo-r58-darwin-arm64.tar.gz`），勿混用各版程序。
 
 ```sh
-python3 -B roma/tools/roomdemo/build.py roomdemo-r58-darwin-arm64.tar.gz
+python3 -B roma/tools/roomdemo/build.py roomdemo-r59-darwin-arm64.tar.gz
 ```
 
 文件名按 macOS Apple Silicon 举例。在其他平台构建时请按目标平台命名。移除解压目录即可卸下本地演示，不会安装后台服务。

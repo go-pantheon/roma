@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"flag"
@@ -25,6 +26,7 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/app/recharge/gate/rechargeerrs"
 	"github.com/go-pantheon/roma/app/player/internal/app/recharge/pkg"
 	"github.com/go-pantheon/roma/app/player/internal/conf"
+	"github.com/go-pantheon/roma/gamedata"
 	"github.com/go-pantheon/roma/pkg/settlement"
 	"github.com/go-pantheon/roma/pkg/startup"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -51,6 +53,12 @@ type orderKey struct {
 func (k orderKey) valid() bool {
 	_, err := pkg.StoreFromString(k.Store)
 	return err == nil && k.UID > 0 && strings.TrimSpace(k.Transaction) != ""
+}
+
+type deliveryStatusKey struct {
+	UID         int64   `json:"uid"`
+	Store       *string `json:"store"`
+	Transaction *string `json:"transaction"`
 }
 
 type purchase struct {
@@ -103,11 +111,11 @@ func decode(op string, in io.Reader) (any, error) {
 			return settlement.Agreement{Terms: d.Terms, Winner: *d.Winner}, nil
 		}
 	default:
-		return decodePayment(op, read)
+		return decodePayment(op, raw, read)
 	}
 	return nil, errInput
 }
-func decodePayment(op string, read func(any) bool) (any, error) {
+func decodePayment(op string, raw []byte, read func(any) bool) (any, error) {
 	switch op {
 	case "authorize", "cancel-order":
 		var i intent
@@ -124,8 +132,57 @@ func decodePayment(op string, read func(any) bool) (any, error) {
 		if read(&k) && k.valid() {
 			return k, nil
 		}
+	case "delivery-status":
+		return decodeDeliveryStatus(raw, read)
 	}
 	return nil, errInput
+}
+
+func decodeDeliveryStatus(raw []byte, read func(any) bool) (any, error) {
+	var fields map[string]jsontext.Value
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, errInput
+	}
+	_, hasStore := fields["store"]
+	_, hasTx := fields["transaction"]
+	if hasStore != hasTx {
+		return nil, errInput
+	}
+	var q deliveryStatusKey
+	if !read(&q) || q.UID <= 0 {
+		return nil, errInput
+	}
+	if !hasStore {
+		return q, nil
+	}
+	if q.Store == nil || q.Transaction == nil {
+		return nil, errInput
+	}
+	if _, err := pkg.StoreFromString(*q.Store); err != nil || strings.TrimSpace(*q.Transaction) == "" {
+		return nil, errInput
+	}
+	return q, nil
+}
+
+func loadCatalogItemMaxLookup(dir string) (lookup settlement.ItemMaxLookup) {
+	if strings.TrimSpace(dir) == "" {
+		return nil
+	}
+	logState := startup.SilenceLogs()
+	defer logState.Restore()
+	defer func() {
+		if recover() != nil {
+			lookup = nil
+		}
+	}()
+	gamedata.Load(dir)
+	return func(itemID int64) (uint64, bool) {
+		item := gamedata.GetResourceItemData(itemID)
+		if item == nil {
+			return 0, false
+		}
+		return item.Max(), true
+	}
 }
 
 func execute(ctx context.Context, db *pg.DB, bc *conf.Bootstrap, dir, op string, cmd any) (any, error) {
@@ -134,6 +191,18 @@ func execute(ctx context.Context, db *pg.DB, bc *conf.Bootstrap, dir, op string,
 	scope, err := settlement.DeliveryScope(label.GetProfile(), label.GetColor(), mc.GetDatabase())
 	if err != nil {
 		return nil, errors.New("missing settlement scope")
+	}
+	if op == "delivery-status" {
+		q, ok := cmd.(deliveryStatusKey)
+		if !ok {
+			return nil, errInput
+		}
+		query := settlement.DeliveryStatusQuery{UID: q.UID}
+		if q.Store != nil && q.Transaction != nil {
+			query.Store = *q.Store
+			query.TransID = *q.Transaction
+		}
+		return settlement.InspectDeliveryStatus(ctx, db, scope, query, loadCatalogItemMaxLookup(dir))
 	}
 	deliver, err := settlement.DeliveryEnabled()
 	if err != nil {
@@ -227,8 +296,10 @@ func validateSettleBootstrap(bc *conf.Bootstrap, op string) error {
 	if _, err := settlement.DeliveryScope(label.GetProfile(), label.GetColor(), mc.GetDatabase()); err != nil {
 		return errors.New("missing settlement scope")
 	}
-	if _, err := settlement.DeliveryEnabled(); err != nil {
-		return err
+	if op != "delivery-status" {
+		if _, err := settlement.DeliveryEnabled(); err != nil {
+			return err
+		}
 	}
 	switch op {
 	case "cancel", "register", "settle", "recover", "worker":
@@ -317,7 +388,7 @@ func report(err error) string {
 	}
 }
 
-const settleUsage = "usage: settle [flags] init|authorize|purchase|order|cancel-order|entitlement|register|settle|cancel|match|recover|worker"
+const settleUsage = "usage: settle [flags] init|authorize|purchase|order|cancel-order|entitlement|delivery-status|register|settle|cancel|match|recover|worker"
 
 func runCLI(args []string, in io.Reader, out io.Writer) error {
 	flags := flag.NewFlagSet("settle", flag.ContinueOnError)
