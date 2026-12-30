@@ -277,39 +277,58 @@ class VerifyPlayerDeliveryTests(unittest.TestCase):
 
 class VerifyGateDownlinkTests(unittest.TestCase):
     def test_accepts_final_standalone_downlink_ok(self):
-        for stdout in (
-            "DOWNLINK_SLOW_OK\nDOWNLINK_OK\n",
-            "dual gateway delivered\npartial verified\nDOWNLINK_SLOW_OK\nDOWNLINK_OK\n",
-            "step 1\nDOWNLINK_SLOW_OK\nstep 3\nDOWNLINK_OK\n",
+        for stdout, stderr in (
+            ("DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", ""),
+            (
+                "dual gateway delivered\npartial verified\nDOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n",
+                "stop by trigger\nTcpListener use of closed network connection\n",
+            ),
+            ("step 1\nDOWNLINK_SLOW_OK\nstep 3\nDOWNLINK_TRANSPORT_OK\nfinal\nDOWNLINK_OK\n", ""),
         ):
-            with self.subTest(stdout=stdout):
-                check.verify_gate_downlink_output(stdout, "", 0)
+            with self.subTest(stdout=stdout, stderr=stderr):
+                check.verify_gate_downlink_output(stdout, stderr, 0)
 
     def test_rejects_bad_downlink_output(self):
         cases = (
-            ("nonzero_exit", "DOWNLINK_SLOW_OK\nDOWNLINK_OK\n", "", 1),
-            ("panic_in_stderr", "DOWNLINK_SLOW_OK\nDOWNLINK_OK\n", "panic: boom\n", 0),
+            ("nonzero_exit", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "", 1),
+            ("panic_in_stderr", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "panic: boom\n", 0),
+            ("stderr_contains_downlink_ok", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "info DOWNLINK_OK\n", 0),
+            ("stderr_contains_downlink_slow_ok", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "DOWNLINK_SLOW_OK\n", 0),
+            ("stderr_contains_downlink_transport_ok", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "warn DOWNLINK_TRANSPORT_OK\n", 0),
             ("empty_stdout", "", "", 0),
-            ("missing_newline", "DOWNLINK_SLOW_OK\nDOWNLINK_OK", "", 0),
-            ("crlf", "DOWNLINK_SLOW_OK\nDOWNLINK_OK\r\n", "", 0),
-            ("slow_crlf", "DOWNLINK_SLOW_OK\r\nDOWNLINK_OK\n", "", 0),
+            ("missing_newline", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK", "", 0),
+            ("crlf", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\r\n", "", 0),
+            ("slow_crlf", "DOWNLINK_SLOW_OK\r\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "", 0),
+            ("transport_crlf", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\r\nDOWNLINK_OK\n", "", 0),
             ("missing_markers", "step 1\nstep 2\n", "", 0),
-            ("missing_slow_marker", "DOWNLINK_OK\n", "", 0),
-            ("missing_ok_marker", "DOWNLINK_SLOW_OK\n", "", 0),
-            ("not_final_line", "DOWNLINK_SLOW_OK\nDOWNLINK_OK\nextra\n", "", 0),
-            ("slow_after_ok", "DOWNLINK_OK\nDOWNLINK_SLOW_OK\n", "", 0),
-            ("substring_prefix", "DOWNLINK_SLOW_OK\nPRE_DOWNLINK_OK\n", "", 0),
-            ("substring_suffix", "DOWNLINK_SLOW_OK\nDOWNLINK_OK_EXTRA\n", "", 0),
-            ("ok_space_suffix", "DOWNLINK_SLOW_OK\nDOWNLINK_OK extra\n", "", 0),
-            ("ok_standalone_plus_suffixed", "DOWNLINK_SLOW_OK\nDOWNLINK_OK extra\nDOWNLINK_OK\n", "", 0),
-            ("duplicate_marker", "DOWNLINK_SLOW_OK\nDOWNLINK_OK\nDOWNLINK_OK\n", "", 0),
-            ("slow_substring_prefix", "PRE_DOWNLINK_SLOW_OK\nDOWNLINK_OK\n", "", 0),
-            ("slow_substring_suffix", "DOWNLINK_SLOW_OK_EXTRA\nDOWNLINK_OK\n", "", 0),
-            ("slow_space_suffix", "DOWNLINK_SLOW_OK extra\nDOWNLINK_OK\n", "", 0),
-            ("slow_vt_suffix", "DOWNLINK_SLOW_OK\x0bEXTRA\nDOWNLINK_OK\n", "", 0),
-            ("slow_ls_suffix", "DOWNLINK_SLOW_OK\u2028EXTRA\nDOWNLINK_OK\n", "", 0),
-            ("slow_duplicate_marker", "DOWNLINK_SLOW_OK\nDOWNLINK_SLOW_OK\nDOWNLINK_OK\n", "", 0),
-            ("slow_standalone_plus_suffixed", "DOWNLINK_SLOW_OK\nDOWNLINK_SLOW_OK extra\nDOWNLINK_OK\n", "", 0),
+            ("missing_slow_marker", "DOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "", 0),
+            ("missing_transport_marker_r71_only", "DOWNLINK_SLOW_OK\nDOWNLINK_OK\n", "", 0),
+            ("missing_ok_marker", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\n", "", 0),
+            ("not_final_line", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\nextra\n", "", 0),
+            ("slow_after_ok", "DOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\nDOWNLINK_SLOW_OK\n", "", 0),
+            ("transport_before_slow", "DOWNLINK_TRANSPORT_OK\nDOWNLINK_SLOW_OK\nDOWNLINK_OK\n", "", 0),
+            ("transport_after_ok", "DOWNLINK_SLOW_OK\nDOWNLINK_OK\nDOWNLINK_TRANSPORT_OK\n", "", 0),
+            ("slow_and_transport_same_line", "DOWNLINK_SLOW_OK DOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "", 0),
+            ("substring_prefix", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nPRE_DOWNLINK_OK\n", "", 0),
+            ("substring_suffix", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK_EXTRA\n", "", 0),
+            ("ok_space_suffix", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK extra\n", "", 0),
+            ("ok_standalone_plus_suffixed", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK extra\nDOWNLINK_OK\n", "", 0),
+            ("duplicate_marker", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\nDOWNLINK_OK\n", "", 0),
+            ("slow_substring_prefix", "PRE_DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "", 0),
+            ("slow_substring_suffix", "DOWNLINK_SLOW_OK_EXTRA\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "", 0),
+            ("slow_space_suffix", "DOWNLINK_SLOW_OK extra\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "", 0),
+            ("slow_vt_suffix", "DOWNLINK_SLOW_OK\x0bEXTRA\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "", 0),
+            ("slow_ls_suffix", "DOWNLINK_SLOW_OK\u2028EXTRA\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "", 0),
+            ("slow_duplicate_marker", "DOWNLINK_SLOW_OK\nDOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "", 0),
+            ("slow_standalone_plus_suffixed", "DOWNLINK_SLOW_OK\nDOWNLINK_SLOW_OK extra\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "", 0),
+            ("transport_substring_prefix", "DOWNLINK_SLOW_OK\nPRE_DOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "", 0),
+            ("transport_substring_suffix", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK_EXTRA\nDOWNLINK_OK\n", "", 0),
+            ("transport_space_suffix", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK extra\nDOWNLINK_OK\n", "", 0),
+            ("transport_leading_space", "DOWNLINK_SLOW_OK\n DOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "", 0),
+            ("transport_vt_suffix", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\x0bEXTRA\nDOWNLINK_OK\n", "", 0),
+            ("transport_ls_suffix", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\u2028EXTRA\nDOWNLINK_OK\n", "", 0),
+            ("transport_duplicate_marker", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", "", 0),
+            ("transport_standalone_plus_suffixed", "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_TRANSPORT_OK extra\nDOWNLINK_OK\n", "", 0),
         )
         for name, stdout, stderr, code in cases:
             with self.subTest(case=name), self.assertRaises(RuntimeError):
@@ -321,7 +340,9 @@ class VerifyGateDownlinkTests(unittest.TestCase):
         def fake_invoke(*args, timeout=None):
             calls.append((args, timeout))
             if len(args) == 2 and args[1] == "--downlink" and args[0].name == "janus-room":
-                return subprocess.CompletedProcess(args, 0, "step\nDOWNLINK_SLOW_OK\nDOWNLINK_OK\n", "")
+                return subprocess.CompletedProcess(
+                    args, 0, "step\nDOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", ""
+                )
             return subprocess.CompletedProcess(args, 1, "", "usage error\n")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -373,19 +394,24 @@ class VerifyGateDownlinkTests(unittest.TestCase):
                 ("janus_extra_exit_zero", "janus-room", subprocess.CompletedProcess((), 0, "", "usage\n")),
                 ("janus_extra_stdout", "janus-room", subprocess.CompletedProcess((), 1, "DOWNLINK_OK\n", "usage\n")),
                 ("janus_extra_slow_stdout", "janus-room", subprocess.CompletedProcess((), 1, "DOWNLINK_SLOW_OK\n", "usage\n")),
+                ("janus_extra_transport_stdout", "janus-room", subprocess.CompletedProcess((), 1, "DOWNLINK_TRANSPORT_OK\n", "usage\n")),
+                ("janus_extra_transport_stderr", "janus-room", subprocess.CompletedProcess((), 1, "", "DOWNLINK_TRANSPORT_OK\n")),
                 ("janus_extra_empty_stderr", "janus-room", subprocess.CompletedProcess((), 1, "", "")),
                 ("janus_extra_panic", "janus-room", subprocess.CompletedProcess((), 1, "", "panic: bad\n")),
                 ("broadcast_exit_zero", "roma-broadcast", subprocess.CompletedProcess((), 0, "", "usage\n")),
                 ("broadcast_stdout_sent", "roma-broadcast", subprocess.CompletedProcess((), 1, "DOWNLINK_SENT\n", "usage\n")),
                 ("broadcast_stdout_partial", "roma-broadcast", subprocess.CompletedProcess((), 1, "DOWNLINK_PARTIAL\n", "usage\n")),
                 ("broadcast_stdout_slow_partial", "roma-broadcast", subprocess.CompletedProcess((), 1, "DOWNLINK_SLOW_PARTIAL\n", "usage\n")),
+                ("broadcast_stderr_transport", "roma-broadcast", subprocess.CompletedProcess((), 1, "", "DOWNLINK_TRANSPORT_OK\n")),
                 ("broadcast_empty_stderr", "roma-broadcast", subprocess.CompletedProcess((), 1, "", "")),
                 ("broadcast_panic", "roma-broadcast", subprocess.CompletedProcess((), 1, "", "panic: bad\n")),
             )
             for name, fail_bin, bad_res in bad_cases:
                 def fake_invoke(*args, timeout=None, target=fail_bin, res=bad_res):
                     if len(args) == 2 and args[1] == "--downlink" and args[0].name == "janus-room":
-                        return subprocess.CompletedProcess(args, 0, "DOWNLINK_SLOW_OK\nDOWNLINK_OK\n", "")
+                        return subprocess.CompletedProcess(
+                            args, 0, "DOWNLINK_SLOW_OK\nDOWNLINK_TRANSPORT_OK\nDOWNLINK_OK\n", ""
+                        )
                     if args[0].name == target:
                         return res
                     return subprocess.CompletedProcess(args, 1, "", "usage\n")
@@ -428,6 +454,7 @@ class VerifyJanusHelpTests(unittest.TestCase):
                 ("leaked_guild_ok", 0, "Usage\nGUILD_OK\n", ""),
                 ("leaked_downlink_ok", 0, "DOWNLINK_OK\n", ""),
                 ("leaked_downlink_slow_ok", 0, "DOWNLINK_SLOW_OK\n", ""),
+                ("leaked_downlink_transport_ok", 0, "DOWNLINK_TRANSPORT_OK\n", ""),
                 ("leaked_sid_ok", 0, "SID_OK 7\n", ""),
                 ("leaked_multi_sid_ok", 0, "MULTI_SID_OK 1 7\n", ""),
             )

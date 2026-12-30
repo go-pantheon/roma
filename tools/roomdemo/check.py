@@ -903,20 +903,31 @@ def verify_player_progression(player_bin, invoke):
             raise CheckFailure("player_progression", "unexpected arguments accepted")
 
 
+_DOWNLINK_MARKERS = ("DOWNLINK_OK", "DOWNLINK_SLOW_OK", "DOWNLINK_TRANSPORT_OK")
+
+
 def verify_gate_downlink_output(stdout, stderr, returncode):
     if returncode != 0 or "panic:" in stderr:
         raise RuntimeError(f"janus --downlink failed: exit={returncode}")
+    if any(marker in stderr for marker in _DOWNLINK_MARKERS):
+        raise RuntimeError("janus --downlink stderr unexpectedly contained success marker")
     if not stdout or "\r" in stdout or not stdout.endswith("\n"):
         raise RuntimeError("janus --downlink stdout must use LF line endings and end with newline")
     lines = stdout[:-1].split("\n")
     slow_hits = [idx for idx, line in enumerate(lines) if "DOWNLINK_SLOW_OK" in line]
     if len(slow_hits) != 1 or lines[slow_hits[0]] != "DOWNLINK_SLOW_OK":
         raise RuntimeError(f"janus --downlink missing unique standalone 'DOWNLINK_SLOW_OK': {lines[-5:]!r}")
+    transport_hits = [idx for idx, line in enumerate(lines) if "DOWNLINK_TRANSPORT_OK" in line]
+    if len(transport_hits) != 1 or lines[transport_hits[0]] != "DOWNLINK_TRANSPORT_OK":
+        raise RuntimeError(f"janus --downlink missing unique standalone 'DOWNLINK_TRANSPORT_OK': {lines[-5:]!r}")
     ok_hits = [idx for idx, line in enumerate(lines) if "DOWNLINK_OK" in line]
     if len(ok_hits) != 1 or ok_hits[0] != len(lines) - 1 or lines[-1] != "DOWNLINK_OK":
         raise RuntimeError(f"janus --downlink missing final standalone 'DOWNLINK_OK': {lines[-5:]!r}")
-    if slow_hits[0] >= ok_hits[0]:
-        raise RuntimeError(f"janus --downlink 'DOWNLINK_SLOW_OK' must precede 'DOWNLINK_OK': {lines[-5:]!r}")
+    if not (slow_hits[0] < transport_hits[0] < ok_hits[0]):
+        raise RuntimeError(
+            "janus --downlink markers must appear in strict order "
+            f"'DOWNLINK_SLOW_OK' -> 'DOWNLINK_TRANSPORT_OK' -> 'DOWNLINK_OK': {lines[-5:]!r}"
+        )
 
 
 def verify_gate_downlink(janus_bin, broadcast_bin, invoke):
@@ -928,9 +939,10 @@ def verify_gate_downlink(janus_bin, broadcast_bin, invoke):
     verify_gate_downlink_output(res.stdout, res.stderr, res.returncode)
     for extra in (("--unexpected",), ("extra",), ("--room", "72")):
         bad = invoke(janus_bin, "--downlink", *extra, timeout=15)
+        bad_combined = (bad.stdout or "") + (bad.stderr or "")
         if (bad.returncode == 0 or bad.stdout or not bad.stderr or
                 "panic:" in bad.stderr or
-                "DOWNLINK_OK" in bad.stdout or "DOWNLINK_SLOW_OK" in bad.stdout):
+                any(marker in bad_combined for marker in _DOWNLINK_MARKERS)):
             raise RuntimeError(f"unexpected janus --downlink arguments accepted {extra!r}: exit={bad.returncode}")
     for bad_args in (
         ("--downlink",),
@@ -944,10 +956,12 @@ def verify_gate_downlink(janus_bin, broadcast_bin, invoke):
         ("--downlink-slow", "192.0.2.1:9100"),
     ):
         bad = invoke(broadcast_bin, *bad_args, timeout=15)
+        bad_combined = (bad.stdout or "") + (bad.stderr or "")
         if (bad.returncode == 0 or bad.stdout or not bad.stderr or
                 "panic:" in bad.stderr or
-                "DOWNLINK_SENT" in bad.stdout or "DOWNLINK_PARTIAL" in bad.stdout or
-                "DOWNLINK_SLOW_PARTIAL" in bad.stdout):
+                any(marker in bad_combined for marker in (
+                    "DOWNLINK_SENT", "DOWNLINK_PARTIAL", "DOWNLINK_SLOW_PARTIAL", *_DOWNLINK_MARKERS
+                ))):
             raise RuntimeError(
                 f"unexpected roma-broadcast downlink arguments accepted {bad_args!r}: exit={bad.returncode}"
             )
@@ -960,7 +974,10 @@ def verify_janus_help(janus_bin, invoke):
     combined = (res.stdout or "") + (res.stderr or "")
     if res.returncode != 0 or "panic:" in combined or not combined.strip():
         raise RuntimeError(f"janus-room --help failed: exit={res.returncode}")
-    for forbidden in ("GUILD_OK", "DOWNLINK_OK", "DOWNLINK_SLOW_OK", "SID_OK", "MULTI_SID_OK", "PLAYER OK", "DONE ", "RESUMED "):
+    for forbidden in (
+        "GUILD_OK", "DOWNLINK_OK", "DOWNLINK_SLOW_OK", "DOWNLINK_TRANSPORT_OK",
+        "SID_OK", "MULTI_SID_OK", "PLAYER OK", "DONE ", "RESUMED ",
+    ):
         if forbidden in combined:
             raise RuntimeError(f"janus-room --help unexpectedly emitted {forbidden!r}")
 
@@ -1441,12 +1458,14 @@ def check(package, *, scope="full"):
         janus_only.mkdir()
         lonely_janus = shutil.copy(package / "janus-room", janus_only / "janus-room")
         missing_sibling = invoke(lonely_janus, "--downlink", timeout=15)
+        missing_combined = (missing_sibling.stdout or "") + (missing_sibling.stderr or "")
         if (missing_sibling.returncode == 0 or
-                "DOWNLINK_OK" in missing_sibling.stdout or
-                "DOWNLINK_SLOW_OK" in missing_sibling.stdout or
+                "DOWNLINK_OK" in missing_combined or
+                "DOWNLINK_SLOW_OK" in missing_combined or
+                "DOWNLINK_TRANSPORT_OK" in missing_combined or
                 "panic:" in missing_sibling.stderr or not missing_sibling.stderr):
             raise RuntimeError(f"janus --downlink without sibling roma-broadcast accepted: {missing_sibling}")
-        print("dual-gateway direct broadcast downlink, isolation, partial-failure and slow-peer checks OK")
+        print("dual-gateway direct broadcast downlink, isolation, partial-failure, slow-peer and multi-transport checks OK")
 
         verify_janus_help(package / "janus-room", invoke)
         print("janus-room --help exit 0 OK")
