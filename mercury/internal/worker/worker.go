@@ -520,16 +520,15 @@ func (w *Worker) sendContext(ctx context.Context, t task.Taskable) (*clipkt.Pack
 	if !validNext(w.partial, pkt) {
 		return nil, errors.New("invalid fragment sequence")
 	}
-	if cur := w.session.CSIndex(); cur < 0 || cur == math.MaxInt32 {
+	cur := w.session.CSIndex()
+	if cur < 0 || cur == math.MaxInt32 {
 		return nil, errors.Errorf("packet index out of positive range: current=%d", cur)
 	}
 	if err := w.checkWaitActive(ctx); err != nil {
 		return nil, err
 	}
-	pkt.Index = w.session.IncreaseCSIndex()
-	if pkt.Index <= 0 {
-		return nil, errors.Errorf("packet index must be positive, got %d", pkt.Index)
-	}
+	nextIndex := cur + 1
+	pkt.Index = nextIndex
 
 	in, err := proto.Marshal(pkt)
 	if err != nil {
@@ -542,6 +541,10 @@ func (w *Worker) sendContext(ctx context.Context, t task.Taskable) (*clipkt.Pack
 	task.LogCS(w.log, w.UID(), pkt)
 	if err := w.checkWaitActive(ctx); err != nil {
 		return nil, err
+	}
+
+	if got := w.session.IncreaseCSIndex(); got != nextIndex {
+		return nil, w.markDesynced(errors.Errorf("packet index mismatch: got %d want %d", got, nextIndex))
 	}
 
 	w.SentMsgCount.Add(1)

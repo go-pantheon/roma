@@ -513,6 +513,8 @@ func TestCancelBeforeDialogSendDoesNotDesync(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, clientwire.GuildCodeNotFound, reply.Code)
 	require.Len(t, dlg.sent, 1)
+	require.EqualValues(t, 1, dlg.sent[0].Index)
+	require.EqualValues(t, 1, w.session.CSIndex())
 }
 
 func TestDesyncRetainsFirstErrorAndBlocksWorkerReuse(t *testing.T) {
@@ -627,6 +629,7 @@ func TestCancelOrStopInRequestLogAbortsBeforeCountAndSend(t *testing.T) {
 		require.Equal(t, int32(1), requLogs.Load())
 		require.Empty(t, dlg.sent)
 		require.Zero(t, w.SentMsgCount.Load())
+		require.Zero(t, w.session.CSIndex())
 
 		// Worker remains reusable after pre-send cancellation in [REQU] log.
 		gt := guildtask.NewCreateTask(72, nil)
@@ -637,6 +640,15 @@ func TestCancelOrStopInRequestLogAbortsBeforeCountAndSend(t *testing.T) {
 		require.EqualValues(t, 1, reply.Version)
 		require.Len(t, dlg.sent, 1)
 		require.Equal(t, uint32(1), w.SentMsgCount.Load())
+		require.EqualValues(t, 1, dlg.sent[0].Index)
+		require.EqualValues(t, 1, w.session.CSIndex())
+
+		gt2 := guildtask.NewDetailTask(72, nil)
+		require.NoError(t, w.Exchange(t.Context(), gt2))
+		require.Len(t, dlg.sent, 2)
+		require.EqualValues(t, 2, dlg.sent[1].Index)
+		require.EqualValues(t, 2, w.session.CSIndex())
+		require.Equal(t, uint32(2), w.SentMsgCount.Load())
 	})
 
 	t.Run("stop_in_requ_log_does_not_send_or_desync", func(t *testing.T) {
@@ -662,6 +674,94 @@ func TestCancelOrStopInRequestLogAbortsBeforeCountAndSend(t *testing.T) {
 		require.Equal(t, int32(1), requLogs.Load())
 		require.Empty(t, dlg.sent)
 		require.Zero(t, w.SentMsgCount.Load())
+		require.Zero(t, w.session.CSIndex())
+	})
+
+	t.Run("nonzero_start_cancel_in_requ_log_preserves_index_continuity", func(t *testing.T) {
+		t.Parallel()
+
+		const startIndex int32 = 41
+		ss := xnet.NewSession(17, "blue", 0, xnet.WithCSIndex(startIndex))
+		ctx, cancel := context.WithCancel(t.Context())
+		var requLogs atomic.Int32
+		logger := slog.New(&hookLogHandler{
+			onRecord: func(msg string) {
+				if msg == "[REQU]" && requLogs.Add(1) == 1 {
+					cancel()
+				}
+			},
+		})
+		dlg := newScriptedDialog(4, func(req *clipkt.Packet, recv chan<- xnet.Pack) error {
+			recv <- mustMarshalPacket(t, &clipkt.Packet{
+				Mod:     req.Mod,
+				Seq:     req.Seq,
+				Index:   req.Index,
+				RouteId: req.RouteId,
+				Obj:     req.RouteId,
+				Data:    encodeGuildOK(1, clientwire.GuildRoleLeader, []clientwire.GuildParticipant{{UID: 17, SID: 1}}, nil),
+			})
+			return nil
+		})
+		w, err := NewDialogWorker(17, logger, ss, dlg)
+		require.NoError(t, err)
+
+		err = w.Exchange(ctx, guildtask.NewCreateTask(72, nil))
+		require.ErrorIs(t, err, context.Canceled)
+		require.NotErrorIs(t, err, ErrDesynced)
+		require.Equal(t, int32(1), requLogs.Load())
+		require.Empty(t, dlg.sent)
+		require.Zero(t, w.SentMsgCount.Load())
+		require.Equal(t, startIndex, ss.CSIndex())
+
+		gt := guildtask.NewCreateTask(72, nil)
+		require.NoError(t, w.Exchange(t.Context(), gt))
+		reply, ok := gt.Reply()
+		require.True(t, ok)
+		require.Equal(t, clientwire.GuildCodeOK, reply.Code)
+		require.Len(t, dlg.sent, 1)
+		require.Equal(t, startIndex+1, dlg.sent[0].Index)
+		require.Equal(t, startIndex+1, ss.CSIndex())
+		require.Equal(t, uint32(1), w.SentMsgCount.Load())
+
+		gt2 := guildtask.NewDetailTask(72, nil)
+		require.NoError(t, w.Exchange(t.Context(), gt2))
+		require.Len(t, dlg.sent, 2)
+		require.Equal(t, startIndex+2, dlg.sent[1].Index)
+		require.Equal(t, startIndex+2, ss.CSIndex())
+		require.Equal(t, uint32(2), w.SentMsgCount.Load())
+	})
+
+	t.Run("index_mismatch_after_requ_log_marks_desynced_without_rollback", func(t *testing.T) {
+		t.Parallel()
+
+		ss := xnet.NewSession(17, "blue", 0, xnet.WithCSIndex(10))
+		logger := slog.New(&hookLogHandler{
+			onRecord: func(msg string) {
+				if msg == "[REQU]" {
+					ss.IncreaseCSIndex()
+				}
+			},
+		})
+		dlg := newScriptedDialog(2, nil)
+		w, err := NewDialogWorker(17, logger, ss, dlg)
+		require.NoError(t, err)
+
+		err = w.Exchange(t.Context(), guildtask.NewCreateTask(72, nil))
+		require.ErrorIs(t, err, ErrDesynced)
+		require.ErrorContains(t, err, "packet index mismatch")
+		require.Empty(t, dlg.sent)
+		require.Zero(t, w.SentMsgCount.Load())
+		require.EqualValues(t, 12, ss.CSIndex())
+
+		err2 := w.Exchange(t.Context(), guildtask.NewDetailTask(72, nil))
+		require.ErrorIs(t, err2, ErrDesynced)
+		require.ErrorContains(t, err2, "packet index mismatch")
+		_, err3 := w.ReceiveNotice(t.Context())
+		require.ErrorIs(t, err3, ErrDesynced)
+		require.ErrorContains(t, err3, "packet index mismatch")
+		require.Empty(t, dlg.sent)
+		require.Zero(t, w.SentMsgCount.Load())
+		require.EqualValues(t, 12, ss.CSIndex())
 	})
 }
 
