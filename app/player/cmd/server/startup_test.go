@@ -422,3 +422,64 @@ func TestPlayerStartupFailureCLIContract(t *testing.T) {
 		})
 	}
 }
+
+//nolint:paralleltest // mutates process env.
+func TestPlayerInvalidServerIDRejectedBeforeSchemaVerify(t *testing.T) {
+	dir := t.TempDir()
+	yaml := `label:
+  service: "roma.player.service"
+  profile: "DEV"
+  color: "local"
+  version: "v0.0.1"
+  node: "player-0"
+trace:
+  endpoint: "otel:4318"
+log:
+  type: "json"
+  level: "error"
+server:
+  health: "0.0.0.0:8000"
+  http:
+    addr: "127.0.0.1:8100"
+  grpc:
+    addr: "127.0.0.1:9100"
+data:
+  postgresql:
+    source: "postgresql://127.0.0.1:1/pantheon"
+    database: "pantheon"
+  mongo:
+    source: "127.0.0.1:1/pantheon"
+    database: "pantheon"
+  redis:
+    addr: "127.0.0.1:1"
+etcd:
+  endpoints:
+    - "127.0.0.1:2379"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(yaml), 0o600))
+
+	for _, bad := range []string{"", "0", "-1", "+1", "01", " 7", "abc", "9223372036854775808"} {
+		for _, mode := range []string{"verify", "init"} {
+			t.Run("sid="+bad+"_mode="+mode, func(t *testing.T) {
+				t.Setenv("PANTHEON_SCHEMA_MODE", mode)
+				t.Setenv(startup.EnvServerID, bad)
+				err := run([]string{"-conf", dir})
+				require.Error(t, err)
+				stage, ok := startup.StageOf(err)
+				require.True(t, ok)
+				require.Equal(t, startup.StageConfigRequired, stage)
+			})
+		}
+	}
+
+	t.Run("valid_explicit_sid_7_passes_config_load", func(t *testing.T) {
+		t.Setenv(startup.EnvServerID, "7")
+		var bc conf.Bootstrap
+		var rc conf.Registry
+		require.NoError(t, loadPlayerConfig(dir, &bc, &rc))
+		require.NoError(t, validatePlayerBootstrap(&bc, &rc, false))
+		sid, err := startup.ServerIDFromEnv()
+		require.NoError(t, err)
+		require.Equal(t, startup.ServerID(7), sid)
+	})
+}

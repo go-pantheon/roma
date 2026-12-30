@@ -72,8 +72,12 @@ type memoryUserRepo struct {
 }
 
 func newMemoryUserRepo(node ownership.Node, blockFirstAcquire bool) *memoryUserRepo {
+	return newMemoryUserRepoForUID(demoUID, node, blockFirstAcquire)
+}
+
+func newMemoryUserRepoForUID(uid int64, node ownership.Node, blockFirstAcquire bool) *memoryUserRepo {
 	r := &memoryUserRepo{
-		uid:                 demoUID,
+		uid:                 uid,
 		node:                node,
 		firstAcquireEntered: make(chan struct{}),
 		releaseFirstAcquire: make(chan struct{}),

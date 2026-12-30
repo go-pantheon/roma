@@ -21,6 +21,7 @@ import (
 	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/sli"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/go-pantheon/roma/pkg/universe/constants"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/go-pantheon/roma/pkg/universe/middleware/logging"
@@ -35,15 +36,41 @@ type TunnelService struct {
 	mgr *core.Manager
 	svc *service.PlayerServices
 	sli *sli.Recorder
+	sid startup.ServerID
 }
 
 func NewTunnelService(logger *slog.Logger, mgr *core.Manager, svc *service.PlayerServices) intrav1.TunnelServiceServer {
+	sid := startup.ServerID(startup.DefaultServerID)
+	if mgr != nil {
+		sid = mgr.ServerID()
+	}
+	return NewTunnelServiceWithSID(logger, mgr, svc, sid)
+}
+
+func NewTunnelServiceWithSID(logger *slog.Logger, mgr *core.Manager, svc *service.PlayerServices, sid startup.ServerID) intrav1.TunnelServiceServer {
+	if !sid.Valid() {
+		panic("player intra tunnel: invalid server id")
+	}
+	if mgr != nil && mgr.ServerID() != sid {
+		panic("player intra tunnel: server id mismatch with manager")
+	}
 	return &TunnelService{
 		log: logger.With("module", "player/intra/tunnel"),
 		mgr: mgr,
 		svc: svc,
 		sli: sli.DefaultPlayer(),
+		sid: sid,
 	}
+}
+
+func (s *TunnelService) serverID() int64 {
+	if s.sid.Valid() {
+		return s.sid.Int64()
+	}
+	if s.mgr != nil {
+		return s.mgr.ServerID().Int64()
+	}
+	return startup.DefaultServerID
 }
 
 func (s *TunnelService) metric() *sli.Recorder {
@@ -63,6 +90,11 @@ func (s *TunnelService) Tunnel(stream intrav1.TunnelService_TunnelServer) error 
 	if handled, err := ownership.TunnelProbe(stream); handled {
 		return err
 	}
+	sid, err := ownership.ParseIncomingSID(stream.Context())
+	if err != nil || sid != s.serverID() {
+		s.metric().RecordRejected(sli.OpBind, sli.ReasonInvalidArgument, time.Since(bindStart))
+		return status.Error(codes.PermissionDenied, "invalid player server identity")
+	}
 	uid := xcontext.UIDOrZero(ctx)
 	if uid <= 0 || uid != xcontext.OIDOrZero(ctx) {
 		s.metric().RecordRejected(sli.OpBind, sli.ReasonInvalidArgument, time.Since(bindStart))
@@ -76,8 +108,7 @@ func (s *TunnelService) Tunnel(stream intrav1.TunnelService_TunnelServer) error 
 		return err
 	}
 	e := hello.GetEnvelope()
-	if !e.GetBind() || e.Uid != uid || hello.Obj != uid || len(hello.Data) != 0 || e.Session == "" || len(e.Session) > 128 ||
-		ownership.TokenOf(e) != (ownership.Token{}) || e.RedirectBoot != "" || e.CommandId != "" || len(e.Digest) > 0 || e.DeadlineMs != 0 {
+	if !validPlayerBindHello(hello, uid) {
 		s.metric().RecordRejected(sli.OpBind, sli.ReasonInvalidArgument, time.Since(bindStart))
 		return status.Error(codes.InvalidArgument, "invalid player bind")
 	}
@@ -91,6 +122,10 @@ func (s *TunnelService) Tunnel(stream intrav1.TunnelService_TunnelServer) error 
 		}
 	})
 	session, err := s.mgr.Connect(ctx, uid, reply)
+	if errors.Is(err, ownership.ErrWrongServer) && !errors.Is(err, ownership.ErrUnknown) {
+		s.metric().RecordRejected(sli.OpBind, sli.ReasonInvalidArgument, time.Since(bindStart))
+		return status.Error(codes.PermissionDenied, "player server id mismatch")
+	}
 	var owner *ownership.OwnedError
 	if errors.As(err, &owner) {
 		redirect := ownership.Binding(uid, e.Session, ownership.Token{})
@@ -118,6 +153,14 @@ func (s *TunnelService) Tunnel(stream intrav1.TunnelService_TunnelServer) error 
 	}
 	s.metric().RecordOK(sli.OpBind, time.Since(bindStart))
 	return s.run(stream, session, binding, out)
+}
+
+func validPlayerBindHello(hello *intrav1.TunnelRequest, uid int64) bool {
+	e := hello.GetEnvelope()
+	return e.GetBind() && e.Uid == uid && hello.Obj == uid && len(hello.Data) == 0 &&
+		e.Session != "" && len(e.Session) <= 128 &&
+		ownership.TokenOf(e) == (ownership.Token{}) && e.RedirectBoot == "" &&
+		e.CommandId == "" && len(e.Digest) == 0 && e.DeadlineMs == 0
 }
 
 type frame struct {

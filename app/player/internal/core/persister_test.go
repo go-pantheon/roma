@@ -16,6 +16,7 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain"
 	"github.com/go-pantheon/roma/app/player/internal/app/user/gate/domain/userregister"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -90,7 +91,7 @@ func (r *pausedUser) Release(_ context.Context, id int64, token ownership.Token,
 }
 
 func gate(ctx context.Context) context.Context {
-	return xcontext.AppendToServerContext(ctx, xcontext.CtxStatus, "1", xcontext.CtxUID, "17", xcontext.CtxOID, "17", xcontext.CtxSID, "5")
+	return xcontext.AppendToServerContext(ctx, xcontext.CtxStatus, "1", xcontext.CtxUID, "17", xcontext.CtxOID, "17", xcontext.CtxSID, "1")
 }
 
 func TestStopAfterTakeover(t *testing.T) {
@@ -145,7 +146,7 @@ func TestPlayerCheckpointAndReload(t *testing.T) {
 		u.Room().Id = 72
 		c.ChangedImmediately()
 		return c.EmitEventFunc(func(next life.Context) error {
-			next.(Context).User().SID = 9
+			next.(Context).User().Basic().Name = "player-next"
 			next.Changed()
 			return nil
 		})
@@ -173,9 +174,9 @@ func TestPlayerCheckpointAndReload(t *testing.T) {
 		name, room, sid, version = u.Basic().Name, u.Room().Id, u.SID, u.Version
 		return nil
 	}))
-	require.Equal(t, "player", name)
+	require.Equal(t, "player-next", name)
 	require.Equal(t, int64(72), room)
-	require.Equal(t, int64(9), sid)
+	require.Equal(t, int64(1), sid)
 	require.Equal(t, int64(3), version)
 }
 
@@ -251,7 +252,7 @@ func TestPlayerReconnectAndIdleUnload(t *testing.T) {
 		var previous life.EventManageable
 		require.NoError(t, first.Call(func(c life.Context, _ *ownership.Window) error {
 			previous = c
-			c.(Context).User().SID = 6
+			c.(Context).User().Room().Id = 66
 			c.Changed()
 			return nil
 		}))
@@ -271,12 +272,12 @@ func TestPlayerReconnectAndIdleUnload(t *testing.T) {
 		third := connect()
 		require.NotEqual(t, first.Token(), third.Token())
 		require.Error(t, previous.EmitEventFunc(func(c life.Context) error {
-			c.(Context).User().SID = 99
+			c.(Context).User().Room().Id = 99
 			c.ChangedImmediately()
 			return nil
 		}))
 		require.NoError(t, m.Stop(t.Context()))
-		require.Equal(t, int64(6), r.doc["sid"])
+		require.Equal(t, int64(1), r.doc["sid"])
 		require.Equal(t, []int64{2, 2}, r.releases)
 	})
 }
@@ -335,6 +336,10 @@ func TestPlayerRejectsInvalidInitialization(t *testing.T) {
 			require.Len(t, r.releases, 2)
 		})
 	}
+}
+
+func newUserPersister(ctx context.Context, do *domain.UserDomain, uid int64, allowCreate bool) (life.Persistent, bool, error) {
+	return newUserPersisterWithSID(ctx, do, uid, allowCreate, startup.DefaultServerID)
 }
 
 func committedPlayer(t testing.TB) bson.M {
@@ -409,7 +414,7 @@ func TestPlayerModuleRoundTrip(t *testing.T) {
 			modules["system"].(bson.M)["system"].(bson.M)["events"] = bson.A{}
 		}
 		r := &pausedUser{doc: doc}
-		p, born, err := newUserPersister(t.Context(), domain.NewUserDomain(r), 17, false)
+		p, born, err := newUserPersisterWithSID(t.Context(), domain.NewUserDomain(r), 17, false, startup.DefaultServerID)
 		require.NoError(t, err)
 		require.False(t, born)
 		require.NoError(t, p.Save(t.Context()))

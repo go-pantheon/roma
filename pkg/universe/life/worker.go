@@ -104,6 +104,11 @@ func (w *Worker) attach(ctx context.Context, r Responsive) (*Session, error) {
 	if !w.p.Valid() {
 		return nil, ownership.ErrFenced
 	}
+	if w.mgr.attachGuard != nil {
+		if err := w.mgr.attachGuard(ctx, w.p); err != nil {
+			return nil, err
+		}
+	}
 	since := time.Now()
 	if w.session != nil {
 		since = OnlineSince(w.session.ctx)

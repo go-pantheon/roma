@@ -53,13 +53,14 @@ import (
 	registry5 "github.com/go-pantheon/roma/app/player/internal/server/registry"
 	service10 "github.com/go-pantheon/roma/gen/app/player/service"
 	"github.com/go-pantheon/roma/pkg/admission"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"log/slog"
 )
 
 // Injectors from wire.go:
 
 // initApp init kratos application.
-func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge, confRegistry *conf.Registry, confData *conf.Data, logger *slog.Logger, healthServer *health.Server) (*kratos.App, func(), error) {
+func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge, confRegistry *conf.Registry, confData *conf.Data, logger *slog.Logger, healthServer *health.Server, serverID startup.ServerID) (*kratos.App, func(), error) {
 	httpFilter := filter.NewHttpFilter()
 	client, cleanup, err := server.NewEtcdClient(confRegistry)
 	if err != nil {
@@ -109,7 +110,7 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 		return nil, nil, err
 	}
 	userDomain := domain.NewUserDomain(userRepo)
-	manager, cleanup6 := core.NewManager(logger, node, userDomain)
+	manager, cleanup6 := core.NewManagerWithSID(logger, node, userDomain, serverID)
 	domainUserRepo := data3.NewUserMongoRepo(database, logger, db)
 	domainUserDomain := domain2.NewUserDomain(domainUserRepo, logger)
 	userUseCase := biz.NewUserUseCase(manager, domainUserDomain, logger)

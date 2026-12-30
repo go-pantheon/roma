@@ -21,6 +21,7 @@ import (
 	intra "github.com/go-pantheon/roma/gen/api/server/player/intra/v1"
 	services "github.com/go-pantheon/roma/gen/app/player/service"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
@@ -143,7 +144,7 @@ func newPlayerOwnershipTunnel(t *testing.T) (*TunnelService, *core.Manager) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	g := new(gateStore)
 	do := domain.NewUserDomain(userStore{g})
-	m, stop := core.NewManager(log, g, do)
+	m, stop := core.NewManagerWithSID(log, g, do, startup.ServerID(5))
 	t.Cleanup(stop)
 	m.RegisterOnCreatedEvent(func(ctx core.Context) error {
 		ctx.User().SID = ctx.SID()

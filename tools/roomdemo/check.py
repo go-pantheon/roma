@@ -80,6 +80,9 @@ _PLAYER_JOURNEY_MARKERS = (
 )
 _PLAYER_JOURNEY_END_LINE = "完成 · 玩家 17 · 第 1 代 · 已保存并释放"
 _GUILD_DISABLED_ISOLATION_MARKER = "GUILD_DISABLED_ISOLATION_OK"
+_SID_BANNER = "本地权威选服 SID 7 · 错服 SID 1 拒绝与重连落盘演示"
+_SID_DONE_LINE = "完成 · 权威选服 SID 7 · 两次独立激活保存与错服 SID 1 零写入核对通过"
+_SID_OK_MARKER = "SID_OK 7"
 _CONTRACT_FILES = (
     "docs/client-frames.json",
     "docs/client-frames.md",
@@ -494,6 +497,7 @@ def verify_guild_health(launcher, package, invoke):
         ("--broadcast",),
         ("--guild",),
         ("--mercury",),
+        ("--sid",),
         ("--service", example),
         ("--inspect", example),
     ):
@@ -554,6 +558,7 @@ def verify_mercury_demo(launcher, package, invoke):
         ("--broadcast",),
         ("--guild",),
         ("--guild-health",),
+        ("--sid",),
         ("--service", example),
         ("--inspect", example),
     ):
@@ -562,6 +567,134 @@ def verify_mercury_demo(launcher, package, invoke):
             raise CheckFailure("mercury", "conflicting mode accepted")
     res = invoke(*launcher, "--mercury", timeout=60)
     verify_mercury_demo_output(res.stdout, res.stderr, res.returncode)
+
+
+def verify_sid_demo_output(stdout, stderr, returncode):
+    if returncode != 0:
+        raise CheckFailure("sid", "nonzero exit code")
+    if "panic:" in stderr or "Traceback" in stderr:
+        raise CheckFailure("sid", "panic or traceback detected in stderr")
+    if not stdout or "\r" in stdout or not stdout.endswith("\n"):
+        raise CheckFailure("sid", "stdout must use LF line endings and end with newline")
+    for token_field in ("login_token", "reissued_token"):
+        if token_field in stdout or token_field in stderr:
+            raise CheckFailure("sid", "sensitive token field leaked in output")
+    lines = stdout[:-1].split("\n")
+    if len(lines) < 3:
+        raise CheckFailure("sid", "output missing required milestones")
+    sid_hits = [idx for idx, line in enumerate(lines) if "SID_OK" in line]
+    if (
+        lines[0] != _SID_BANNER
+        or lines.count(_SID_BANNER) != 1
+        or lines[-2] != _SID_DONE_LINE
+        or lines.count(_SID_DONE_LINE) != 1
+        or sid_hits != [len(lines) - 1]
+        or lines[-1] != _SID_OK_MARKER
+    ):
+        raise CheckFailure("sid", "output milestones or final SID_OK 7 mismatch")
+
+
+def verify_sid_demo(launcher, package, invoke):
+    player_bin = package / "roma-player"
+    account_bin = package / "lares-account"
+    janus_bin = package / "janus-room"
+    for binary in (player_bin, account_bin, janus_bin):
+        if not binary.is_file() or binary.is_symlink():
+            raise CheckFailure("sid", "missing or invalid packaged binary")
+    example = package / "service.example.json"
+    for flags in (
+        ("--room", "72"),
+        ("--idle",),
+        ("--player",),
+        ("--player-idle",),
+        ("--unlock",),
+        ("--admin",),
+        ("--inventory",),
+        ("--broadcast",),
+        ("--guild",),
+        ("--guild-health",),
+        ("--mercury",),
+        ("--service", example),
+        ("--inspect", example),
+        ("extra",),
+    ):
+        conflict = invoke(*launcher, "--sid", *flags, timeout=15)
+        if conflict.returncode != 2 or conflict.stdout or not conflict.stderr:
+            raise CheckFailure("sid", "conflicting mode accepted")
+
+    res = invoke(*launcher, "--sid", timeout=120)
+    verify_sid_demo_output(res.stdout, res.stderr, res.returncode)
+
+    for bad_args in (
+        (),
+        ("--unexpected",),
+        ("--sid", "--unexpected"),
+        ("--sid", "extra"),
+    ):
+        bad = invoke(account_bin, *bad_args, timeout=15)
+        if (
+            bad.returncode == 0
+            or bad.stdout
+            or not bad.stderr
+            or "panic:" in bad.stderr
+            or "login_token" in bad.stdout
+            or "reissued_token" in bad.stdout
+            or "login_token" in bad.stderr
+            or "reissued_token" in bad.stderr
+        ):
+            raise CheckFailure("sid", "unexpected lares-account arguments accepted")
+
+    stdin_sentinel = "r73badkeymarker1"
+    for bad_stdin in (
+        "",
+        "short\n",
+        ("G" * 32) + "\n",
+        ("a" * 32) + "\nextra\n",
+        ("z" * 16) + stdin_sentinel + "\n",
+    ):
+        bad = invoke(account_bin, "--sid", timeout=15, input_text=bad_stdin)
+        if (
+            bad.returncode == 0
+            or bad.stdout
+            or not bad.stderr
+            or "panic:" in bad.stderr
+            or stdin_sentinel in bad.stderr
+            or "login_token" in bad.stdout
+            or "reissued_token" in bad.stdout
+        ):
+            raise CheckFailure("sid", "invalid lares-account stdin accepted or echoed")
+
+    for bad_args in (
+        ("--sid",),
+        ("--sid", "--addr", "192.0.2.1:9100", "--boot", "b", "--wrong-addr", "127.0.0.1:2", "--wrong-boot", "b2"),
+        ("--sid", "--addr", "127.0.0.1:1", "--boot", "b", "--wrong-addr", "192.0.2.1:9100", "--wrong-boot", "b2"),
+        ("--sid", "--addr", "127.0.0.1:1", "--boot", "b", "--wrong-addr", "127.0.0.1:2", "--wrong-boot", "b2", "extra"),
+    ):
+        bad = invoke(janus_bin, *bad_args, timeout=15)
+        if (
+            bad.returncode == 0
+            or bad.stdout
+            or not bad.stderr
+            or "panic:" in bad.stderr
+            or "SID_OK" in bad.stdout
+        ):
+            raise CheckFailure("sid", "unexpected janus-room --sid arguments accepted")
+
+    for bad_args in (
+        ("--sid-journey", "--unexpected"),
+        ("--sid-journey", "extra"),
+        ("--sid-journey", "--journey"),
+    ):
+        bad = invoke(player_bin, *bad_args, timeout=15)
+        if (
+            bad.returncode == 0
+            or bad.stdout
+            or not bad.stderr
+            or "panic:" in bad.stderr
+            or "READY" in bad.stdout
+            or "SID_" in bad.stdout
+        ):
+            raise CheckFailure("sid", "unexpected roma-player --sid-journey arguments accepted")
 
 
 def verify_player_progression_output(stdout, stderr, returncode):
@@ -672,7 +805,7 @@ def verify_janus_help(janus_bin, invoke):
     combined = (res.stdout or "") + (res.stderr or "")
     if res.returncode != 0 or "panic:" in combined or not combined.strip():
         raise RuntimeError(f"janus-room --help failed: exit={res.returncode}")
-    for forbidden in ("GUILD_OK", "DOWNLINK_OK", "DOWNLINK_SLOW_OK", "PLAYER OK", "DONE ", "RESUMED "):
+    for forbidden in ("GUILD_OK", "DOWNLINK_OK", "DOWNLINK_SLOW_OK", "SID_OK", "PLAYER OK", "DONE ", "RESUMED "):
         if forbidden in combined:
             raise RuntimeError(f"janus-room --help unexpectedly emitted {forbidden!r}")
 
@@ -717,6 +850,7 @@ def verify_guild_demo(launcher, package, invoke):
         ("--admin",),
         ("--inventory",),
         ("--broadcast",),
+        ("--sid",),
         ("--service", example),
         ("--inspect", example),
     ):
@@ -1061,7 +1195,8 @@ def check(package, *, scope="full"):
         example = package / "service.example.json"
         for mode in ("--service", "--inspect"):
             for flags in (("--idle",), ("--player",), ("--player-idle",), ("--room", "72"),
-                          ("--unlock",), ("--broadcast",), ("--guild",), ("--verbose",), ("--admin",),
+                          ("--unlock",), ("--broadcast",), ("--guild",), ("--guild-health",),
+                          ("--mercury",), ("--sid",), ("--verbose",), ("--admin",),
                           ("--inventory",), ("--service", example), ("--inspect", example)):
                 result = invoke(*launcher, mode, example, *flags)
                 if result.returncode != 2 or result.stdout:
@@ -1177,6 +1312,13 @@ def check(package, *, scope="full"):
                 "完成" in missing_mercury.stdout or not missing_mercury.stderr):
             raise CheckFailure("mercury", "missing binaries accepted")
         print("mercury contract replay, guild interleaving and desync recovery checks OK")
+
+        verify_sid_demo(launcher, package, invoke)
+        missing_sid = invoke(sys.executable, "-I", alone, "--sid", timeout=15)
+        if (missing_sid.returncode == 0 or "SID_OK" in missing_sid.stdout or
+                "完成" in missing_sid.stdout or not missing_sid.stderr):
+            raise CheckFailure("sid", "missing binaries accepted")
+        print("authoritative server selection (SID 7/1), wrong-server rejection and reconnect checks OK")
 
         for flags in (("--player",), ("--idle",), ("--room", "72")):
             result = invoke(*launcher, "--unlock", *flags)

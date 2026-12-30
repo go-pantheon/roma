@@ -21,6 +21,7 @@ import (
 	climod "github.com/go-pantheon/roma/gen/api/client/module"
 	cliseq "github.com/go-pantheon/roma/gen/api/client/sequence"
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/go-pantheon/roma/pkg/zerrors"
 	"github.com/stretchr/testify/assert"
@@ -102,7 +103,7 @@ func newHeroUnlockEnv(t *testing.T, pieceQty uint64) (*core.Manager, *HeroUseCas
 		uid:  testHeroUID,
 		raw:  buildSnapshotWithHero2Pieces(t, pieceQty),
 	}
-	m, stop := core.NewManager(log, node, userdomain.NewUserDomain(store))
+	m, stop := core.NewManagerWithSID(log, node, userdomain.NewUserDomain(store), startup.ServerID(testHeroSID))
 	t.Cleanup(stop)
 	heroDo := domain.NewHeroDomain(log)
 	uc := NewHeroUseCase(m, log, heroDo, storagedo.NewStorageDomain(log))

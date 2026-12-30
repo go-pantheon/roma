@@ -20,6 +20,8 @@ type Manager struct {
 	node         ownership.Node
 	newContext   newContextFunc
 	newPersister newPersisterFunc
+	connectGuard func(context.Context) error
+	attachGuard  func(context.Context, Persistent) error
 	flightMu     sync.Mutex
 	flights      map[int64]*workerFlight
 	workers      *WorkerMap
@@ -76,9 +78,21 @@ func (m *Manager) watch() {
 	}
 }
 
+// SetConnectGuard installs optional pre-load and lock-held attach validation.
+// Must be called during initialization before serving requests.
+func (m *Manager) SetConnectGuard(pre func(context.Context) error, attach func(context.Context, Persistent) error) {
+	m.connectGuard = pre
+	m.attachGuard = attach
+}
+
 func (m *Manager) Connect(ctx context.Context, oid int64, r Responsive) (*Session, error) {
 	if !IsGateContext(ctx) || xcontext.UIDOrZero(ctx) != oid || xcontext.OIDOrZero(ctx) != oid {
 		return nil, ownership.ErrEnvelope
+	}
+	if m.connectGuard != nil {
+		if err := m.connectGuard(ctx); err != nil {
+			return nil, err
+		}
 	}
 	w, err := m.worker(ctx, oid, r, true)
 	if err != nil {

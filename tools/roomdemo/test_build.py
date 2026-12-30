@@ -123,6 +123,28 @@ class RootPackagingTests(unittest.TestCase):
 
 
 class StartupPackagingTests(unittest.TestCase):
+    def test_demo_binary_manifest_includes_lares_account_and_expected_targets(self):
+        self.assertEqual(
+            build.DEMO_BINARIES,
+            (
+                ("roma", "./app/room/cmd/roomdemo", "roma-room"),
+                ("janus", "./app/gate/cmd/roomdemo", "janus-room"),
+                ("janus", "./app/gate/cmd/registration", "janus-registration"),
+                ("roma", "./app/player/cmd/playerdemo", "roma-player"),
+                ("janus", "./app/gate/cmd/playerdemo", "janus-player"),
+                ("roma", "./app/broadcaster/cmd/broadcastdemo", "roma-broadcast"),
+                ("roma", "./tools/roomdemo/service", "roma-service"),
+                ("roma", "./cmd/romaregistry", "roma-registry"),
+                ("lares", "./app/account/cmd/accountdemo", "lares-account"),
+                ("lares", "./app/notice/cmd/noticedemo", "lares-notice"),
+                ("lares", "./app/notice/cmd/noticeschema", "lares-notice-schema"),
+                ("lares", "./cmd/laresregistry", "lares-registry"),
+            ),
+        )
+        names = [name for _, _, name in build.DEMO_BINARIES]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertTrue(all(repo in ("roma", "janus", "lares") for repo, _, _ in build.DEMO_BINARIES))
+
     def test_startup_binary_manifest_and_checker_present(self):
         self.assertEqual(
             [name for _, _, name in build.STARTUP_BINARIES],

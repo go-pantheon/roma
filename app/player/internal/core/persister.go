@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/go-pantheon/fabrica-kit/profile"
 	storageobj "github.com/go-pantheon/roma/app/player/internal/app/storage/gate/domain/object"
@@ -19,6 +20,7 @@ import (
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/settlement"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/go-pantheon/roma/pkg/universe/constants"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -33,6 +35,8 @@ var errInvalidDeliveryReceipt = errors.New("invalid player payment_delivery_rece
 
 type UserPersister struct {
 	uid             int64
+	localSID        int64
+	docSID          atomic.Int64
 	token           ownership.Token
 	version         int64
 	deliveryReceipt *settlement.DeliveryProof
@@ -40,7 +44,31 @@ type UserPersister struct {
 	do              *domain.UserDomain
 }
 
-func newUserPersister(ctx context.Context, do *domain.UserDomain, uid int64, allowCreate bool) (life.Persistent, bool, error) {
+func (s *UserPersister) allowsSID(sid int64) bool {
+	if sid <= 0 || sid != s.localSID {
+		return false
+	}
+	cur := s.docSID.Load()
+	return cur == sid || (cur == 0 && sid == startup.DefaultServerID)
+}
+
+func (s *UserPersister) validateSID(sid int64) error {
+	if sid < 0 {
+		return errors.New("invalid player sid")
+	}
+	if sid > 0 && sid != s.localSID {
+		return ownership.ErrWrongServer
+	}
+	if sid == 0 && s.localSID != startup.DefaultServerID {
+		return ownership.ErrWrongServer
+	}
+	return nil
+}
+
+func newUserPersisterWithSID(ctx context.Context, do *domain.UserDomain, uid int64, allowCreate bool, localSID int64) (life.Persistent, bool, error) {
+	if localSID <= 0 {
+		return nil, false, ownership.ErrWrongServer
+	}
 	var create bson.M
 	if allowCreate {
 		// A crash before the first checkpoint leaves an explicit, resumable reservation.
@@ -50,7 +78,7 @@ func newUserPersister(ctx context.Context, do *domain.UserDomain, uid int64, all
 	if err != nil {
 		return nil, false, err
 	}
-	s := &UserPersister{uid: uid, token: token, do: do, user: userobj.NewUser(uid)}
+	s := &UserPersister{uid: uid, localSID: localSID, token: token, do: do, user: userobj.NewUser(uid)}
 	s.user.DeliveryValid = s.Valid
 	s.version, _ = raw.Lookup("version").AsInt64OK()
 	born, err := s.restore(raw, allowCreate)
@@ -80,8 +108,13 @@ func (s *UserPersister) restore(raw bson.Raw, allowCreate bool) (bool, error) {
 		}
 	}
 	born, ok := raw.Lookup("initializing").BooleanOK()
-	if !ok || p.Version < 0 || born != (p.Version == 0) || (born && (p.Sid != 0 || len(p.Modules) != 0)) {
+	if !ok || p.Version < 0 || p.Sid < 0 || born != (p.Version == 0) || (born && (p.Sid != 0 || len(p.Modules) != 0)) {
 		return false, errors.New("invalid player initialization state")
+	}
+	if !born {
+		if err := s.validateSID(p.Sid); err != nil {
+			return false, err
+		}
 	}
 	marker := raw.Lookup(devAdminInitializedField)
 	initialized, valid := marker.BooleanOK()
@@ -106,6 +139,10 @@ func (s *UserPersister) restore(raw bson.Raw, allowCreate bool) (bool, error) {
 	if err := s.user.DecodeServer(p); err != nil {
 		return false, err
 	}
+	if born {
+		s.user.SID = s.localSID
+	}
+	s.docSID.Store(s.user.SID)
 	s.user.DevAdminInitialized = initialized
 	s.deliveryReceipt = cloneDeliveryProof(receipt)
 	s.user.DeliveryReceipt = cloneDeliveryProof(receipt)
@@ -188,6 +225,9 @@ func (s *UserPersister) Save(ctx context.Context) error {
 	if s.user.Version != s.version {
 		return errors.New("player version mismatch")
 	}
+	if err := s.validateSID(s.user.SID); err != nil {
+		return err
+	}
 	if !reflect.DeepEqual(s.user.DeliveryReceipt, s.deliveryReceipt) {
 		return errors.New("cannot mutate durable payment_delivery_receipt")
 	}
@@ -229,6 +269,7 @@ func (s *UserPersister) Save(ctx context.Context) error {
 	}
 	s.version++
 	s.user.Version = s.version
+	s.docSID.Store(s.user.SID)
 	if candidate != nil {
 		s.deliveryReceipt = cloneDeliveryProof(candidate)
 		s.user.DeliveryReceipt = cloneDeliveryProof(candidate)

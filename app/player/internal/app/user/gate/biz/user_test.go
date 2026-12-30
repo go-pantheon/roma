@@ -16,6 +16,7 @@ import (
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/go-pantheon/roma/pkg/zerrors"
 	"github.com/stretchr/testify/require"
@@ -118,7 +119,7 @@ func TestColdLoginBeforeFirstTick(t *testing.T) {
 				node := new(loginNode)
 				row := &loginRow{token: ownership.Token{Epoch: 1, BootID: node.BootID(), ActivationID: "active"}, ip: stored, version: 7}
 				users := domain.NewUserDomain(row)
-				mgr, stop := core.NewManager(slog.Default(), node, users)
+				mgr, stop := core.NewManagerWithSID(slog.Default(), node, users, startup.ServerID(5))
 				defer stop()
 				uc := NewUserUseCase(mgr, users, storagedo.NewStorageDomain(slog.Default()), slog.Default())
 				ctx := xcontext.AppendToServerContext(t.Context(), xcontext.CtxStatus, "1", xcontext.CtxUID, "17", xcontext.CtxOID, "17", xcontext.CtxSID, "5", xcontext.CtxClientIP, tc.ip)

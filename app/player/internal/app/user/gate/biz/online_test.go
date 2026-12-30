@@ -14,6 +14,7 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/stretchr/testify/require"
 )
@@ -169,7 +170,7 @@ func TestOnlineReconnectOnlyCountsBoundSeconds(t *testing.T) {
 		node := new(loginNode)
 		row := &loginRow{version: 7, token: ownership.Token{Epoch: 1, BootID: node.BootID(), ActivationID: "online"}}
 		users := domain.NewUserDomain(row)
-		mgr, stop := core.NewManager(slog.Default(), node, users)
+		mgr, stop := core.NewManagerWithSID(slog.Default(), node, users, startup.ServerID(5))
 		defer stop()
 		uc := NewUserUseCase(mgr, users, storagedo.NewStorageDomain(slog.Default()), slog.Default())
 		ctx := xcontext.AppendToServerContext(t.Context(), xcontext.CtxStatus, "1", xcontext.CtxUID, "17", xcontext.CtxOID, "17", xcontext.CtxSID, "5")

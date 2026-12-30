@@ -45,6 +45,20 @@ REGISTRY_FILES = (
     "config_bundle.py",
 )
 STARTUP_CHECK_SOURCE = "startup_check.py"
+DEMO_BINARIES = (
+    ("roma", "./app/room/cmd/roomdemo", "roma-room"),
+    ("janus", "./app/gate/cmd/roomdemo", "janus-room"),
+    ("janus", "./app/gate/cmd/registration", "janus-registration"),
+    ("roma", "./app/player/cmd/playerdemo", "roma-player"),
+    ("janus", "./app/gate/cmd/playerdemo", "janus-player"),
+    ("roma", "./app/broadcaster/cmd/broadcastdemo", "roma-broadcast"),
+    ("roma", "./tools/roomdemo/service", "roma-service"),
+    ("roma", "./cmd/romaregistry", "roma-registry"),
+    ("lares", "./app/account/cmd/accountdemo", "lares-account"),
+    ("lares", "./app/notice/cmd/noticedemo", "lares-notice"),
+    ("lares", "./app/notice/cmd/noticeschema", "lares-notice-schema"),
+    ("lares", "./cmd/laresregistry", "lares-registry"),
+)
 STARTUP_BINARIES = (
     ("roma", "./app/player/cmd/server", "player"),
     ("roma", "./app/room/cmd/server", "room"),
@@ -225,23 +239,12 @@ def build(janus, lares, deploy, output, api_client=None):
     with tempfile.TemporaryDirectory() as tmp:
         package = Path(tmp) / "roomdemo"
         package.mkdir()
-        for repo, source, name in [
-            (ROMA, "./app/room/cmd/roomdemo", "roma-room"),
-            (janus, "./app/gate/cmd/roomdemo", "janus-room"),
-            (janus, "./app/gate/cmd/registration", "janus-registration"),
-            (ROMA, "./app/player/cmd/playerdemo", "roma-player"),
-            (janus, "./app/gate/cmd/playerdemo", "janus-player"),
-            (ROMA, "./app/broadcaster/cmd/broadcastdemo", "roma-broadcast"),
-            (ROMA, "./tools/roomdemo/service", "roma-service"),
-            (ROMA, "./cmd/romaregistry", "roma-registry"),
-            (lares, "./app/notice/cmd/noticedemo", "lares-notice"),
-            (lares, "./app/notice/cmd/noticeschema", "lares-notice-schema"),
-            (lares, "./cmd/laresregistry", "lares-registry"),
-        ]:
+        repo_map = {"roma": ROMA, "janus": janus, "lares": lares}
+        for repo_key, source, name in DEMO_BINARIES:
             subprocess.run(
                 ["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false",
                  "-o", package / name, source],
-                cwd=repo, env=env, check=True,
+                cwd=repo_map[repo_key], env=env, check=True,
             )
         for name in ROOT_FILES:
             src = HERE / name
@@ -266,7 +269,6 @@ def build(janus, lares, deploy, output, api_client=None):
             shutil.copyfile(src, dest)
         startup_dir = package / "startup"
         startup_dir.mkdir()
-        repo_map = {"roma": ROMA, "janus": janus, "lares": lares}
         for repo_key, source, name in STARTUP_BINARIES:
             subprocess.run(
                 ["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false",

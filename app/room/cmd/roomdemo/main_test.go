@@ -238,6 +238,7 @@ func (c *demoClient) open(uid, oid int64, color string) (intra.TunnelService_Tun
 	md := metadata.Pairs(
 		xcontext.CtxUID, strconv.FormatInt(uid, 10),
 		xcontext.CtxOID, strconv.FormatInt(oid, 10),
+		xcontext.CtxSID, "1",
 		xcontext.CtxStatus, "1",
 		xcontext.CtxColor, color,
 	)

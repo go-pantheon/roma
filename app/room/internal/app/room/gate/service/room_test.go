@@ -163,7 +163,7 @@ func TestLobbyOverRoomProtocol(t *testing.T) {
 		key := route{uid, oid}
 		p := &intra.TunnelRequest{Mod: int32(mod.ModuleID_Room), Seq: int32(op), Obj: oid, Index: 9, Data: b}
 		if streams[key] == nil {
-			stream, err := client.Tunnel(metadata.AppendToOutgoingContext(ctx, xcontext.CtxUID, strconv.FormatInt(uid, 10), xcontext.CtxOID, strconv.FormatInt(oid, 10), xcontext.CtxStatus, "1", xcontext.CtxColor, "blue"))
+			stream, err := client.Tunnel(metadata.AppendToOutgoingContext(ctx, xcontext.CtxUID, strconv.FormatInt(uid, 10), xcontext.CtxOID, strconv.FormatInt(oid, 10), xcontext.CtxSID, "1", xcontext.CtxStatus, "1", xcontext.CtxColor, "blue"))
 			require.NoError(t, err)
 			hello := ownership.Binding(uid, rand.Text(), ownership.Token{})
 			require.NoError(t, stream.Send(&intra.TunnelRequest{Mod: p.Mod, Seq: p.Seq, Obj: oid, Envelope: hello}))

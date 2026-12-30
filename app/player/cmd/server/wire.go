@@ -16,10 +16,11 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/data"
 	"github.com/go-pantheon/roma/app/player/internal/intra"
 	"github.com/go-pantheon/roma/app/player/internal/server"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/google/wire"
 )
 
 // initApp init kratos application.
-func initApp(*conf.Server, *conf.Label, *conf.Recharge, *conf.Registry, *conf.Data, *slog.Logger, *health.Server) (*kratos.App, func(), error) {
+func initApp(*conf.Server, *conf.Label, *conf.Recharge, *conf.Registry, *conf.Data, *slog.Logger, *health.Server, startup.ServerID) (*kratos.App, func(), error) {
 	panic(wire.Build(core.ProviderSet, intra.ProviderSet, data.ProviderSet, server.ProviderSet, app.ProviderSet, server.NewNode, newApp))
 }

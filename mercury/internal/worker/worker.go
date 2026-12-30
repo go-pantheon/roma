@@ -123,11 +123,17 @@ type Worker struct {
 }
 
 func NewWorker(userId int64, logger *slog.Logger) *Worker {
+	rawSID := core.ServerId()
+	sid, err := normalizeServerID(rawSID)
+	if err != nil {
+		sid = rawSID
+	}
+
 	w := &Worker{
 		Stoppable:       xsync.NewStopper(time.Second * 10),
 		log:             logger.With("module", fmt.Sprintf("worker-%d", userId)),
 		userId:          userId,
-		sid:             core.ServerId(),
+		sid:             sid,
 		hsInfo:          &HandshakeInfo{},
 		session:         xnet.DefaultSession(),
 		exchangeTimeout: defaultExchangeTimeout,
@@ -178,7 +184,12 @@ func (w *Worker) RunSession(ctx context.Context, jobs []*job.Job) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	w.hsInfo, err = newHandshakeInfo(w.userId)
+	sid, err := w.resolvedSID()
+	if err != nil {
+		return err
+	}
+	w.sid = sid
+	w.hsInfo, err = newHandshakeInfo(w.userId, sid)
 	if err != nil {
 		return err
 	}

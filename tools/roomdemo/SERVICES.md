@@ -1,6 +1,6 @@
 # 开发服务房间模式
 
-`python3 roomdemo/run.py --service /path/to/service.json` 面向已部署的可信开发服务，使用两个已有账号完成登录、加密 TCP 握手、建房、入房申请、审批和双方重读。它与 `--inspect` 及全部 10 种本地模式（默认双人房间模式与 9 种显式本地模式）互斥，不能与 `--room`、`--idle`、`--player`、`--player-idle`、`--unlock`、`--admin`、`--inventory`、`--broadcast`、`--guild`、`--guild-health`、`--mercury` 或 `--verbose` 同时使用。
+`python3 roomdemo/run.py --service /path/to/service.json` 面向已部署的可信开发服务，使用两个已有账号完成登录、加密 TCP 握手、建房、入房申请、审批和双方重读。它与 `--inspect` 及全部 11 种本地模式（默认双人房间模式与 10 种显式本地模式）互斥，不能与 `--room`、`--idle`、`--player`、`--player-idle`、`--unlock`、`--admin`、`--inventory`、`--broadcast`、`--guild`、`--guild-health`、`--mercury`、`--sid` 或 `--verbose` 同时使用。
 
 此入口不部署服务、不初始化数据库、不注册账号，也不修改服务端配置。该流程不能替代实机或生产验收。
 
@@ -387,3 +387,13 @@ printf '%s\n' '{"uid":42,"store":"GooglePlay","transaction":"<original-transacti
 - **激活内确认回执记忆与同轮冲突复核**：仅当不可变 `DeliveryReceipt` 在当前激活内经 PostgreSQL 精确确认后，Player 才在内存中保留该回执的完整深拷贝（不落盘；普通业务保存保留，重载、换主接管、CAS 提交新订单证明或冲突/未确认时清空）。此后的空闲周期 tick 每秒仅调用一次 `HasPending` 轻探测（每 5 个空闲 tick 精确 5 次 `HasPending`，零 `Get`、零 `NextPending`、零 `Ack`、零额外保存）。一旦 `HasPending` 发现新待发单，**同一轮**立即重新对原 `DeliveryReceipt` 执行 `Get` 对账防冲突，确认无冲突后再调用 `NextPending` 推进；若发现证明冲突则清空内存确认并阻断推进。未实现 `PendingProbe` 的存储仍沿用原确认加拉单路径。
 - **围栏、恢复与不回填不变式**：登录、重载/换主与刚完成 `Ack` 确认的当轮仍直接查单；每次外部存储调用前复核当前激活写权有效（失权返回 `ownership.ErrFenced` 且不再发请求），继续处理 `Save`/`Ack` 结果未知重读与旧主迟到 `Ack` 隔离，历史未入队旧档不回填。
 - **随包离线核对与回退**：R72 中间交付提供独立自足的 `roomdemo/` 目录（不附 `.tar.gz` 归档，复制到全新空目录后于父目录运行）。`./roomdemo/roma-player --delivery` 复用正式 `life.Worker` 与外部存储替身计数/故障注入（不代答），在保留登录/在线兑现、重载查证（余额、证明与零额外保存）、满仓保留恢复、未知 `Save`/`Ack`、换主接管与只读诊断的基础上，核对空闲期实际 5 次轻量探测零重复重查询、探针故障恢复、下次到账同轮 `Get` 复核及冲突阻断，末尾保持唯一相邻双标 `DELIVERY_DIAG_OK` 与 `DELIVERY_OK`（`python3 -B roomdemo/check.py roomdemo` 沿用既有双标断言）。真实 PostgreSQL 索引与 SQL 语义由源仓 `-tags=localpostgres` 单元测试覆盖，不宣称真实支付渠道验收。源码回退基线为 Roma `6456799`（停用或回退自动兑现前须先停写排空并保留待发队列与历史标记），若仅本地交付目录异常，另建空目录整体回退至 R71 自足交付目录，勿混用各版程序。
+
+### 服务端权威选服与错服隔离（R73）
+
+- **启动固定区服与三仓权威校验**：统一由启动环境变量 `PANTHEON_SID` 固定服务所属逻辑服（未设置默认 `1`，显式设置须为规范正 `int64`，含显式 `1`，非法值拒绝启动）；四仓协议、子模块、依赖及 `UID` 主键保持不变，公会同色共享保留。Lares 仅接受可选单个规范 `x-pantheon-sid` 且等于本服并签发正票；Janus 在受信内部边界按授权域严格校验（客户端 `CS` 须为 `0` 或与票据 `sid` 一致，旧零票仅在本服未设且 `CS=0/1` 时兼容映射 `1`）；Roma 旧零档仅在本服 `1` 兼容。
+- **随包编排与防泄露契约（`run.py --sid`）**：R73 中间交付在独立自足 `roomdemo/` 目录新增打包 `lares/app/account/cmd/accountdemo`（`roomdemo/lares-account`，整包共 60 个文件）。`python3 -B roomdemo/run.py --sid` 仅做进程编排与脱敏检查，不代跑业务逻辑：
+  1. 以 `PANTHEON_SID=7` 与 `PANTHEON_SID=1` 分别启动两个 `roma-player --sid-journey`，核对两路回环 `READY <addr> <boot>`。
+  2. 在内存中生成随机 32 字符小写十六进制 AES 密钥（32 字节 ASCII 直接作密钥，不 hex 解码），经匿名管道 stdin 传给 `PANTHEON_SID=7` 的 `lares-account --sid`；核对单行 LF JSON（`uid=1114368`、`color="blue"`、`sid=7`、非空 `login_token` 与 `reissued_token`）后，将同一 32 字符密钥与原样单行 JSON 经匿名管道 stdin 交给 `PANTHEON_SID=7` 的 `janus-room --sid --addr <7服addr> --boot <7服boot> --wrong-addr <1服addr> --wrong-boot <1服boot>`。票据与密钥严禁落盘、写日志或进入环境变量与命令行参数。
+  3. Janus 经正式加密 TCP 完成 `login_token`（`CS=0`）登录、改名 `Nova73`、心跳与断线，再以 `reissued_token`（`CS=7`）重连重读，并核验错服下游拒绝及错票后原连接仍可用，末行唯一输出 `SID_OK 7`。
+  4. 向两路 `roma-player --sid-journey` 发送 `STOP\n` 后核验 7 服两次独立激活保存（末行 `SID_SAVED 7`）、1 服零玩家写入（末行 `SID_REJECTED 1`），最终由 `run.py --sid` 输出完成行与末行 `SID_OK 7`；超时或异常时自动清理所有子进程。`python3 -B roomdemo/check.py roomdemo` 在默认 `full` 范围纳入 `--sid` 互斥冲突、全流程、缺二进制拒报及三端坏参/防回显检查（`--scope r54|r55` 保持隔离）。
+- **边界与回退**：本地 `--sid` 使用本机回环与内存存储，不替代真实多区部署或生产账号库验收。源码回退基线为 Roma `77b9fc5`、Janus `f418ea2`、Lares `3aea467`；若仅本地交付目录异常，另建空目录整体回退至 R72 自足交付目录，勿混用各版程序。

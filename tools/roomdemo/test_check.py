@@ -490,13 +490,13 @@ class VerifyGuildDemoTests(unittest.TestCase):
 
             check.verify_guild_demo(launcher, pkg, fake_invoke)
 
-        # 10 conflict checks + 1 happy run + 7 bad janus args + 4 bad roma args = 22
-        self.assertEqual(len(calls), 22)
-        happy = calls[10]
+        # 11 conflict checks + 1 happy run + 7 bad janus args + 4 bad roma args = 23
+        self.assertEqual(len(calls), 23)
+        happy = calls[11]
         self.assertEqual(happy[0], (*launcher, "--guild"))
         self.assertGreaterEqual(happy[1], 180)
-        self.assertEqual(calls[11][0], (janus, "--guild"))
-        self.assertEqual(calls[18][0], (roma, "--guild", "--unexpected"))
+        self.assertEqual(calls[12][0], (janus, "--guild"))
+        self.assertEqual(calls[19][0], (roma, "--guild", "--unexpected"))
 
     def test_verify_guild_demo_rejects_missing_binaries_and_accepted_bad_args(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -988,8 +988,8 @@ class VerifyGuildHealthTests(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 1, "", "usage\n")
 
             check.verify_guild_health(launcher, pkg, fake_invoke)
-            # 12 conflicts + 1 happy + 3 bad janus + 3 bad roma = 19
-            self.assertEqual(len(calls), 19)
+            # 13 conflicts + 1 happy + 3 bad janus + 3 bad roma = 20
+            self.assertEqual(len(calls), 20)
 
     def test_rejects_bad_guild_health_output(self):
         lines = self.VALID_OUTPUT.splitlines()
@@ -1033,8 +1033,8 @@ class VerifyMercuryDemoTests(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 2, "", "usage\n")
 
             check.verify_mercury_demo(launcher, pkg, fake_invoke)
-            # 12 conflicts + 1 happy = 13
-            self.assertEqual(len(calls), 13)
+            # 13 conflicts + 1 happy = 14
+            self.assertEqual(len(calls), 14)
 
     def test_rejects_bad_mercury_output_and_symlink_frames(self):
         for name, out, err, code in (
@@ -1246,9 +1246,10 @@ class ScopeIsolationTests(unittest.TestCase):
                 mock.patch.object(check, "verify_player_progression") as m_prog,
                 mock.patch.object(check, "verify_guild_health") as m_gh,
                 mock.patch.object(check, "verify_mercury_demo") as m_merc,
+                mock.patch.object(check, "verify_sid_demo") as m_sid,
             ):
                 check.check(pkg, scope="r55")
-                for m in (m_contract, m_startup, m_prog, m_gh, m_merc):
+                for m in (m_contract, m_startup, m_prog, m_gh, m_merc, m_sid):
                     m.assert_not_called()
 
             def fake_run(args, **kwargs):
@@ -1294,9 +1295,10 @@ class ScopeIsolationTests(unittest.TestCase):
                 mock.patch.object(check, "verify_player_progression") as m_prog,
                 mock.patch.object(check, "verify_guild_health") as m_gh,
                 mock.patch.object(check, "verify_mercury_demo") as m_merc,
+                mock.patch.object(check, "verify_sid_demo") as m_sid,
             ):
                 check.check(pkg, scope="r54")
-                for m in (m_ns, m_reg, m_contract, m_startup, m_prog, m_gh, m_merc):
+                for m in (m_ns, m_reg, m_contract, m_startup, m_prog, m_gh, m_merc, m_sid):
                     m.assert_not_called()
 
 
@@ -1357,6 +1359,101 @@ class VerifyPlayerJourneyTests(unittest.TestCase):
             with self.subTest(case=name), self.assertRaises(check.CheckFailure) as ctx:
                 check.verify_player_journey_output(out, err, code)
             self.assertNotIn("SECRET-BOOM", str(ctx.exception))
+
+
+class VerifySidDemoTests(unittest.TestCase):
+    VALID_OUTPUT = (
+        "本地权威选服 SID 7 · 错服 SID 1 拒绝与重连落盘演示\n"
+        "SID 7 login/rename/reconnect OK\n"
+        "完成 · 权威选服 SID 7 · 两次独立激活保存与错服 SID 1 零写入核对通过\n"
+        "SID_OK 7\n"
+    )
+
+    def test_accepts_valid_sid_output_and_checks_conflicts_and_bad_args(self):
+        check.verify_sid_demo_output(self.VALID_OUTPUT, "", 0)
+        minimal = (
+            "本地权威选服 SID 7 · 错服 SID 1 拒绝与重连落盘演示\n"
+            "完成 · 权威选服 SID 7 · 两次独立激活保存与错服 SID 1 零写入核对通过\n"
+            "SID_OK 7\n"
+        )
+        check.verify_sid_demo_output(minimal, "", 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            for name in ("roma-player", "lares-account", "janus-room"):
+                (pkg / name).write_text("#!/bin/sh\n", encoding="utf-8")
+            run_py = pkg / "run.py"
+            run_py.write_text("", encoding="utf-8")
+            launcher = [sys.executable, "-I", run_py]
+            calls = []
+
+            def fake_invoke(*args, timeout=None, input_text=None):
+                calls.append((args, input_text))
+                if list(args[:3]) == launcher and len(args) == 4 and args[3] == "--sid":
+                    return subprocess.CompletedProcess(args, 0, self.VALID_OUTPUT, "")
+                if list(args[:3]) == launcher and len(args) > 4:
+                    return subprocess.CompletedProcess(args, 2, "", "usage\n")
+                return subprocess.CompletedProcess(args, 1, "", "invalid input\n")
+
+            check.verify_sid_demo(launcher, pkg, fake_invoke)
+            # 14 conflicts + 1 happy + 4 bad lares args + 5 bad lares stdin + 4 bad janus args + 3 bad player args = 31
+            self.assertEqual(len(calls), 31)
+
+    def test_rejects_bad_sid_output_missing_binaries_symlinks_and_leaks(self):
+        lines = self.VALID_OUTPUT.splitlines()
+        bad_outputs = (
+            ("nonzero_exit", self.VALID_OUTPUT, "", 1),
+            ("panic", self.VALID_OUTPUT, "panic: SECRET-BOOM\n", 0),
+            ("traceback", self.VALID_OUTPUT, "Traceback (most recent call last):\n", 0),
+            ("crlf", self.VALID_OUTPUT.replace("\n", "\r\n"), "", 0),
+            ("missing_newline", self.VALID_OUTPUT[:-1], "", 0),
+            ("missing_banner", "\n".join(lines[1:]) + "\n", "", 0),
+            ("missing_done", "\n".join([lines[0], lines[1], lines[3]]) + "\n", "", 0),
+            ("wrong_sid", self.VALID_OUTPUT.replace("SID_OK 7", "SID_OK 1"), "", 0),
+            ("not_final", self.VALID_OUTPUT + "extra\n", "", 0),
+            ("duplicate_ok", self.VALID_OUTPUT + "SID_OK 7\n", "", 0),
+            ("pseudo_suffix", "\n".join(lines[:-1] + ["SID_OK 7 extra"]) + "\n", "", 0),
+            ("leaked_login_token_stdout", lines[0] + "\nlogin_token=SECRET\n" + "\n".join(lines[2:]) + "\n", "", 0),
+            ("leaked_reissued_token_stderr", self.VALID_OUTPUT, "reissued_token=SECRET\n", 0),
+        )
+        for name, out, err, code in bad_outputs:
+            with self.subTest(case=name), self.assertRaises(check.CheckFailure) as ctx:
+                check.verify_sid_demo_output(out, err, code)
+            self.assertNotIn("SECRET", str(ctx.exception))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            (pkg / "roma-player").write_text("#!/bin/sh\n", encoding="utf-8")
+            (pkg / "janus-room").write_text("#!/bin/sh\n", encoding="utf-8")
+            with self.assertRaises(check.CheckFailure):
+                check.verify_sid_demo([sys.executable, "-I", pkg / "run.py"], pkg, lambda *a, **kw: None)
+
+            outside = pkg / "ext-account"
+            outside.write_text("#!/bin/sh\n", encoding="utf-8")
+            (pkg / "lares-account").symlink_to(outside)
+            with self.assertRaises(check.CheckFailure):
+                check.verify_sid_demo([sys.executable, "-I", pkg / "run.py"], pkg, lambda *a, **kw: None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)
+            for name in ("roma-player", "lares-account", "janus-room"):
+                (pkg / name).write_text("#!/bin/sh\n", encoding="utf-8")
+            run_py = pkg / "run.py"
+            run_py.write_text("", encoding="utf-8")
+            launcher = [sys.executable, "-I", run_py]
+
+            def echoing_lares(*args, timeout=None, input_text=None):
+                if list(args[:3]) == launcher and len(args) == 4 and args[3] == "--sid":
+                    return subprocess.CompletedProcess(args, 0, self.VALID_OUTPUT, "")
+                if list(args[:3]) == launcher and len(args) > 4:
+                    return subprocess.CompletedProcess(args, 2, "", "usage\n")
+                if args[0].name == "lares-account" and input_text and "r73badkeymarker1" in input_text:
+                    return subprocess.CompletedProcess(args, 1, "", "bad key r73badkeymarker1\n")
+                return subprocess.CompletedProcess(args, 1, "", "usage\n")
+
+            with self.assertRaises(check.CheckFailure) as ctx:
+                check.verify_sid_demo(launcher, pkg, echoing_lares)
+            self.assertNotIn("r73badkeymarker1", str(ctx.exception))
 
 
 if __name__ == "__main__":

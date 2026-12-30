@@ -558,3 +558,32 @@ func TestRoomStartupFailureCLIContract(t *testing.T) {
 		})
 	}
 }
+
+//nolint:paralleltest // mutates process env.
+func TestRoomInvalidServerIDRejectedBeforeSchemaVerify(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(validRoomStartupYAML), 0o600))
+
+	for _, bad := range []string{"", "0", "-1", "+1", "01", " 7", "abc", "9223372036854775808"} {
+		t.Run("sid="+bad, func(t *testing.T) {
+			t.Setenv("PANTHEON_SCHEMA_MODE", "verify")
+			t.Setenv(startup.EnvServerID, bad)
+			err := run([]string{"-conf", dir})
+			require.Error(t, err)
+			stage, ok := startup.StageOf(err)
+			require.True(t, ok)
+			require.Equal(t, startup.StageConfigRequired, stage)
+		})
+	}
+
+	t.Run("valid_explicit_sid_7_passes_config_load", func(t *testing.T) {
+		t.Setenv(startup.EnvServerID, "7")
+		var bc conf.Bootstrap
+		var rc conf.Registry
+		require.NoError(t, loadRoomConfig(dir, &bc, &rc))
+		require.NoError(t, validateRoomBootstrap(&bc, &rc))
+		sid, err := startup.ServerIDFromEnv()
+		require.NoError(t, err)
+		require.Equal(t, startup.ServerID(7), sid)
+	})
+}

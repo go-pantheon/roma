@@ -31,6 +31,7 @@ import (
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/settlement"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -463,7 +464,7 @@ func TestLoginBuildsReplyBeforeSilentDeliveryAndDelayedVisibility(t *testing.T) 
 		node := new(loginNode)
 		repo := newMemoryUserRepo(t, 17, nil)
 		users := domain.NewUserDomain(repo)
-		mgr, stop := core.NewManager(slog.Default(), node, users)
+		mgr, stop := core.NewManagerWithSID(slog.Default(), node, users, startup.ServerID(5))
 		defer stop()
 
 		storageDo := storagedo.NewStorageDomain(slog.Default())
@@ -510,7 +511,7 @@ func TestLoginBuildsReplyBeforeSilentDeliveryAndDelayedVisibility(t *testing.T) 
 		session.Close()
 		require.NoError(t, mgr.Stop(t.Context()))
 
-		mgr2, stop2 := core.NewManager(slog.Default(), node, users)
+		mgr2, stop2 := core.NewManagerWithSID(slog.Default(), node, users, startup.ServerID(5))
 		defer stop2()
 		storageDo2 := storagedo.NewStorageDomain(slog.Default())
 		uc2 := ProvideUserUseCase(mgr2, users, storageDo2, slog.Default(), store)
@@ -547,7 +548,7 @@ func TestOnlinePeriodicDeliveryRunsAfterStorageRecovery(t *testing.T) {
 			require.NoError(t, u.Storage().AddItemAt(steak, 10, time.Now().Add(-30*time.Second)))
 		})
 		users := domain.NewUserDomain(repo)
-		mgr, stop := core.NewManager(slog.Default(), node, users)
+		mgr, stop := core.NewManagerWithSID(slog.Default(), node, users, startup.ServerID(5))
 		defer stop()
 
 		storageDo := storagedo.NewStorageDomain(slog.Default())
@@ -631,7 +632,7 @@ func TestDeliverySaveUnknownAndTakeoverReconcilesWithHistoricalProof(t *testing.
 		repo := newMemoryUserRepo(t, 17, nil)
 		repo.loseReplyOnSave = true
 		users := domain.NewUserDomain(repo)
-		mgr1, stop1 := core.NewManager(slog.Default(), node1, users)
+		mgr1, stop1 := core.NewManagerWithSID(slog.Default(), node1, users, startup.ServerID(5))
 		defer stop1()
 		uc1 := ProvideUserUseCase(mgr1, users, storagedo.NewStorageDomain(slog.Default()), slog.Default(), store)
 
@@ -652,7 +653,7 @@ func TestDeliverySaveUnknownAndTakeoverReconcilesWithHistoricalProof(t *testing.
 		// acks o1 with that exact historical proof without double-granting, then delivers o2.
 		repo.switchOwner(2, "boot-2", "act-2")
 		node2 := new(loginNode)
-		mgr2, stop2 := core.NewManager(slog.Default(), node2, users)
+		mgr2, stop2 := core.NewManagerWithSID(slog.Default(), node2, users, startup.ServerID(5))
 		defer stop2()
 		uc2 := ProvideUserUseCase(mgr2, users, storagedo.NewStorageDomain(slog.Default()), slog.Default(), store)
 
@@ -829,7 +830,7 @@ func TestDeliveryComboPrecheckFullCapacityInvalidAndRecovery(t *testing.T) {
 			require.NoError(t, u.Storage().AddItemAt(steak, 80, time.Now()))
 		})
 		users := domain.NewUserDomain(repo)
-		mgr, stop := core.NewManager(slog.Default(), node, users)
+		mgr, stop := core.NewManagerWithSID(slog.Default(), node, users, startup.ServerID(5))
 		defer stop()
 		storageDo := storagedo.NewStorageDomain(slog.Default())
 		uc := ProvideUserUseCase(mgr, users, storageDo, slog.Default(), store)
@@ -893,7 +894,7 @@ func TestDeliveryOrdinarySavePreservesReceiptAndRefusesDuplicateKey(t *testing.T
 		node := new(loginNode)
 		repo := newMemoryUserRepo(t, 29, nil)
 		users := domain.NewUserDomain(repo)
-		mgr, stop := core.NewManager(slog.Default(), node, users)
+		mgr, stop := core.NewManagerWithSID(slog.Default(), node, users, startup.ServerID(5))
 		defer stop()
 		uc := ProvideUserUseCase(mgr, users, storagedo.NewStorageDomain(slog.Default()), slog.Default(), store)
 
@@ -950,7 +951,7 @@ func TestDeliveryConfirmedIdleProbeAndDelayedOrder(t *testing.T) {
 		node := new(loginNode)
 		repo := newMemoryUserRepo(t, 17, nil)
 		users := domain.NewUserDomain(repo)
-		mgr, stop := core.NewManager(slog.Default(), node, users)
+		mgr, stop := core.NewManagerWithSID(slog.Default(), node, users, startup.ServerID(5))
 		defer stop()
 		uc := ProvideUserUseCase(mgr, users, storagedo.NewStorageDomain(slog.Default()), slog.Default(), store)
 
@@ -1056,7 +1057,7 @@ func TestDeliveryConfirmedIdleProbeAndDelayedOrder(t *testing.T) {
 
 		// Reload / takeover clears DeliveryConfirmed: Login re-checks Get + NextPending directly, then idle ticks use HasPending.
 		repo.switchOwner(2, "boot-2", "act-2")
-		mgr2, stop2 := core.NewManager(slog.Default(), node, users)
+		mgr2, stop2 := core.NewManagerWithSID(slog.Default(), node, users, startup.ServerID(5))
 		defer stop2()
 		uc2 := ProvideUserUseCase(mgr2, users, storagedo.NewStorageDomain(slog.Default()), slog.Default(), store)
 		session2, err := mgr2.Connect(ctx, 17, new(pushRecorder))

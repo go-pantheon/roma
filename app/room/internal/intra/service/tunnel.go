@@ -26,6 +26,7 @@ import (
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/sli"
 	"github.com/go-pantheon/roma/pkg/space"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/go-pantheon/roma/pkg/universe/middleware/logging"
 	"google.golang.org/grpc/codes"
@@ -41,18 +42,38 @@ type TunnelService struct {
 	uc  *biz.RoomUseCase
 	gr  *guild.Runtime
 	sli *sli.Recorder
+	sid startup.ServerID
 }
 
 func NewTunnelService(logger *slog.Logger, svc *service.RoomServices, uc *biz.RoomUseCase) intrav1.TunnelServiceServer {
-	return NewGuildTunnelService(logger, svc, uc, nil)
+	return NewGuildTunnelServiceWithSID(logger, svc, uc, nil, startup.ServerID(startup.DefaultServerID))
+}
+
+func NewTunnelServiceWithSID(logger *slog.Logger, svc *service.RoomServices, uc *biz.RoomUseCase, sid startup.ServerID) intrav1.TunnelServiceServer {
+	return NewGuildTunnelServiceWithSID(logger, svc, uc, nil, sid)
 }
 
 func NewGuildTunnelService(logger *slog.Logger, svc *service.RoomServices, uc *biz.RoomUseCase, gr *guild.Runtime) intrav1.TunnelServiceServer {
+	return NewGuildTunnelServiceWithSID(logger, svc, uc, gr, startup.ServerID(startup.DefaultServerID))
+}
+
+func NewGuildTunnelServiceWithSID(logger *slog.Logger, svc *service.RoomServices, uc *biz.RoomUseCase, gr *guild.Runtime, sid startup.ServerID) intrav1.TunnelServiceServer {
+	if !sid.Valid() {
+		panic("room intra tunnel: invalid server id")
+	}
 	return &TunnelService{
 		log: logger.With("module", "room/intra/tunnel"),
 		svc: svc, uc: uc, gr: gr,
 		sli: sli.DefaultRoom(),
+		sid: sid,
 	}
+}
+
+func (s *TunnelService) serverID() int64 {
+	if s.sid.Valid() {
+		return s.sid.Int64()
+	}
+	return startup.DefaultServerID
 }
 
 func (s *TunnelService) metric() *sli.Recorder {
@@ -76,6 +97,11 @@ func (s *TunnelService) Tunnel(stream intrav1.TunnelService_TunnelServer) error 
 	if handled, err := ownership.TunnelProbe(stream); handled {
 		return err
 	}
+	sid, err := ownership.ParseIncomingSID(stream.Context())
+	if err != nil {
+		s.metric().RecordRejected(sli.OpBind, sli.ReasonInvalidArgument, time.Since(bindStart))
+		return status.Error(codes.InvalidArgument, "room tunnel requires positive SID")
+	}
 	uid, oid := xcontext.UIDOrZero(ctx), xcontext.OIDOrZero(ctx)
 	if uid <= 0 || oid <= 0 {
 		s.metric().RecordRejected(sli.OpBind, sli.ReasonInvalidArgument, time.Since(bindStart))
@@ -90,7 +116,11 @@ func (s *TunnelService) Tunnel(stream intrav1.TunnelService_TunnelServer) error 
 		return err
 	}
 	if hello != nil && hello.Mod == guildMod {
-		return s.tunnelGuild(ctx, stream, hello, uid, oid, bindStart)
+		return s.tunnelGuild(ctx, stream, hello, uid, oid, sid, bindStart)
+	}
+	if sid != s.serverID() {
+		s.metric().RecordRejected(sli.OpBind, sli.ReasonInvalidArgument, time.Since(bindStart))
+		return status.Error(codes.PermissionDenied, "room tunnel server id mismatch")
 	}
 	if !validHello(hello, uid, oid) {
 		s.metric().RecordRejected(sli.OpBind, sli.ReasonInvalidArgument, time.Since(bindStart))

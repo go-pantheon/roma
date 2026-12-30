@@ -203,6 +203,10 @@ func run(args []string) (err error) {
 	if err := validatePlayerBootstrap(&bc, &rc, initialize); err != nil {
 		return startup.Fail(startup.StageConfigRequired, err)
 	}
+	sid, err := startup.ServerIDFromEnv()
+	if err != nil {
+		return startup.Fail(startup.StageConfigRequired, err)
+	}
 
 	if initialize {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -212,10 +216,10 @@ func run(args []string) (err error) {
 		}
 		return nil
 	}
-	return servePlayer(&bc, &rc, absGameData, logState)
+	return servePlayer(&bc, &rc, sid, absGameData, logState)
 }
 
-func servePlayer(bc *conf.Bootstrap, rc *conf.Registry, gameDataDir string, logState startup.LogState) error {
+func servePlayer(bc *conf.Bootstrap, rc *conf.Registry, sid startup.ServerID, gameDataDir string, logState startup.LogState) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	err := schema.Verify(ctx, bc.Data)
 	cancel()
@@ -243,7 +247,7 @@ func servePlayer(bc *conf.Bootstrap, rc *conf.Registry, gameDataDir string, logS
 	}, logState)
 	defer disarmLogs()
 
-	app, cleanup, err := initApp(bc.Server, bc.Label, bc.Recharge, rc, bc.Data, logger, healthServer)
+	app, cleanup, err := initApp(bc.Server, bc.Label, bc.Recharge, rc, bc.Data, logger, healthServer, sid)
 	if err != nil {
 		return startup.Fail(startup.StageDependencyInit, err)
 	}

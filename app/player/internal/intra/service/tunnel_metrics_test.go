@@ -21,6 +21,7 @@ import (
 	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/sli"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -82,7 +83,7 @@ func servePlayerSLI(t *testing.T, g *gateStore, rec *sli.Recorder, user msg.User
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	do := domain.NewUserDomain(userStore{g})
-	m, stop := core.NewManager(log, g, do)
+	m, stop := core.NewManagerWithSID(log, g, do, startup.ServerID(5))
 	t.Cleanup(stop)
 	if user == nil {
 		user = &loginServer{UserServiceServer: usersvc.NewUserService(log, biz.NewUserUseCase(m, do, storage.NewStorageDomain(log), log))}

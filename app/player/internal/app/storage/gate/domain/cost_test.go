@@ -71,7 +71,7 @@ func storageManager(t *testing.T, storage bson.M) (*core.Manager, *playerRow) {
 	loadCatalog()
 	doc, err := core.EncodePlayerSnapshot(userobj.NewUser(17), new(dbv1.UserProto))
 	require.NoError(t, err)
-	doc["id"], doc["sid"], doc["version"] = int64(17), int64(5), int64(1)
+	doc["id"], doc["sid"], doc["version"] = int64(17), int64(1), int64(1)
 	fields := bson.M{"items": bson.M{}, "packs": bson.M{}, "recovery_infos": bson.M{}}
 	maps.Copy(fields, storage)
 	doc["modules"].(bson.M)["storage"] = bson.M{"storage": fields}

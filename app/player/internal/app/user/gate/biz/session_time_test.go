@@ -12,6 +12,7 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/stretchr/testify/require"
 )
@@ -26,7 +27,7 @@ func TestReconnectWithinGraceExcludesOfflineDuration(t *testing.T) {
 			version: 7,
 		}
 		users := domain.NewUserDomain(row)
-		mgr, stop := core.NewManager(slog.Default(), node, users)
+		mgr, stop := core.NewManagerWithSID(slog.Default(), node, users, startup.ServerID(5))
 		defer stop()
 
 		uc := NewUserUseCase(mgr, users, storagedo.NewStorageDomain(slog.Default()), slog.Default())

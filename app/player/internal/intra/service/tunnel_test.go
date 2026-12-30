@@ -26,6 +26,7 @@ import (
 	services "github.com/go-pantheon/roma/gen/app/player/service"
 	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"google.golang.org/grpc"
@@ -94,7 +95,7 @@ func playerClient(t *testing.T, g *gateStore, opts ...grpc.ServerOption) (intra.
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	do := domain.NewUserDomain(userStore{g})
-	m, stop := core.NewManager(log, g, do)
+	m, stop := core.NewManagerWithSID(log, g, do, startup.ServerID(5))
 	t.Cleanup(stop)
 	login := &loginServer{UserServiceServer: usersvc.NewUserService(log, biz.NewUserUseCase(m, do, storage.NewStorageDomain(log), log))}
 	return servePlayer(t, m, login, opts...), login

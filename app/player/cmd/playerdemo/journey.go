@@ -34,6 +34,7 @@ import (
 	db "github.com/go-pantheon/roma/gen/api/db/player/v1"
 	intra "github.com/go-pantheon/roma/gen/api/server/player/intra/v1"
 	"github.com/go-pantheon/roma/gen/app/player/service"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -45,9 +46,13 @@ import (
 // Use the server's creation callbacks before the first Connect. Only the two
 // time commands are needed on this private loopback listener.
 func journeyRuntime(repo *memoryUserRepo) (*core.Manager, intra.TunnelServiceServer) {
+	return journeyRuntimeWithSID(repo, startup.ServerID(startup.DefaultServerID))
+}
+
+func journeyRuntimeWithSID(repo *memoryUserRepo, sid startup.ServerID) (*core.Manager, intra.TunnelServiceServer) {
 	log := slog.Default()
 	users := domain.NewUserDomain(repo)
-	mgr, _ := core.NewManager(log, repo.node, users)
+	mgr, _ := core.NewManagerWithSID(log, repo.node, users, sid)
 	developer := dev.NewDevUseCase(mgr, log)
 	commands.NewShowTimeCommander(developer)
 	commands.NewChangeTimeCommander(developer)
@@ -61,7 +66,7 @@ func journeyRuntime(repo *memoryUserRepo) (*core.Manager, intra.TunnelServiceSer
 	u := user.NewUserUseCase(mgr, users, inventory, log)
 	svc := service.NewPlayerServices(devsvc.NewDevService(log, developer, nil), herosvc.NewHeroService(log, h),
 		storagesvc.NewStorageService(log, s), systemsvc.NewSystemService(log, clock), usersvc.NewUserService(log, u))
-	return mgr, tunnels.NewTunnelService(log, mgr, svc)
+	return mgr, tunnels.NewTunnelServiceWithSID(log, mgr, svc, sid)
 }
 
 type journeyServer struct {

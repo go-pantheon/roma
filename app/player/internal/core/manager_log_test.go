@@ -93,7 +93,7 @@ func TestStopManagerFailedLogRedaction(t *testing.T) {
 			xcontext.CtxStatus, "1",
 			xcontext.CtxUID, uidStr,
 			xcontext.CtxOID, uidStr,
-			xcontext.CtxSID, "5",
+			xcontext.CtxSID, "1",
 			xcontext.CtxGateReferer, referer,
 		)
 	}

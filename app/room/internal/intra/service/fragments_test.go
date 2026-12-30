@@ -166,7 +166,7 @@ type fragmentStream struct {
 }
 
 func gateMetadata(oid string) metadata.MD {
-	return metadata.Pairs(xcontext.CtxUID, "2", xcontext.CtxOID, oid, xcontext.CtxStatus, "1", xcontext.CtxColor, "green")
+	return metadata.Pairs(xcontext.CtxUID, "2", xcontext.CtxOID, oid, xcontext.CtxSID, "1", xcontext.CtxStatus, "1", xcontext.CtxColor, "green")
 }
 
 func (s *fragmentStream) Context() context.Context {

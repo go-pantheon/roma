@@ -28,13 +28,14 @@ import (
 	"github.com/go-pantheon/roma/app/room/internal/server/registry"
 	service2 "github.com/go-pantheon/roma/gen/app/room/service"
 	"github.com/go-pantheon/roma/pkg/admission"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"log/slog"
 )
 
 // Injectors from wire.go:
 
 // initApp init kratos application.
-func initApp(confServer *conf.Server, label *conf.Label, confRegistry *conf.Registry, confData *conf.Data, logger *slog.Logger, healthServer *health.Server) (*kratos.App, func(), error) {
+func initApp(confServer *conf.Server, label *conf.Label, confRegistry *conf.Registry, confData *conf.Data, logger *slog.Logger, healthServer *health.Server, serverID startup.ServerID) (*kratos.App, func(), error) {
 	httpFilter := filter.NewHttpFilter()
 	servicelessUseCase := registry.NewServicelessUseCase()
 	database, cleanup, err := data.NewMongoClient(confData)
@@ -86,7 +87,7 @@ func initApp(confServer *conf.Server, label *conf.Label, confRegistry *conf.Regi
 		cleanup()
 		return nil, nil, err
 	}
-	tunnelServiceServer := service3.NewGuildTunnelService(logger, roomServices, roomUseCase, runtime)
+	tunnelServiceServer := service3.NewGuildTunnelServiceWithSID(logger, roomServices, roomUseCase, runtime, serverID)
 	intraRegistrar := registry2.NewIntraRegistrar(tunnelServiceServer)
 	serviceRegistrars := registry.NewServiceRegistrars(servicelessUseCase, intraRegistrar)
 	roomRepo := data3.NewRoomMongoRepo(database)

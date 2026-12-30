@@ -24,6 +24,7 @@ import (
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
 	"github.com/go-pantheon/roma/pkg/ownership"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -209,7 +210,7 @@ func newHeroUpgradeEnv(t *testing.T, steakQty, pieceQty uint64) (*core.Manager, 
 		uid:  testHeroUID,
 		raw:  buildStoredHeroSnapshot(t, steakQty, pieceQty),
 	}
-	m, stop := core.NewManager(log, node, userdomain.NewUserDomain(store))
+	m, stop := core.NewManagerWithSID(log, node, userdomain.NewUserDomain(store), startup.ServerID(testHeroSID))
 	t.Cleanup(stop)
 	uc := NewHeroUseCase(m, log, domain.NewHeroDomain(log), storagedo.NewStorageDomain(log))
 	return m, uc, store

@@ -17,7 +17,31 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+const (
+	defaultServerID     int64 = 1
+	defaultAuthLocation int32 = 1
+)
+
+func normalizeServerID(raw int64) (int64, error) {
+	if raw < 0 {
+		return 0, errors.Errorf("invalid server id: %d", raw)
+	}
+	if raw == 0 {
+		return defaultServerID, nil
+	}
+	return raw, nil
+}
+
+func (w *Worker) resolvedSID() (int64, error) {
+	return normalizeServerID(w.sid)
+}
+
 func (w *Worker) Auth(ctx context.Context, pack xnet.Pack) (xnet.Session, error) {
+	sid, err := w.resolvedSID()
+	if err != nil {
+		return nil, err
+	}
+
 	req := &clipkt.Packet{}
 	if err := proto.Unmarshal(pack, req); err != nil {
 		return nil, errors.Wrap(err, "unmarshal packet failed")
@@ -67,6 +91,7 @@ func (w *Worker) Auth(ctx context.Context, pack xnet.Pack) (xnet.Session, error)
 	}
 
 	return xnet.NewSession(w.userId, core.Color(), int64(intrav1.OnlineStatus_ONLINE_STATUS_GATE),
+		xnet.WithSID(sid),
 		xnet.WithEncryptor(cryptor),
 		xnet.WithECDH(ecdhInfo),
 		xnet.WithStartTime(sc.Timestamp),
@@ -75,6 +100,11 @@ func (w *Worker) Auth(ctx context.Context, pack xnet.Pack) (xnet.Session, error)
 }
 
 func (w *Worker) handshakePack(ctx context.Context, token string, cliPub []byte) (ret xnet.Pack, err error) {
+	sid, err := w.resolvedSID()
+	if err != nil {
+		return nil, err
+	}
+
 	cliPubSign, err := security.SignECDHCliPubKey(cliPub)
 	if err != nil {
 		return nil, err
@@ -84,7 +114,7 @@ func (w *Worker) handshakePack(ctx context.Context, token string, cliPub []byte)
 		Token:     token,
 		Pub:       cliPub,
 		Sign:      cliPubSign,
-		ServerId:  1,
+		ServerId:  sid,
 		Timestamp: time.Now().Unix(),
 	}
 
@@ -115,8 +145,8 @@ type HandshakeInfo struct {
 	cliPriv [32]byte
 }
 
-func newHandshakeInfo(userId int64) (*HandshakeInfo, error) {
-	token, err := genToken(userId)
+func newHandshakeInfo(userId, sid int64) (*HandshakeInfo, error) {
+	token, err := genToken(userId, sid)
 	if err != nil {
 		return nil, err
 	}
@@ -133,9 +163,16 @@ func newHandshakeInfo(userId int64) (*HandshakeInfo, error) {
 	}, nil
 }
 
-func genToken(id int64) (string, error) {
+func genToken(id, sid int64) (string, error) {
+	resolvedSID, err := normalizeServerID(sid)
+	if err != nil {
+		return "", err
+	}
+
 	auth := &intrav1.AuthToken{
 		AccountId:   id,
+		ServerId:    resolvedSID,
+		Location:    defaultAuthLocation,
 		Timeout:     time.Now().Add(time.Hour).Unix(),
 		Unencrypted: core.Unencrypted(),
 		Color:       core.Color(),

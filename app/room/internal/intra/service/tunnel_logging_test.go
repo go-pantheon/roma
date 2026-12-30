@@ -22,6 +22,7 @@ import (
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/sli"
 	"github.com/go-pantheon/roma/pkg/space"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -165,7 +166,7 @@ func newLoggingTunnel(t *testing.T, srv msg.RoomServiceServer) (*TunnelService, 
 	buf := &tunnelSyncBuf{}
 	logger := slog.New(&ctxInspectHandler{next: slog.NewJSONHandler(buf, &slog.HandlerOptions{Level: slog.LevelInfo})})
 	reg := prometheus.NewRegistry()
-	svc := NewTunnelService(logger, services.NewRoomServices(srv), uc).(*TunnelService)
+	svc := NewTunnelServiceWithSID(logger, services.NewRoomServices(srv), uc, startup.ServerID(77)).(*TunnelService)
 	svc.sli = sli.NewRecorder(sli.ServiceRoom, reg)
 	return svc, buf, reg
 }

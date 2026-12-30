@@ -6,7 +6,6 @@ import (
 	"io"
 	"time"
 
-	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/fabrica-util/xsync"
 	"github.com/go-pantheon/roma/app/room/internal/guild"
 	bindingv1 "github.com/go-pantheon/roma/gen/api/server/binding/v1"
@@ -90,15 +89,14 @@ func (s *TunnelService) tunnelGuild(
 	ctx context.Context,
 	stream intrav1.TunnelService_TunnelServer,
 	hello *intrav1.TunnelRequest,
-	uid, oid int64,
+	uid, oid, sid int64,
 	bindStart time.Time,
 ) error {
 	if s.gr == nil {
 		s.metric().RecordRejected(sli.OpBind, sli.ReasonInvalidArgument, time.Since(bindStart))
 		return status.Error(codes.FailedPrecondition, "guild disabled")
 	}
-	sid, err := xcontext.SID(ctx)
-	if err != nil || sid <= 0 {
+	if sid <= 0 {
 		s.metric().RecordRejected(sli.OpBind, sli.ReasonInvalidArgument, time.Since(bindStart))
 		return status.Error(codes.InvalidArgument, "guild tunnel requires positive SID")
 	}

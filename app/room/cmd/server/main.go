@@ -246,10 +246,14 @@ func run(args []string) (err error) {
 	if err := validateRoomBootstrap(&bc, &rc); err != nil {
 		return startup.Fail(startup.StageConfigRequired, err)
 	}
-	return serveRoom(&bc, &rc, logState)
+	sid, err := startup.ServerIDFromEnv()
+	if err != nil {
+		return startup.Fail(startup.StageConfigRequired, err)
+	}
+	return serveRoom(&bc, &rc, sid, logState)
 }
 
-func serveRoom(bc *conf.Bootstrap, rc *conf.Registry, logState startup.LogState) error {
+func serveRoom(bc *conf.Bootstrap, rc *conf.Registry, sid startup.ServerID, logState startup.LogState) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	err := schema.Verify(ctx, bc.Data)
 	cancel()
@@ -275,7 +279,7 @@ func serveRoom(bc *conf.Bootstrap, rc *conf.Registry, logState startup.LogState)
 	if err != nil {
 		return startup.Fail(startup.StageDependencyInit, err)
 	}
-	app, cleanup, err := initApp(bc.Server, bc.Label, rc, bc.Data, logger, healthServer)
+	app, cleanup, err := initApp(bc.Server, bc.Label, rc, bc.Data, logger, healthServer, sid)
 	if err != nil {
 		return startup.Fail(startup.StageDependencyInit, err)
 	}
