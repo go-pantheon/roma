@@ -147,7 +147,7 @@ R52 仅扩展全服公开 `Broadcast` 下行通道，使 Broadcaster 在受信�
 - **冻结公开公告 Packet 与匹配语义（R52 首次冻结，R58 正式登记；既有线格式与 gitlink 冻结）**：
   - R52 最初冻结该公开公告单帧契约，R58 已在顶层 `api/api-client`（`d96efe8`）与随包 `roomdemo/contract/`（`packet/packet.proto`、`module/modules.proto`、`sequence/announcement.proto`、`docs/client-frames.{json,md}`）正式登记 `ModuleID.Announcement=7` 与 `AnnouncementSeq.PublicNotice=1`；既有 `Packet` 线格式、模块 `1..6` 及三仓全部 16 个子模块 gitlink 保持冻结不变。
   - 两侧严格校验单条公开公告专用 `Packet`：`mod=7`（不占用客户端既有 `1..6` 或握手）、`seq=1`、`obj=0`、`data_version=0`、`data` 为 `1..1024` 字节合法 UTF-8 纯文本且不含控制字符，其他均拒绝（含私信、多条 `bodies`、非法模块/操作号或控制字符）。
-  - `PushRequest.body` 直接投影，gRPC metadata 必须携带单值 `x-pantheon-color`（匹配 `[a-z][a-z0-9-]{0,31}`）与 `x-pantheon-sid`（规范正 `int64`）。公开公告中的 `sid` 仅用于选服匹配，不作为授权身份（Lares 签发 `ServerId=0`）。
+  - `PushRequest.body` 直接投影，gRPC metadata 必须携带单值 `x-pantheon-color`（匹配 `[a-z][a-z0-9-]{0,31}`）与 `x-pantheon-sid`（规范正 `int64`）。当前 Lares 签发本服正 `ServerId`，公开广播 `SID` 用于范围匹配，旧零票仅在 `PANTHEON_SID` 默认未显式配置且 `CS` 为 `0` 或 `1` 时按兼容条件映射至 `1`。
   - Janus 仅挂接 TCP 会话（不涉及 KCP/WS），经 `afterConnect`/`afterDisconnect` 按连接引用安全维护登记，核验 `svc.routes.CheckSession` 并通过既有 `PushGuarded`（在 `BeforeWrite` 再次确认仍为当前活动会话）限时入队到原单写队列，不在 `Routes.mu` 或 `Gate.mu` 持锁阻塞；换代后绝不写入旧连接，不撤回已入队在途消息，排空期间、限时超时或队列满均不得伪报成功。
 - **尾部回执、状态分类与客户端契约**：
   - Janus 正常执行完成返回 gRPC `OK`，通过单值规范非负整数 trailer `x-pantheon-queued` 与 `x-pantheon-failed` 报告计数：`q>0, f=0, pushed=true` 对应 `queued`；`q=0, f=0, pushed=false` 对应 `empty`；`q>0, f>0, pushed=false` 对应 `partial`；`q=0, f>0, pushed=false` 对应 `failed`。入队前明确拒绝返回 `PermissionDenied` 或 `InvalidArgument` 并附单值 trailer `x-pantheon-rejected=1`；其余错误、状态/计数矛盾或缺失回执一律判为 `unknown`。
