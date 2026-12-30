@@ -11,7 +11,7 @@
 | `lares/app/account` | `lares.account.interface` | 提供 HTTP 登录接口 `POST /accounts/v1/username/login` | PostgreSQL（已初始化账号表结构）、Redis、etcd |
 | `janus/app/gate` | `janus.gate.interface` | 提供加密 TCP 网关并转发房间请求 | Redis、etcd（发现 Player 和 Room） |
 | `roma/app/player` | `roma.player.service` | 响应正式网关的就绪探测 | MongoDB、PostgreSQL、Redis、etcd 和游戏数据表 |
-| `roma/app/room` | `roma.room.service` | 执行单键串行房间业务并维护目录 | MongoDB 副本集（`spaces` 集合与启动期 schema 校验）、Redis（房间目录）、etcd（注册与 `/pantheon/boots/...` 租约）、游戏数据表（`-gamedata`） |
+| `roma/app/room` | `roma.room.service` | 执行单键串行房间业务并维护目录 | MongoDB 副本集（`spaces` 集合与启动期 schema 校验）、Redis（房间目录）、etcd（注册与 `/pantheon/boots/...` 租约）；不依赖游戏数据表（正式 `/server` 仅保留旧 `-gamedata` 参数兼容，不读取目录） |
 
 客户端只调用账号与房间业务。正式 Janus 的健康端点 `/readyz` 必须返回 200。网关检查自身注册以及 Player 和 Room 的探测结果，同时要求 Redis 发布探测有效才接受新握手。这条流程不发送 Player 登录、广播或公告请求。
 
@@ -49,7 +49,7 @@ kcp://H:7003
 
 包内 `roomdemo/account/configs.tmpl/{config.yaml,registry.yaml,secret.yaml}` 仅包含受 Git 跟踪的安全示例占位模板，不包含任何真实密钥或本地连接信息；开发者须自行提供 PostgreSQL、Redis、etcd 地址及 AES 密钥凭据。Account 服务在默认 `verify` 模式下经 `Scan → serve` 校验健康端口、可注册业务地址（`8100`/`9100`）与全部必填配置，缺项即拒绝启动；`PANTHEON_SCHEMA_MODE=init` 一次性建表流程保持不变。
 
-关于 `deploy/` 为 Room 与 Player 拆分双不可变 Secret（`Secret/{name}` 仅含唯一 `config.json` 直接只读挂载 `/conf`、`Secret/{name}-uuids` 仅含 `user_uuid`/`spaces_uuid` 通过 `secretKeyRef` 注入），可运行包内 `python3 -B roomdemo/registry/config_check.py` 执行离线部署配置自检（末行输出 `CONFIG_OK`）；如需离线生成与校验默认四服务或显式 `sim/smoke` 六服务（含 Notice/Broadcaster 及 R49–R53 跨侧配置契约）脱敏预览，可运行 `python3 -B roomdemo/registry/config_bundle.py`（末行输出 `BUNDLE_OK`，支持 `--mode default` / `--mode extended`）。
+关于 `deploy/` 为 Room 与 Player 拆分双不可变 Secret（`Secret/{name}` 仅含唯一 `config.json` 直接只读挂载 `/conf`、`Secret/{name}-uuids` 仅含 `user_uuid`/`spaces_uuid` 通过 `secretKeyRef` 注入；自 R67 起 Room 仅保留 `/conf` 挂载与精确参数 `-conf /conf`，不再携带游戏数据表，Player 与 `settle` 保持游戏表依赖），可运行包内 `python3 -B roomdemo/registry/config_check.py` 执行离线部署配置自检（末行输出 `CONFIG_OK`）；如需离线生成与校验默认四服务或显式 `sim/smoke` 六服务（含 Notice/Broadcaster、R49–R53 跨侧配置契约、R66 `settle purchase` 购买方配对与 R67 Room 无表参数约束）脱敏预览，可运行 `python3 -B roomdemo/registry/config_bundle.py`（末行输出 `BUNDLE_OK`，支持 `--mode default` / `--mode extended`）。
 
 | 字段 | 类型 | 约束 |
 | --- | --- | --- |
@@ -332,3 +332,12 @@ printf '%s\n' '{"uid":42,"store":"GooglePlay","transaction":"<original-transacti
 - **启动保护与校验顺序**：保留 `-conf`（默认 `mercury/configs`）与 `-gamedata`（默认 `gen/gamedata/json`）默认值及 `env → file` 覆盖顺序；`-h`/`--help` 输出静态用法退出 `0`（`stdout` 空），错参或多余位置参数返回 `stage=arguments` 退出 `2`。启动阶段全程静默日志并以 `startup.Recover` 兜底，依次完成路径非空校验（`config_path`）、一次性快照扫描 `Bootstrap`+`Secret`（`config_load`/`config_scan`/`config_close`）、必填与边界校验（非空标签/日志/网关地址、正数 `first_uid`/`worker_count` 且 `first_uid + worker_count - 1` 不溢出 `int64`、兼容 `server_id=0`、正数心跳与工作间隔及非空密钥项 → `config_required`）、**先加载 `-gamedata`（`catalog_load`）再执行 `security.Init`（`dependency_init`；两者皆坏时优先报 `catalog_load`）**；任一失败仅向 `stderr` 输出精确单行 `mercury startup failed stage=<stage>`（退出 `1`、`stdout` 空、零路径/密钥/原值/堆栈泄露），全部通过并恢复日志后再执行 `xlog.Init`/`core.Init` 与原 Workshop 及信号处理。
 - **独立包离线自检**：随包新增真实二进制 `roomdemo/startup/mercury`，`python3 -B roomdemo/startup/check.py` 在空目录零外连、无需任何有效凭据条件下，于保留既有七服务与 Room 双证的同时验证 `mercury` 的 `-h`/`--help`、错参/位置参数、缺失配置目录、坏 YAML、类型错 `label`、缺必填/溢出/零心跳、坏表（`catalog_load`）及合法表配占位坏密钥（`dependency_init`）全单行无泄露，末行输出 `STARTUP_OK`。
 - **回退说明**：源码回退至 Roma `10ffc29`，独立包异常时另建空目录整体回退至 R63 独立包（`roomdemo-r63-darwin-arm64.tar.gz`），勿混用各版程序。
+
+### Room 交付层与服务入口解耦对齐（R67）
+
+- **新旧路径与业务边界**：统一移除本文服务清单中 `roma/app/room` 过时的“游戏数据表（`-gamedata`）”外部依赖声明，不动 Room 服务业务代码：
+  - **新交付路径（`deploy/`）**：Room 镜像仅保留两层载荷（移除游戏表复制、哈希与 `/gamedata` 层，构建不再读取游戏表目录且校验拒绝任何额外表文件）；默认四服务（含多实例）与扩展六服务配置的 Room 容器启动参数均精确为 `-conf /conf`，保留 `/conf` 直接只读挂载与独立不可变 UUID Secret（`Secret/{name}-uuids`）；Room 镜像内的新 `/startup` 启动器严格匹配 `-conf /conf` 新参数并继续保留 Redis、etcd 与 MongoDB 预检。
+  - **旧入口兼容**：正式 Room `/server`（`roma/app/room/cmd/server`）继续保留 `-gamedata` 命令行参数解析与路径基本校验（不访问磁盘目录），确保既有脚本与旧参数调用继续兼容。
+  - **保留依赖不变**：Player（三层镜像载荷、游戏表哈希与缺表拒绝、含 `player-init`）、`settle` 三条命令与 R66 购买方配对、旧 `mercury/cmd`（`roomdemo/startup/mercury`）及独立包共享 `roomdemo/catalog/` 均继续保留对游戏数据表的依赖。
+- **离线双证与防误判边界**：保留 R60 离线双证及五类路径自检（`python3 -B roomdemo/startup/check.py`）——校验 `room` 二进制不含 `roma/gamedata.Load`/`main.loadGameData`/`roma/gen/gamedata` 符号，同时以 `player` 必含 `roma/gamedata.Load` 作阳性对照，并实跑 `-h`/`--help`、参数/模式拒绝以及省略 `-gamedata`（新路径 `-conf <dir>`）和合法/空/缺失/坏奖品四类旧 `-gamedata` 路径至 `stage=schema_verify`。由于 `player` 实际调用 `gamedata.Load` 晚于 `schema.Verify`，**不能仅凭 `stage=schema_verify` 证明 Player 依赖表或 Room 已解耦**，须结合二进制符号双证以及 `deploy/` 离线配置/载荷/启动器自检（`python3 -B roomdemo/registry/config_check.py`、`python3 -B roomdemo/registry/config_bundle.py` 与 `deploy/` 对应测试）共同确认。
+- **回退说明**：Roma 文档回退至 `0356f05`，`deploy/` 按 R67 改前快照还原；若仅本地独立包异常，另建空目录整体回退至 R66 独立包（`roomdemo-r66-darwin-arm64.tar.gz`），勿混用各版程序。
