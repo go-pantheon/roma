@@ -256,3 +256,9 @@ export PANTHEON_GUILD_MONGO_SOURCE="pantheon_guild:<password>@<host>:27017/panth
 - **商品表奖品静态预检**：`gamedata.Load` 在重复 `RechargeProduct.ID` 校验后同步核验每条商品配置含非空 `Prize`、全部道具正 ID 且存在于 `ResourceItem`、数量非零且不超过 `min(MaxInt64, item.Max())`，从源头拦截新毒单；历史已冻结订单原值不变。
 - **正式只读诊断命令（`roomdemo/startup/settle delivery-status`）**：输入 `{uid}` 或成对 `{uid, store, transaction}`，仅需独立只读 PostgreSQL 角色（`USAGE` schema 及 `settlement_scope`/`payment_deliveries` 的 `SELECT` 权限），绕过 `PANTHEON_PAYMENT_DELIVERY` 开关与 Mongo 连接，在单一只读一致快照内返回队首 `seq`/阻断态、指定单 `seq`/状态/冻结校验及证明有效性（`proof_version`/`proof_epoch`），坏队首不遮挡后单，缺/坏目录表时显式标 `catalog_checked=false` 且不否定有效已兑现证明，不输出原交易号或敏感凭据，不执行 `Ack`/跳单/修库，不推断背包容量。
 - **离线验证与回退**：独立包中无 PG 演示 `./roomdemo/roma-player --delivery` 复用正式 `settlement.DiagnoseDeliverySnapshot` 核对正常幂等与只读诊断场景，依次输出 `DELIVERY_DIAG_OK` 与 `DELIVERY_OK`；真实数据库与纯 `SELECT` 角色权限隔离由源仓 `-tags=localpostgres` 私有临时 PostgreSQL 19 验证。源码回退至 Roma `83dd4b3`，独立包异常时另建空目录整体回退至 R58 独立包（`roomdemo-r58-darwin-arm64.tar.gz`），勿混用各版程序。
+
+### Room 解除全量配置表依赖与双证自检（R60）
+
+- **解除无用耦合与参数兼容**：Roma `app/room/cmd/server` 不再导入或调用 `gamedata.Load`，避免非 Room 业务表缺失或损坏阻断 Room 启动；保留 `-gamedata` 命令行参数及路径基本校验（不访问磁盘目录）以兼容既有脚本与容器参数，不新增启动开关或绕过路径，原有配置快照、`schema.Verify`、注册、权限过滤与健康保护不变；Player、`settle` 与 `gamedata` 校验保持不变。
+- **独立包离线双证（`python3 -B roomdemo/startup/check.py`）**：纯 Python 标准库离线执行，在既有七服务坏配置分类外对正式 `room` 二进制追加双证——校验 `room` 不含 `roma/gamedata.Load`/`main.loadGameData`/`roma/gen/gamedata` 符号同时以 `player` 含 `roma/gamedata.Load` 作阳性对照（避免仅凭 `schema_verify` 误判或假绿），并实跑 `-h`/`--help`、`-gamedata` 缺值/错参（`stage=arguments`）、`PANTHEON_SCHEMA_MODE=init`（`stage=mode`）及有效单端点 etcd 配置缺 UUID 下省略、合法、空、缺失与坏奖品五类 `-gamedata` 场景精准在建连前拒绝为 `stage=schema_verify` 且零泄露。
+- **回退说明**：源码回退至 Roma `aec8a00`，独立包异常时另建空目录整体回退至 R59 独立包（`roomdemo-r59-darwin-arm64.tar.gz`），勿混用各版程序。

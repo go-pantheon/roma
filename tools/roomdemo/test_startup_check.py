@@ -20,16 +20,61 @@ def _write_executable(path: Path, body: str):
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
 
-def _write_stub_binary(directory: Path, name: str, *, leak: str = "", exit_zero: bool = False):
+def _write_stub_binary(
+    directory: Path,
+    name: str,
+    *,
+    leak: str = "",
+    exit_zero: bool = False,
+    gamedata_symbol=None,
+    help_includes_gamedata: bool = True,
+    fail_bad_gamedata: bool = False,
+):
+    if gamedata_symbol is None:
+        gamedata_symbol = name == "player"
+    symbol_comment = (
+        "# github.com/go-pantheon/roma/gamedata.Load\n" if gamedata_symbol else ""
+    )
+    help_text = (
+        "Usage of room:\\n  -conf string\\n  -gamedata string\\n"
+        if help_includes_gamedata
+        else "Usage of room:\\n  -conf string\\n"
+    )
     script = f"""#!{sys.executable}
+{symbol_comment}import os
 import sys
 from pathlib import Path
 
 args = sys.argv[1:]
+if {name == "room"!r}:
+    if len(args) == 1 and args[0] in ("-h", "--help"):
+        sys.stderr.write("{help_text}")
+        sys.exit(0)
 conf = None
-for i, a in enumerate(args):
-    if a == "-conf" and i + 1 < len(args):
+gamedata = None
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "-conf":
+        if i + 1 >= len(args):
+            sys.stderr.write("{name} startup failed stage=arguments\\n")
+            sys.exit(2)
         conf = Path(args[i + 1])
+        i += 2
+    elif a == "-gamedata":
+        if i + 1 >= len(args):
+            sys.stderr.write("{name} startup failed stage=arguments\\n")
+            sys.exit(2)
+        gamedata = Path(args[i + 1])
+        i += 2
+    elif a == "init" and {name == "settle"!r}:
+        i += 1
+    else:
+        sys.stderr.write("{name} startup failed stage=arguments\\n")
+        sys.exit(2)
+if {name == "room"!r} and os.environ.get("PANTHEON_SCHEMA_MODE") == "init":
+    sys.stderr.write("room startup failed stage=mode\\n")
+    sys.exit(1)
 if {name == "settle"!r}:
     if len(args) < 3 or args[-1] != "init" or sys.stdin.read().strip() != "{{}}":
         sys.stderr.write("{name} startup failed stage=arguments\\n")
@@ -39,6 +84,11 @@ if "broken: [" in body:
     stage = "config_load"
 elif 'data: "' in body:
     stage = "config_scan"
+elif "endpoints:" in body and {name == "room"!r}:
+    if {fail_bad_gamedata!r} and gamedata is not None and not (gamedata / "ResourceItem.json").is_file():
+        stage = "dependency_init"
+    else:
+        stage = "schema_verify"
 else:
     stage = "config_required"
 if {exit_zero!r}:
@@ -72,8 +122,44 @@ class StartupCheckTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            _write_stub_binary(root, "player")
             _write_stub_binary(root, "room", exit_zero=True)
             with self.assertRaisesRegex(RuntimeError, "exited 0 unexpectedly"):
+                startup_check.check_directory(root, targets=("room",))
+
+    def test_rejects_room_gamedata_coupling_or_broken_positive_control(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_stub_binary(root, "player", gamedata_symbol=True)
+            _write_stub_binary(root, "room", gamedata_symbol=True)
+            with self.assertRaisesRegex(RuntimeError, "forbidden gamedata symbol"):
+                startup_check.check_directory(root, targets=("room",))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_stub_binary(root, "player", gamedata_symbol=False)
+            _write_stub_binary(root, "room", gamedata_symbol=False)
+            with self.assertRaisesRegex(RuntimeError, "positive control failed"):
+                startup_check.check_directory(root, targets=("room",))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_stub_binary(root, "room", gamedata_symbol=False)
+            with self.assertRaises(FileNotFoundError):
+                startup_check.check_directory(root, targets=("room",))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_stub_binary(root, "player", gamedata_symbol=True)
+            _write_stub_binary(root, "room", help_includes_gamedata=False)
+            with self.assertRaisesRegex(RuntimeError, "help missing '-gamedata'"):
+                startup_check.check_directory(root, targets=("room",))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_stub_binary(root, "player", gamedata_symbol=True)
+            _write_stub_binary(root, "room", fail_bad_gamedata=True)
+            with self.assertRaisesRegex(RuntimeError, "stage mismatch"):
                 startup_check.check_directory(root, targets=("room",))
 
     def test_real_roma_formal_binaries(self):

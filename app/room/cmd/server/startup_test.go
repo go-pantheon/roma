@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -125,11 +126,125 @@ data:
 	require.Equal(t, startup.StageConfigRequired, stage)
 }
 
-func TestRoomLoadGameDataRecoversPanic(t *testing.T) {
+const validRoomStartupYAML = `label:
+  service: "roma.room.service"
+  profile: "DEV"
+  color: "local"
+  version: "v0.0.1"
+  node: "room-0"
+  language: "en"
+trace:
+  endpoint: "otel:4318"
+log:
+  type: "json"
+  level: "error"
+server:
+  health: "0.0.0.0:8000"
+  http:
+    addr: "127.0.0.1:8100"
+  grpc:
+    addr: "127.0.0.1:9100"
+data:
+  mongo:
+    source: "pantheon:R60-ROOM-MONGO-SECRET@127.0.0.1:1/pantheon"
+    database: "pantheon"
+  redis:
+    addr: "127.0.0.1:1"
+etcd:
+  endpoints:
+    - "127.0.0.1:2379"
+`
+
+func TestRoomServerDoesNotDependOnGameData(t *testing.T) {
 	t.Parallel()
-	err := loadGameData(filepath.Join(t.TempDir(), "missing-room-gamedata-secret"))
-	require.Error(t, err)
-	require.NotContains(t, err.Error(), "missing-room-gamedata-secret")
+
+	repoRoot, err := filepath.Abs("../../../..")
+	require.NoError(t, err)
+
+	listDeps := func(pkg string) []string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", pkg) // #nosec G204 -- Fixed module package arguments.
+		cmd.Dir = repoRoot
+		cmd.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=off", "GONOPROXY=none")
+		out, cmdErr := cmd.CombinedOutput()
+		require.NoError(t, cmdErr, "go list -deps %s failed: %s", pkg, string(out))
+		return strings.Split(strings.TrimSpace(string(out)), "\n")
+	}
+
+	roomDeps := listDeps("./app/room/cmd/server")
+	for _, dep := range roomDeps {
+		require.NotEqual(t, "github.com/go-pantheon/roma/gamedata", dep)
+		require.False(t, strings.HasPrefix(dep, "github.com/go-pantheon/roma/gamedata/"), "unexpected gamedata dep: %s", dep)
+		require.False(t, strings.HasPrefix(dep, "github.com/go-pantheon/roma/gen/gamedata"), "unexpected gen/gamedata dep: %s", dep)
+	}
+
+	playerDeps := listDeps("./app/player/cmd/server")
+	require.Contains(t, playerDeps, "github.com/go-pantheon/roma/gamedata")
+}
+
+//nolint:paralleltest // mutates process env.
+func TestRoomValidConfigReachesSchemaVerifyAcrossGameDataModes(t *testing.T) {
+	confDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(confDir, "config.yaml"), []byte(validRoomStartupYAML), 0o600))
+
+	validCatalog, err := filepath.Abs("../../../../gen/gamedata/json")
+	require.NoError(t, err)
+	emptyDir := t.TempDir()
+	missingDir := filepath.Join(t.TempDir(), "missing-room-gamedata-secret")
+	badPrizeDir := filepath.Join(t.TempDir(), "bad-prize-room-gamedata-secret")
+	require.NoError(t, os.MkdirAll(badPrizeDir, 0o700))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(badPrizeDir, "RechargeProduct.json"),
+		[]byte(`[{"ID":1,"ProductID":101,"Price":100,"Prize":{}}]`+"\n"),
+		0o600,
+	))
+
+	for _, key := range []string{"PANTHEON_SCHEMA_MODE", "PANTHEON_USER_UUID", "PANTHEON_SPACES_UUID"} {
+		t.Setenv(key, "")
+		require.NoError(t, os.Unsetenv(key))
+	}
+
+	cases := []struct {
+		name      string
+		args      []string
+		forbidden []string
+	}{
+		{
+			name: "omitted_gamedata",
+			args: []string{"-conf", confDir},
+		},
+		{
+			name: "valid_gamedata",
+			args: []string{"-conf", confDir, "-gamedata", validCatalog},
+		},
+		{
+			name: "empty_gamedata",
+			args: []string{"-conf", confDir, "-gamedata", emptyDir},
+		},
+		{
+			name:      "missing_gamedata",
+			args:      []string{"-conf", confDir, "-gamedata", missingDir},
+			forbidden: []string{"missing-room-gamedata-secret", missingDir},
+		},
+		{
+			name:      "bad_prize_gamedata",
+			args:      []string{"-conf", confDir, "-gamedata", badPrizeDir},
+			forbidden: []string{"bad-prize-room-gamedata-secret", badPrizeDir},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runErr := run(tc.args)
+			require.Error(t, runErr)
+			stage, ok := startup.StageOf(runErr)
+			require.True(t, ok)
+			require.Equal(t, startup.StageSchemaVerify, stage)
+			for _, bad := range tc.forbidden {
+				require.NotContains(t, runErr.Error(), bad)
+			}
+		})
+	}
 }
 
 type roomLockedBuffer struct {
@@ -299,6 +414,20 @@ func TestRoomStartupFailureCLIContract(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(reqDir, "config.yaml"),
 		[]byte("label:\n  node: \""+reqSentinel+"\"\n"), 0o600))
 
+	validDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(validDir, "config.yaml"), []byte(validRoomStartupYAML), 0o600))
+	validCatalog, err := filepath.Abs("../../../../gen/gamedata/json")
+	require.NoError(t, err)
+	emptyCatalog := t.TempDir()
+	missingCatalog := filepath.Join(t.TempDir(), "R60-ROOM-MISSING-GAMEDATA-SECRET")
+	badPrizeCatalog := filepath.Join(t.TempDir(), "R60-ROOM-BADPRIZE-GAMEDATA-SECRET")
+	require.NoError(t, os.MkdirAll(badPrizeCatalog, 0o700))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(badPrizeCatalog, "RechargeProduct.json"),
+		[]byte(`[{"ID":1,"ProductID":101,"Price":100,"Prize":{}}]`+"\n"),
+		0o600,
+	))
+
 	cases := []struct {
 		name      string
 		args      []string
@@ -342,6 +471,53 @@ func TestRoomStartupFailureCLIContract(t *testing.T) {
 			wantCode:  2,
 			wantStage: startup.StageArguments,
 			forbidden: []string{"R57-ROOM-ARG-SECRET", "bad", "panic"},
+		},
+		{
+			name:      "missing_gamedata_value",
+			args:      []string{"-gamedata"},
+			wantCode:  2,
+			wantStage: startup.StageArguments,
+			forbidden: []string{"gamedata", "panic"},
+		},
+		{
+			name:      "schema_verify_omitted_gamedata",
+			args:      []string{"-conf", validDir},
+			env:       []string{},
+			wantCode:  1,
+			wantStage: startup.StageSchemaVerify,
+			forbidden: []string{"R60-ROOM-MONGO-SECRET", validDir, "127.0.0.1:2379", "panic"},
+		},
+		{
+			name:      "schema_verify_valid_gamedata",
+			args:      []string{"-conf", validDir, "-gamedata", validCatalog},
+			env:       []string{},
+			wantCode:  1,
+			wantStage: startup.StageSchemaVerify,
+			forbidden: []string{"R60-ROOM-MONGO-SECRET", validDir, validCatalog, "panic"},
+		},
+		{
+			name:      "schema_verify_empty_gamedata",
+			args:      []string{"-conf", validDir, "-gamedata", emptyCatalog},
+			env:       []string{},
+			wantCode:  1,
+			wantStage: startup.StageSchemaVerify,
+			forbidden: []string{"R60-ROOM-MONGO-SECRET", validDir, emptyCatalog, "panic"},
+		},
+		{
+			name:      "schema_verify_missing_gamedata",
+			args:      []string{"-conf", validDir, "-gamedata", missingCatalog},
+			env:       []string{},
+			wantCode:  1,
+			wantStage: startup.StageSchemaVerify,
+			forbidden: []string{"R60-ROOM-MONGO-SECRET", "R60-ROOM-MISSING-GAMEDATA-SECRET", validDir, missingCatalog, "panic"},
+		},
+		{
+			name:      "schema_verify_bad_prize_gamedata",
+			args:      []string{"-conf", validDir, "-gamedata", badPrizeCatalog},
+			env:       []string{},
+			wantCode:  1,
+			wantStage: startup.StageSchemaVerify,
+			forbidden: []string{"R60-ROOM-MONGO-SECRET", "R60-ROOM-BADPRIZE-GAMEDATA-SECRET", validDir, badPrizeCatalog, "panic"},
 		},
 	}
 

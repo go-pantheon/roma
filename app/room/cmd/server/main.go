@@ -30,7 +30,6 @@ import (
 	"github.com/go-pantheon/roma/app/room/internal/guild"
 	"github.com/go-pantheon/roma/app/room/internal/placement"
 	"github.com/go-pantheon/roma/app/room/internal/schema"
-	"github.com/go-pantheon/roma/gamedata"
 	"github.com/go-pantheon/roma/pkg/admission"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/startup"
@@ -159,16 +158,6 @@ func validateRoomBootstrap(bc *conf.Bootstrap, rc *conf.Registry) error {
 	return nil
 }
 
-func loadGameData(dir string) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = errors.New("gamedata load failed")
-		}
-	}()
-	gamedata.Load(dir)
-	return nil
-}
-
 type roomEnvSource struct {
 	prefix  string
 	environ func() []string
@@ -240,8 +229,7 @@ func run(args []string) (err error) {
 	if err != nil {
 		return startup.Fail(startup.StageConfigPath, err)
 	}
-	absGameData, err := filepath.Abs(*gameDataDir)
-	if err != nil {
+	if _, err := filepath.Abs(*gameDataDir); err != nil {
 		return startup.Fail(startup.StageConfigPath, err)
 	}
 
@@ -258,10 +246,10 @@ func run(args []string) (err error) {
 	if err := validateRoomBootstrap(&bc, &rc); err != nil {
 		return startup.Fail(startup.StageConfigRequired, err)
 	}
-	return serveRoom(&bc, &rc, absGameData, logState)
+	return serveRoom(&bc, &rc, logState)
 }
 
-func serveRoom(bc *conf.Bootstrap, rc *conf.Registry, gameDataDir string, logState startup.LogState) error {
+func serveRoom(bc *conf.Bootstrap, rc *conf.Registry, logState startup.LogState) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	err := schema.Verify(ctx, bc.Data)
 	cancel()
@@ -282,9 +270,6 @@ func serveRoom(bc *conf.Bootstrap, rc *conf.Registry, gameDataDir string, logSta
 	}, logState)
 	defer disarmLogs()
 	metrics.Init(bc.Label.Service)
-	if err := loadGameData(gameDataDir); err != nil {
-		return startup.Fail(startup.StageDependencyInit, err)
-	}
 	healthServer, err := admission.NewHealthServer("roma.room.service", bc.Label.Service, bc.Label.Node,
 		bc.Server.GetHealth(), bc.Server.GetHttp().GetAddr(), bc.Server.GetGrpc().GetAddr())
 	if err != nil {
