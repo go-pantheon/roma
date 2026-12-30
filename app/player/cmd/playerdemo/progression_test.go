@@ -258,12 +258,36 @@ func TestRechargeProductRangeCLIContract(t *testing.T) {
 
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
-			writeProducts(func(rows []map[string]any) []map[string]any {
-				tc.mutate(findRow(rows, tc.rowID))
-				return rows
-			})
+			t.Parallel()
+
+			caseDir := t.TempDir()
+			caseBin := filepath.Join(caseDir, "roma-player")
+			require.NoError(t, os.Link(exe, caseBin))
+			caseCatalog := filepath.Join(caseDir, "catalog")
+			require.NoError(t, os.CopyFS(caseCatalog, os.DirFS(sourceCatalog)))
+			caseRoot, openErr := os.OpenRoot(caseCatalog)
+			require.NoError(t, openErr)
+			defer func() { require.NoError(t, caseRoot.Close()) }()
+
+			dec := json.NewDecoder(bytes.NewReader(origProducts))
+			dec.UseNumber()
+			var rows []map[string]any
+			require.NoError(t, dec.Decode(&rows))
+			tc.mutate(findRow(rows, tc.rowID))
+			mutated, marshalErr := json.Marshal(rows)
+			require.NoError(t, marshalErr)
+			require.NoError(t, caseRoot.WriteFile("RechargeProduct.json", mutated, 0o600))
+
+			subCtx, subCancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer subCancel()
 			for _, mode := range []string{"--check-progression", "--admin"} {
-				stdout, stderr, runErr := invoke(mode)
+				cmd := exec.CommandContext(subCtx, caseBin, "-test.run=^TestCheckProgressionCLI$") //nolint:gosec // re-exec current test binary
+				cmd.Env = append(os.Environ(), progressionEntryEnv+"="+mode)
+				var stdoutBuf, stderrBuf bytes.Buffer
+				cmd.Stdout = &stdoutBuf
+				cmd.Stderr = &stderrBuf
+				runErr := cmd.Run()
+				stdout, stderr := stdoutBuf.String(), stderrBuf.String()
 				require.Error(t, runErr, "mode=%s stdout=%q stderr=%q", mode, stdout, stderr)
 				require.Empty(t, stdout, "mode=%s", mode)
 				require.Contains(t, stderr, tc.wantID, "mode=%s", mode)
