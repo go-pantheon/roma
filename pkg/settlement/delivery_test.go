@@ -200,3 +200,17 @@ func TestDeliveryEnabledEnv(t *testing.T) {
 		require.False(t, enabled, bad)
 	}
 }
+
+func TestPendingProbeContractAndInvalidUID(t *testing.T) {
+	t.Parallel()
+
+	var store DeliveryStore = &pgDeliveryStore{scope: "cHJvZA/Ymx1ZQ/cGxheWVy"}
+	probe, ok := store.(PendingProbe)
+	require.True(t, ok)
+
+	for _, uid := range []int64{0, -1, -99} {
+		has, err := probe.HasPending(t.Context(), uid)
+		require.ErrorIs(t, err, ErrInvalid)
+		require.False(t, has)
+	}
+}

@@ -166,6 +166,7 @@ type memoryDeliveryStore struct {
 	ackThenFail   bool
 	conflictProof *settlement.DeliveryProof
 	replayOrder   *settlement.Delivery
+	onGet         func()
 }
 
 func newMemoryDeliveryStore(scope string, orders ...settlement.Delivery) *memoryDeliveryStore {
@@ -193,27 +194,43 @@ func (s *memoryDeliveryStore) NextPending(_ context.Context, uid int64) (*settle
 	return nil, nil
 }
 
-func (s *memoryDeliveryStore) Get(_ context.Context, order settlement.Delivery) (*settlement.DeliveryProof, error) {
+func (s *memoryDeliveryStore) Get(ctx context.Context, order settlement.Delivery) (*settlement.DeliveryProof, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.getCalls++
+	hook := s.onGet
+	var (
+		res *settlement.DeliveryProof
+		err error
+	)
 	if s.conflictProof != nil {
 		p := cloneDeliveryProof(*s.conflictProof)
-		return &p, nil
-	}
-	for _, row := range s.rows {
-		if sameDeliveryKey(row.order, order) {
-			if !reflect.DeepEqual(row.order, order) {
-				return nil, settlement.ErrConflict
+		res = &p
+	} else {
+		found := false
+		for _, row := range s.rows {
+			if sameDeliveryKey(row.order, order) {
+				found = true
+				if !reflect.DeepEqual(row.order, order) {
+					err = settlement.ErrConflict
+				} else if row.proof != nil {
+					p := cloneDeliveryProof(*row.proof)
+					res = &p
+				}
+				break
 			}
-			if row.proof == nil {
-				return nil, nil
-			}
-			p := cloneDeliveryProof(*row.proof)
-			return &p, nil
+		}
+		if !found {
+			err = settlement.ErrNotFound
 		}
 	}
-	return nil, settlement.ErrNotFound
+	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return res, err
 }
 
 func (s *memoryDeliveryStore) Ack(_ context.Context, proof settlement.DeliveryProof) error {
@@ -264,6 +281,61 @@ func (s *memoryDeliveryStore) callCounts() (gets, acks, nexts int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.getCalls, s.ackCalls, s.nextCalls
+}
+
+type probeMemoryDeliveryStore struct {
+	*memoryDeliveryStore
+	probeCalls int
+	probeErr   error
+	onProbe    func()
+}
+
+var _ settlement.PendingProbe = (*probeMemoryDeliveryStore)(nil)
+
+func newProbeMemoryDeliveryStore(scope string, orders ...settlement.Delivery) *probeMemoryDeliveryStore {
+	return &probeMemoryDeliveryStore{
+		memoryDeliveryStore: newMemoryDeliveryStore(scope, orders...),
+	}
+}
+
+func (s *probeMemoryDeliveryStore) HasPending(ctx context.Context, uid int64) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if uid <= 0 {
+		return false, settlement.ErrInvalid
+	}
+	s.mu.Lock()
+	s.probeCalls++
+	err := s.probeErr
+	hook := s.onProbe
+	hasPending := false
+	if err == nil {
+		if s.replayOrder != nil && s.replayOrder.UID == uid {
+			hasPending = true
+		} else {
+			for _, row := range s.rows {
+				if row.order.UID == uid && row.proof == nil {
+					hasPending = true
+					break
+				}
+			}
+		}
+	}
+	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	if err != nil {
+		return false, err
+	}
+	return hasPending, nil
+}
+
+func (s *probeMemoryDeliveryStore) probeCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.probeCalls
 }
 
 type pushRecorder struct {
@@ -642,7 +714,7 @@ func TestDeliveryAckUnknownConflictAndFencedOwner(t *testing.T) {
 		c.user.DeliveryReceipt = &proof1
 		c.user.DeliveryValid = func() bool { return true }
 
-		require.NoError(t, uc.deliverPayment(c))
+		require.NoError(t, uc.deliverPayment(c, false))
 		require.NotNil(t, c.user.DeliveryPending)
 		require.Equal(t, o2, *c.user.DeliveryPending)
 		require.Equal(t, uint64(12000), c.user.Storage().Items[1].Amount())
@@ -662,7 +734,7 @@ func TestDeliveryAckUnknownConflictAndFencedOwner(t *testing.T) {
 		c.user.DeliveryReceipt = &proof1
 		c.user.DeliveryValid = func() bool { return true }
 
-		require.NoError(t, uc.deliverPayment(c))
+		require.NoError(t, uc.deliverPayment(c, false))
 		require.Nil(t, c.user.DeliveryPending)
 		require.Nil(t, c.user.Storage().Items[1])
 		require.Zero(t, c.immediate)
@@ -670,7 +742,7 @@ func TestDeliveryAckUnknownConflictAndFencedOwner(t *testing.T) {
 		require.Zero(t, nexts)
 
 		// Next turn succeeds and advances to o2.
-		require.NoError(t, uc.deliverPayment(c))
+		require.NoError(t, uc.deliverPayment(c, false))
 		require.NotNil(t, c.user.DeliveryPending)
 		require.Equal(t, o2, *c.user.DeliveryPending)
 		require.Equal(t, 1, c.immediate)
@@ -687,7 +759,7 @@ func TestDeliveryAckUnknownConflictAndFencedOwner(t *testing.T) {
 		c.user.DeliveryReceipt = &proof1
 		c.user.DeliveryValid = func() bool { return true }
 
-		require.NoError(t, uc.deliverPayment(c))
+		require.NoError(t, uc.deliverPayment(c, false))
 		require.Nil(t, c.user.DeliveryPending)
 		require.Equal(t, &proof1, c.user.DeliveryReceipt)
 		require.Zero(t, c.immediate)
@@ -703,7 +775,7 @@ func TestDeliveryAckUnknownConflictAndFencedOwner(t *testing.T) {
 		c := newDeliveryTestContext(t.Context(), 17)
 		c.user.DeliveryValid = func() bool { return false }
 
-		require.ErrorIs(t, uc.deliverPayment(c), ownership.ErrFenced)
+		require.ErrorIs(t, uc.deliverPayment(c, false), ownership.ErrFenced)
 		gets, acks, nexts := store.callCounts()
 		require.Zero(t, gets)
 		require.Zero(t, acks)
@@ -719,7 +791,7 @@ func TestDeliveryAckUnknownConflictAndFencedOwner(t *testing.T) {
 		c := newDeliveryTestContext(t.Context(), 23)
 		c.user.DeliveryValid = func() bool { return true }
 
-		require.NoError(t, uc.deliverPayment(c))
+		require.NoError(t, uc.deliverPayment(c, false))
 		require.Nil(t, c.user.DeliveryPending)
 		require.Nil(t, c.user.Storage().Items[1])
 		require.Zero(t, c.immediate)
@@ -740,7 +812,7 @@ func TestDeliveryComboPrecheckFullCapacityInvalidAndRecovery(t *testing.T) {
 		ucBad := &UserUseCase{log: slog.Default(), storageDo: storagedo.NewStorageDomain(slog.Default()), delivery: badStore}
 		cBad := newDeliveryTestContext(t.Context(), 17)
 		cBad.user.DeliveryValid = func() bool { return true }
-		require.NoError(t, ucBad.deliverPayment(cBad))
+		require.NoError(t, ucBad.deliverPayment(cBad, false))
 		require.Nil(t, cBad.user.DeliveryPending)
 		require.Nil(t, cBad.user.Storage().Items[1])
 		require.Zero(t, cBad.changed)
@@ -860,5 +932,369 @@ func TestDeliveryOrdinarySavePreservesReceiptAndRefusesDuplicateKey(t *testing.T
 
 		session.Close()
 		require.NoError(t, mgr.Stop(t.Context()))
+	})
+}
+
+func TestDeliveryConfirmedIdleProbeAndDelayedOrder(t *testing.T) {
+	t.Parallel()
+	ensureDeliveryGamedata(t)
+
+	synctest.Test(t, func(t *testing.T) {
+		scope, err := settlement.DeliveryScope("DEV", "local", "roma_player")
+		require.NoError(t, err)
+
+		o1 := testDeliveryOrder(scope, "tx-idle-1", 17, 1, 1, 99, map[int64]uint64{1: 1000})
+		o2 := testDeliveryOrder(scope, "tx-idle-2", 17, 2, 2, 999, map[int64]uint64{1: 12000})
+		store := newProbeMemoryDeliveryStore(scope, o1)
+
+		node := new(loginNode)
+		repo := newMemoryUserRepo(t, 17, nil)
+		users := domain.NewUserDomain(repo)
+		mgr, stop := core.NewManager(slog.Default(), node, users)
+		defer stop()
+		uc := ProvideUserUseCase(mgr, users, storagedo.NewStorageDomain(slog.Default()), slog.Default(), store)
+
+		ctx := xcontext.AppendToServerContext(t.Context(),
+			xcontext.CtxStatus, "1", xcontext.CtxUID, "17", xcontext.CtxOID, "17", xcontext.CtxSID, "5", xcontext.CtxClientIP, "192.0.2.1")
+		session, err := mgr.Connect(ctx, 17, new(pushRecorder))
+		require.NoError(t, err)
+
+		// Login immediately pulls o1 and CAS-saves; next tick confirms + acks o1 and caches deep copy.
+		require.NoError(t, session.Call(func(c life.Context, _ *ownership.Window) error {
+			_, err := uc.Login(c.(core.Context), &climsg.CSLogin{})
+			return err
+		}))
+		time.Sleep(time.Second)
+		synctest.Wait()
+		proof1, acked := store.isAcked("tx-idle-1")
+		require.True(t, acked)
+		require.Zero(t, store.probeCount())
+
+		// Verify deep copy isolation of DeliveryConfirmed in this activation.
+		require.NoError(t, session.Call(func(c life.Context, _ *ownership.Window) error {
+			u := c.(core.Context).User()
+			require.NotNil(t, u.DeliveryReceipt)
+			require.NotNil(t, u.DeliveryConfirmed)
+			require.Equal(t, *proof1, *u.DeliveryConfirmed)
+			require.NotSame(t, u.DeliveryReceipt, u.DeliveryConfirmed)
+			return nil
+		}))
+
+		// 5 consecutive idle ticks: exact 5 HasPending, 0 Get, 0 NextPending, 0 Ack, 0 Save.
+		baseGets, baseAcks, baseNexts := store.callCounts()
+		baseProbes := store.probeCount()
+		baseSaves := repo.saveCount()
+		for range 5 {
+			time.Sleep(time.Second)
+			synctest.Wait()
+		}
+		gets, acks, nexts := store.callCounts()
+		require.Equal(t, baseProbes+5, store.probeCount())
+		require.Equal(t, baseGets, gets)
+		require.Equal(t, baseAcks, acks)
+		require.Equal(t, baseNexts, nexts)
+		require.Equal(t, baseSaves, repo.saveCount())
+
+		// Ordinary gameplay save preserves DeliveryConfirmed; subsequent idle tick still probes only.
+		require.NoError(t, session.Call(func(c life.Context, _ *ownership.Window) error {
+			_, err := uc.UpdateName(c.(core.Context), &climsg.CSUpdateName{Name: "IdleUser"})
+			if err != nil {
+				return err
+			}
+			c.ChangedImmediately()
+			return nil
+		}))
+		time.Sleep(time.Second)
+		synctest.Wait()
+		gets, acks, nexts = store.callCounts()
+		require.Equal(t, baseProbes+6, store.probeCount())
+		require.Equal(t, baseGets, gets)
+		require.Equal(t, baseAcks, acks)
+		require.Equal(t, baseNexts, nexts)
+
+		// Enqueue delayed order o2: next tick probes true, re-verifies Get, pulls NextPending, grants & CAS-saves (clearing DeliveryConfirmed).
+		store.mu.Lock()
+		store.rows = append(store.rows, &memoryDeliveryRow{order: o2})
+		store.mu.Unlock()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		gets, acks, nexts = store.callCounts()
+		require.Equal(t, baseProbes+7, store.probeCount())
+		require.Equal(t, baseGets+1, gets)
+		require.Equal(t, baseAcks, acks)
+		require.Equal(t, baseNexts+1, nexts)
+		_, acked2 := store.isAcked("tx-idle-2")
+		require.False(t, acked2)
+		require.NoError(t, session.Call(func(c life.Context, _ *ownership.Window) error {
+			u := c.(core.Context).User()
+			require.Nil(t, u.DeliveryConfirmed)
+			require.Equal(t, uint64(13000), u.Storage().Items[1].Amount())
+			return nil
+		}))
+
+		// Next tick confirms + acks o2 directly (no probe on unconfirmed receipt), then 5 idle ticks again yield 5 probes and 0 Get/NextPending/Ack.
+		time.Sleep(time.Second)
+		synctest.Wait()
+		_, acked2 = store.isAcked("tx-idle-2")
+		require.True(t, acked2)
+		require.Equal(t, baseProbes+7, store.probeCount())
+
+		baseGets, baseAcks, baseNexts = store.callCounts()
+		baseProbes = store.probeCount()
+		for range 5 {
+			time.Sleep(time.Second)
+			synctest.Wait()
+		}
+		gets, acks, nexts = store.callCounts()
+		require.Equal(t, baseProbes+5, store.probeCount())
+		require.Equal(t, baseGets, gets)
+		require.Equal(t, baseAcks, acks)
+		require.Equal(t, baseNexts, nexts)
+
+		session.Close()
+		require.NoError(t, mgr.Stop(t.Context()))
+
+		// Reload / takeover clears DeliveryConfirmed: Login re-checks Get + NextPending directly, then idle ticks use HasPending.
+		repo.switchOwner(2, "boot-2", "act-2")
+		mgr2, stop2 := core.NewManager(slog.Default(), node, users)
+		defer stop2()
+		uc2 := ProvideUserUseCase(mgr2, users, storagedo.NewStorageDomain(slog.Default()), slog.Default(), store)
+		session2, err := mgr2.Connect(ctx, 17, new(pushRecorder))
+		require.NoError(t, err)
+
+		baseGets, baseAcks, baseNexts = store.callCounts()
+		baseProbes = store.probeCount()
+		require.NoError(t, session2.Call(func(c life.Context, _ *ownership.Window) error {
+			u := c.(core.Context).User()
+			require.Nil(t, u.DeliveryConfirmed)
+			_, err := uc2.Login(c.(core.Context), &climsg.CSLogin{})
+			return err
+		}))
+		gets, acks, nexts = store.callCounts()
+		require.Equal(t, baseProbes, store.probeCount())
+		require.Equal(t, baseGets+1, gets)
+		require.Equal(t, baseAcks, acks)
+		require.Equal(t, baseNexts+1, nexts)
+
+		for range 5 {
+			time.Sleep(time.Second)
+			synctest.Wait()
+		}
+		gets, acks, nexts = store.callCounts()
+		require.Equal(t, baseProbes+5, store.probeCount())
+		require.Equal(t, baseGets+1, gets)
+		require.Equal(t, baseAcks, acks)
+		require.Equal(t, baseNexts+1, nexts)
+
+		session2.Close()
+		require.NoError(t, mgr2.Stop(t.Context()))
+	})
+}
+
+func TestDeliveryProbeConflictPoisonFencingAndFallback(t *testing.T) {
+	t.Parallel()
+	ensureDeliveryGamedata(t)
+
+	scope, err := settlement.DeliveryScope("DEV", "local", "roma_player")
+	require.NoError(t, err)
+	o1 := testDeliveryOrder(scope, "tx-probe-1", 17, 1, 1, 99, map[int64]uint64{1: 1000})
+	o2 := testDeliveryOrder(scope, "tx-probe-2", 17, 2, 2, 999, map[int64]uint64{1: 12000})
+	proof1 := settlement.DeliveryProof{Order: o1, Version: 2, Epoch: 1, BootID: "b1", ActivationID: "a1"}
+
+	t.Run("new order triggers Get recheck and blocks on proof conflict", func(t *testing.T) {
+		t.Parallel()
+		store := newProbeMemoryDeliveryStore(scope, o1)
+		require.NoError(t, store.Ack(t.Context(), proof1))
+		uc := &UserUseCase{log: slog.Default(), storageDo: storagedo.NewStorageDomain(slog.Default()), delivery: store}
+		c := newDeliveryTestContext(t.Context(), 17)
+		c.user.DeliveryReceipt = cloneDeliveryProofPtr(&proof1)
+		c.user.DeliveryConfirmed = cloneDeliveryProofPtr(&proof1)
+		c.user.DeliveryValid = func() bool { return true }
+
+		// Idle tick only probes.
+		require.NoError(t, uc.deliverTick(c))
+		require.Equal(t, 1, store.probeCount())
+		gets, acks, nexts := store.callCounts()
+		require.Zero(t, gets)
+		require.Equal(t, 1, acks) // initial setup Ack
+		require.Zero(t, nexts)
+
+		// Inject conflicting proof + new pending order o2: same turn re-runs Get, detects conflict, clears cache, blocks NextPending.
+		bad := proof1
+		bad.ActivationID = "tampered-act"
+		store.conflictProof = &bad
+		store.rows = append(store.rows, &memoryDeliveryRow{order: o2})
+		require.NoError(t, uc.deliverTick(c))
+		require.Equal(t, 2, store.probeCount())
+		gets, _, nexts = store.callCounts()
+		require.Equal(t, 1, gets)
+		require.Zero(t, nexts)
+		require.Nil(t, c.user.DeliveryConfirmed)
+		require.Nil(t, c.user.DeliveryPending)
+		require.Zero(t, c.immediate)
+	})
+
+	t.Run("store without PendingProbe preserves original confirm and fetch", func(t *testing.T) {
+		t.Parallel()
+		store := newMemoryDeliveryStore(scope, o1)
+		require.NoError(t, store.Ack(t.Context(), proof1))
+		uc := &UserUseCase{log: slog.Default(), storageDo: storagedo.NewStorageDomain(slog.Default()), delivery: store}
+		c := newDeliveryTestContext(t.Context(), 17)
+		c.user.DeliveryReceipt = cloneDeliveryProofPtr(&proof1)
+		c.user.DeliveryConfirmed = cloneDeliveryProofPtr(&proof1)
+		c.user.DeliveryValid = func() bool { return true }
+
+		require.NoError(t, uc.deliverTick(c))
+		gets, _, nexts := store.callCounts()
+		require.Equal(t, 1, gets)
+		require.Equal(t, 1, nexts)
+	})
+
+	t.Run("probe error skips Get and NextPending and recovers next tick", func(t *testing.T) {
+		t.Parallel()
+		store := newProbeMemoryDeliveryStore(scope, o1, o2)
+		require.NoError(t, store.Ack(t.Context(), proof1))
+		store.probeErr = errors.New("pg transient")
+		uc := &UserUseCase{log: slog.Default(), storageDo: storagedo.NewStorageDomain(slog.Default()), delivery: store}
+		c := newDeliveryTestContext(t.Context(), 17)
+		c.user.DeliveryReceipt = cloneDeliveryProofPtr(&proof1)
+		c.user.DeliveryConfirmed = cloneDeliveryProofPtr(&proof1)
+		c.user.DeliveryValid = func() bool { return true }
+
+		require.NoError(t, uc.deliverTick(c))
+		require.Equal(t, 1, store.probeCount())
+		gets, _, nexts := store.callCounts()
+		require.Zero(t, gets)
+		require.Zero(t, nexts)
+		require.NotNil(t, c.user.DeliveryConfirmed)
+
+		// Next tick recovers cleanly once probe succeeds.
+		store.probeErr = nil
+		require.NoError(t, uc.deliverTick(c))
+		require.Equal(t, 2, store.probeCount())
+		gets, _, nexts = store.callCounts()
+		require.Equal(t, 1, gets)
+		require.Equal(t, 1, nexts)
+		require.NotNil(t, c.user.DeliveryPending)
+		require.Equal(t, o2, *c.user.DeliveryPending)
+	})
+
+	t.Run("fenced owner stops before HasPending and before recheck Get", func(t *testing.T) {
+		t.Parallel()
+		store := newProbeMemoryDeliveryStore(scope, o1, o2)
+		require.NoError(t, store.Ack(t.Context(), proof1))
+		uc := &UserUseCase{log: slog.Default(), storageDo: storagedo.NewStorageDomain(slog.Default()), delivery: store}
+		c := newDeliveryTestContext(t.Context(), 17)
+		c.user.DeliveryReceipt = cloneDeliveryProofPtr(&proof1)
+		c.user.DeliveryConfirmed = cloneDeliveryProofPtr(&proof1)
+		c.user.DeliveryValid = func() bool { return false }
+
+		require.ErrorIs(t, uc.deliverTick(c), ownership.ErrFenced)
+		require.Zero(t, store.probeCount())
+		gets, _, nexts := store.callCounts()
+		require.Zero(t, gets)
+		require.Zero(t, nexts)
+
+		// Owner loses ownership during HasPending before recheck Get runs.
+		valid := true
+		c.user.DeliveryValid = func() bool { return valid }
+		store.onProbe = func() { valid = false }
+		require.ErrorIs(t, uc.deliverTick(c), ownership.ErrFenced)
+		require.Equal(t, 1, store.probeCount())
+		gets, _, nexts = store.callCounts()
+		require.Zero(t, gets)
+		require.Zero(t, nexts)
+
+		// Owner loses ownership during recheck Get before NextPending runs.
+		valid = true
+		store.onProbe = nil
+		store.onGet = func() { valid = false }
+		require.ErrorIs(t, uc.deliverTick(c), ownership.ErrFenced)
+		require.Equal(t, 2, store.probeCount())
+		gets, _, nexts = store.callCounts()
+		require.Equal(t, 1, gets)
+		require.Zero(t, nexts)
+	})
+
+	t.Run("canceled ctx skips RPCs and mid-probe cancel stops before Get", func(t *testing.T) {
+		t.Parallel()
+		store := newProbeMemoryDeliveryStore(scope, o1, o2)
+		require.NoError(t, store.Ack(t.Context(), proof1))
+		uc := &UserUseCase{log: slog.Default(), storageDo: storagedo.NewStorageDomain(slog.Default()), delivery: store}
+
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		c := newDeliveryTestContext(canceledCtx, 17)
+		c.user.DeliveryReceipt = cloneDeliveryProofPtr(&proof1)
+		c.user.DeliveryConfirmed = cloneDeliveryProofPtr(&proof1)
+		c.user.DeliveryValid = func() bool { return true }
+
+		require.NoError(t, uc.deliverTick(c))
+		require.Zero(t, store.probeCount())
+		gets, _, nexts := store.callCounts()
+		require.Zero(t, gets)
+		require.Zero(t, nexts)
+		require.Equal(t, &proof1, c.user.DeliveryConfirmed)
+
+		// Fencing still takes precedence over a canceled ctx.
+		c.user.DeliveryValid = func() bool { return false }
+		require.ErrorIs(t, uc.deliverTick(c), ownership.ErrFenced)
+
+		// Mid-probe ctx cancellation prevents recheck Get / NextPending.
+		liveCtx, liveCancel := context.WithCancel(t.Context())
+		c2 := newDeliveryTestContext(liveCtx, 17)
+		c2.user.DeliveryReceipt = cloneDeliveryProofPtr(&proof1)
+		c2.user.DeliveryConfirmed = cloneDeliveryProofPtr(&proof1)
+		c2.user.DeliveryValid = func() bool { return true }
+		store.onProbe = liveCancel
+		require.NoError(t, uc.deliverTick(c2))
+		require.Equal(t, 1, store.probeCount())
+		gets, _, nexts = store.callCounts()
+		require.Zero(t, gets)
+		require.Zero(t, nexts)
+	})
+
+	t.Run("poison order after confirmed idle stays blocked with zero mutation", func(t *testing.T) {
+		t.Parallel()
+		poison := testDeliveryOrder(scope, "tx-poison-2", 17, 2, 2, 999, map[int64]uint64{1: 1000, 99999: 1})
+		store := newProbeMemoryDeliveryStore(scope, o1, poison)
+		require.NoError(t, store.Ack(t.Context(), proof1))
+		uc := &UserUseCase{log: slog.Default(), storageDo: storagedo.NewStorageDomain(slog.Default()), delivery: store}
+		c := newDeliveryTestContext(t.Context(), 17)
+		c.user.DeliveryReceipt = cloneDeliveryProofPtr(&proof1)
+		c.user.DeliveryConfirmed = cloneDeliveryProofPtr(&proof1)
+		c.user.DeliveryValid = func() bool { return true }
+
+		require.NoError(t, uc.deliverTick(c))
+		require.Equal(t, 1, store.probeCount())
+		gets, _, nexts := store.callCounts()
+		require.Equal(t, 1, gets)
+		require.Equal(t, 1, nexts)
+		require.Nil(t, c.user.DeliveryPending)
+		require.Nil(t, c.user.Storage().Items[1])
+		require.Zero(t, c.immediate)
+	})
+
+	t.Run("uncommitted unknown Ack does not cache confirmed receipt", func(t *testing.T) {
+		t.Parallel()
+		store := newProbeMemoryDeliveryStore(scope, o1, o2)
+		store.ackErr = errors.New("pg ack unknown")
+		uc := &UserUseCase{log: slog.Default(), storageDo: storagedo.NewStorageDomain(slog.Default()), delivery: store}
+		c := newDeliveryTestContext(t.Context(), 17)
+		c.user.DeliveryReceipt = cloneDeliveryProofPtr(&proof1)
+		c.user.DeliveryValid = func() bool { return true }
+
+		require.NoError(t, uc.deliverTick(c))
+		require.Nil(t, c.user.DeliveryConfirmed)
+		require.Zero(t, store.probeCount())
+		_, _, nexts := store.callCounts()
+		require.Zero(t, nexts)
+
+		// Next tick directly confirms + acks o1 (no HasPending) and advances to o2 in same turn.
+		require.NoError(t, uc.deliverTick(c))
+		require.Zero(t, store.probeCount())
+		require.Equal(t, &proof1, c.user.DeliveryConfirmed)
+		require.NotNil(t, c.user.DeliveryPending)
+		require.Equal(t, o2, *c.user.DeliveryPending)
 	})
 }

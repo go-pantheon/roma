@@ -147,7 +147,7 @@ func (uc *UserUseCase) Login(ctx core.Context, cs *climsg.CSLogin) (*climsg.SCLo
 		ServerTime: now.Unix(),
 		Newborn:    user.GetAndResetNewborn(),
 	}
-	if err := uc.deliverPayment(ctx); err != nil {
+	if err := uc.deliverPayment(ctx, false); err != nil {
 		return nil, err
 	}
 	return sc, nil

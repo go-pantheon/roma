@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/go-pantheon/fabrica-kit/profile"
+	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/settlement"
 	"github.com/stretchr/testify/require"
 )
@@ -32,7 +33,7 @@ func TestDeliveryCLI(t *testing.T) {
 	bin := filepath.Join(dir, "roma-player")
 	require.NoError(t, os.Link(exe, bin))
 
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
 	defer cancel()
 
 	invoke := func(args string) (string, string, error) {
@@ -62,8 +63,10 @@ func TestDeliveryCLI(t *testing.T) {
 	require.NotContains(t, stdout, "\r")
 	require.True(t, strings.HasSuffix(stdout, "\n"))
 	lines := strings.Split(strings.TrimSuffix(stdout, "\n"), "\n")
+	require.GreaterOrEqual(t, len(lines), 2)
 	require.Equal(t, 1, countLines(lines, "DELIVERY_DIAG_OK"))
 	require.Equal(t, 1, countLines(lines, "DELIVERY_OK"))
+	require.Equal(t, "DELIVERY_DIAG_OK", lines[len(lines)-2])
 	require.Equal(t, "DELIVERY_OK", lines[len(lines)-1])
 
 	// Reject extra or mixed arguments with empty stdout and sanitized stderr.
@@ -108,6 +111,12 @@ func TestDeliveryDemoScenarios(t *testing.T) {
 		require.NoError(t, deliveryLoginAndOnline(t.Context(), scope, &out))
 		require.Contains(t, out.String(), "登录延迟可见")
 	})
+	t.Run("idle_probe_arrival_and_conflict", func(t *testing.T) {
+		t.Parallel()
+		var out bytes.Buffer
+		require.NoError(t, deliveryIdleProbeArrivalAndConflict(t.Context(), scope, &out))
+		require.Contains(t, out.String(), "空闲周期轻量探测")
+	})
 	t.Run("full_inventory_retention_and_recovery", func(t *testing.T) {
 		t.Parallel()
 		var out bytes.Buffer
@@ -147,7 +156,26 @@ func TestMemoryDeliveryStoreSemantics(t *testing.T) {
 	store := newMemoryDeliveryStore(scope)
 	order := store.enqueue("tx-sem-1", demoUID, deliveryProductGift, deliveryPriceGift, map[int64]uint64{deliveryPrimaryItemID: 10})
 
-	// Pending order returns (nil, nil) from Get and is returned by NextPending.
+	// Pending order returns (nil, nil) from Get, true from HasPending, and is returned by NextPending.
+	hasPending, err := store.HasPending(t.Context(), demoUID)
+	require.NoError(t, err)
+	require.True(t, hasPending)
+
+	hasOther, err := store.HasPending(t.Context(), demoUID+1)
+	require.NoError(t, err)
+	require.False(t, hasOther)
+
+	_, err = store.HasPending(t.Context(), 0)
+	require.ErrorIs(t, err, settlement.ErrInvalid)
+
+	store.setNextProbeErr(ownership.ErrUnknown)
+	_, err = store.HasPending(t.Context(), demoUID)
+	require.ErrorIs(t, err, ownership.ErrUnknown)
+	// One-shot probe error clears automatically on the next call.
+	hasPending, err = store.HasPending(t.Context(), demoUID)
+	require.NoError(t, err)
+	require.True(t, hasPending)
+
 	proof, err := store.Get(t.Context(), order)
 	require.NoError(t, err)
 	require.Nil(t, proof)
@@ -177,7 +205,11 @@ func TestMemoryDeliveryStoreSemantics(t *testing.T) {
 	conflictProof.ActivationID = "act-b"
 	require.ErrorIs(t, store.Ack(t.Context(), conflictProof), settlement.ErrConflict)
 
-	// After ack, NextPending returns nil and Get returns exact proof.
+	// After ack, HasPending returns false, NextPending returns nil and Get returns exact proof.
+	hasPending, err = store.HasPending(t.Context(), demoUID)
+	require.NoError(t, err)
+	require.False(t, hasPending)
+
 	next, err = store.NextPending(t.Context(), demoUID)
 	require.NoError(t, err)
 	require.Nil(t, next)

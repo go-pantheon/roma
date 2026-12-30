@@ -65,7 +65,7 @@ func (uc *UserUseCase) SetDeliveryStore(s settlement.DeliveryStore) {
 }
 
 func (uc *UserUseCase) deliverTick(ctx core.Context) error {
-	return uc.deliverPayment(ctx)
+	return uc.deliverPayment(ctx, true)
 }
 
 func deliveryOwnerValid(user *userobj.User) bool {
@@ -88,6 +88,21 @@ func cloneDeliveryVal(d settlement.Delivery) settlement.Delivery {
 func cloneDeliveryProof(p settlement.DeliveryProof) settlement.DeliveryProof {
 	p.Order = cloneDeliveryVal(p.Order)
 	return p
+}
+
+func cloneDeliveryProofPtr(p *settlement.DeliveryProof) *settlement.DeliveryProof {
+	if p == nil {
+		return nil
+	}
+	cp := cloneDeliveryProof(*p)
+	return &cp
+}
+
+func hasConfirmedReceipt(user *userobj.User) bool {
+	return user != nil &&
+		user.DeliveryReceipt != nil &&
+		user.DeliveryConfirmed != nil &&
+		reflect.DeepEqual(*user.DeliveryConfirmed, *user.DeliveryReceipt)
 }
 
 func sameDeliveryKey(a, b settlement.Delivery) bool {
@@ -123,14 +138,24 @@ func (uc *UserUseCase) nextPendingDelivery(ctx context.Context, uid int64) (*set
 	return uc.delivery.NextPending(rpcCtx, uid)
 }
 
+func (uc *UserUseCase) hasPendingDelivery(ctx context.Context, probe settlement.PendingProbe, uid int64) (bool, error) {
+	rpcCtx, cancel := context.WithTimeout(ctx, deliveryRPCTimeout)
+	defer cancel()
+	return probe.HasPending(rpcCtx, uid)
+}
+
 // deliverPayment executes at most one delivery step for the current player
 // inside the single-key worker loop:
 //  1. Verify any durable DeliveryReceipt is confirmed acked in PG (acking with
 //     that immutable proof if still pending; re-reading PG on unknown ack).
+//     On online ticks after an in-activation receipt is already confirmed, when
+//     the store provides PendingProbe, run a single lightweight HasPending probe
+//     first; only if a pending row exists does the same turn re-run Get against
+//     the stored receipt before fetching the next order.
 //  2. Fetch at most one pending order for user.ID, precheck all items, silently
 //     apply atomically, record DeliveryPending, and mark ChangedImmediately so
 //     the worker's existing checkpoint commits inventory and proof together.
-func (uc *UserUseCase) deliverPayment(ctx core.Context) error {
+func (uc *UserUseCase) deliverPayment(ctx core.Context, fromTick bool) error {
 	if uc == nil || uc.delivery == nil {
 		return nil
 	}
@@ -141,25 +166,24 @@ func (uc *UserUseCase) deliverPayment(ctx core.Context) error {
 	if !deliveryOwnerValid(user) {
 		return ownership.ErrFenced
 	}
+	if ctx.Err() != nil {
+		return nil
+	}
 	// Never overwrite an in-memory delivery awaiting its CAS checkpoint.
 	if user.DeliveryPending != nil {
 		return nil
 	}
 
-	var lastOrder *settlement.Delivery
-	if user.DeliveryReceipt != nil {
-		confirmed, err := uc.confirmReceipt(ctx, user)
-		if err != nil {
-			return err
-		}
-		if !confirmed {
-			return nil
-		}
-		lastOrder = &user.DeliveryReceipt.Order
+	lastOrder, proceed, err := uc.prepareDeliveryReceipt(ctx, user, fromTick)
+	if err != nil || !proceed {
+		return err
 	}
 
 	if !deliveryOwnerValid(user) {
 		return ownership.ErrFenced
+	}
+	if ctx.Err() != nil {
+		return nil
 	}
 	order, err := uc.nextPendingDelivery(ctx, user.ID)
 	if err != nil {
@@ -188,6 +212,48 @@ func (uc *UserUseCase) deliverPayment(ctx core.Context) error {
 	user.DeliveryPending = cloneDelivery(order)
 	ctx.ChangedImmediately(storageobj.ModuleKey)
 	return nil
+}
+
+func (uc *UserUseCase) prepareDeliveryReceipt(
+	ctx core.Context,
+	user *userobj.User,
+	fromTick bool,
+) (*settlement.Delivery, bool, error) {
+	if user.DeliveryReceipt == nil {
+		return nil, true, nil
+	}
+	if fromTick && hasConfirmedReceipt(user) {
+		if probe, ok := uc.delivery.(settlement.PendingProbe); ok {
+			if !deliveryOwnerValid(user) {
+				return nil, false, ownership.ErrFenced
+			}
+			hasPending, err := uc.hasPendingDelivery(ctx, probe, user.ID)
+			if err != nil {
+				uc.warnDelivery("payment delivery probe failed", err)
+				return nil, false, nil
+			}
+			if !hasPending {
+				return nil, false, nil
+			}
+			if !deliveryOwnerValid(user) {
+				return nil, false, ownership.ErrFenced
+			}
+			if ctx.Err() != nil {
+				return nil, false, nil
+			}
+		}
+	}
+
+	confirmed, err := uc.confirmReceipt(ctx, user)
+	if err != nil {
+		return nil, false, err
+	}
+	if !confirmed {
+		user.DeliveryConfirmed = nil
+		return nil, false, nil
+	}
+	user.DeliveryConfirmed = cloneDeliveryProofPtr(user.DeliveryReceipt)
+	return &user.DeliveryReceipt.Order, true, nil
 }
 
 func (uc *UserUseCase) confirmReceipt(ctx core.Context, user *userobj.User) (bool, error) {

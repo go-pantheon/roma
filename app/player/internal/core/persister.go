@@ -109,6 +109,7 @@ func (s *UserPersister) restore(raw bson.Raw, allowCreate bool) (bool, error) {
 	s.user.DevAdminInitialized = initialized
 	s.deliveryReceipt = cloneDeliveryProof(receipt)
 	s.user.DeliveryReceipt = cloneDeliveryProof(receipt)
+	s.user.DeliveryConfirmed = nil
 	s.user.DeliveryPending = nil
 	s.user.SetNewborn(born)
 	return born, nil
@@ -231,6 +232,7 @@ func (s *UserPersister) Save(ctx context.Context) error {
 	if candidate != nil {
 		s.deliveryReceipt = cloneDeliveryProof(candidate)
 		s.user.DeliveryReceipt = cloneDeliveryProof(candidate)
+		s.user.DeliveryConfirmed = nil
 		s.user.DeliveryPending = nil
 	}
 	return nil

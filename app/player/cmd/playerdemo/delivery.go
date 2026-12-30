@@ -34,7 +34,7 @@ import (
 )
 
 const (
-	deliveryDemoBudget      = 45 * time.Second
+	deliveryDemoBudget      = 60 * time.Second
 	deliveryWaitBudget      = 10 * time.Second
 	deliveryReceiptBSONKey  = "payment_delivery_receipt"
 	deliveryDemoStoreName   = "apple"
@@ -74,21 +74,32 @@ type deliveryRecord struct {
 	proof *settlement.DeliveryProof
 }
 
+type deliveryStoreCounts struct {
+	probe int
+	next  int
+	get   int
+	ack   int
+}
+
 // memoryDeliveryStore simulates only the external settlement delivery queue.
 // All grant, precheck, persistence and reconciliation logic runs in production Player code.
 type memoryDeliveryStore struct {
 	scope string
 
-	mu        sync.Mutex
-	changed   chan struct{}
-	nextSeq   int64
-	records   []*deliveryRecord
-	index     map[deliveryKey]*deliveryRecord
-	nextCalls int
-	getCalls  int
-	ackCalls  int
-	ackFault  ackFaultMode
+	mu         sync.Mutex
+	changed    chan struct{}
+	nextSeq    int64
+	records    []*deliveryRecord
+	index      map[deliveryKey]*deliveryRecord
+	probeCalls int
+	nextCalls  int
+	getCalls   int
+	ackCalls   int
+	probeErr   error
+	ackFault   ackFaultMode
 }
+
+var _ settlement.PendingProbe = (*memoryDeliveryStore)(nil)
 
 func newMemoryDeliveryStore(scope string) *memoryDeliveryStore {
 	return &memoryDeliveryStore{
@@ -134,6 +145,12 @@ func (s *memoryDeliveryStore) setNextAckFault(mode ackFaultMode) {
 	s.mu.Unlock()
 }
 
+func (s *memoryDeliveryStore) setNextProbeErr(err error) {
+	s.mu.Lock()
+	s.probeErr = err
+	s.mu.Unlock()
+}
+
 func (s *memoryDeliveryStore) seedConflictingProof(order settlement.Delivery, proof settlement.DeliveryProof) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -142,6 +159,30 @@ func (s *memoryDeliveryStore) seedConflictingProof(order settlement.Delivery, pr
 		rec.proof = cloneDeliveryProof(&proof)
 		s.notifyLocked()
 	}
+}
+
+func (s *memoryDeliveryStore) HasPending(ctx context.Context, uid int64) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if uid <= 0 {
+		return false, settlement.ErrInvalid
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.probeCalls++
+	defer s.notifyLocked()
+	if s.probeErr != nil {
+		err := s.probeErr
+		s.probeErr = nil
+		return false, err
+	}
+	for _, rec := range s.records {
+		if !rec.acked && rec.order.Scope == s.scope && rec.order.UID == uid {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (s *memoryDeliveryStore) NextPending(ctx context.Context, uid int64) (*settlement.Delivery, error) {
@@ -252,10 +293,15 @@ func (s *memoryDeliveryStore) ackedProof(order settlement.Delivery) *settlement.
 	return cloneDeliveryProof(rec.proof)
 }
 
-func (s *memoryDeliveryStore) counts() (nextCalls, getCalls, ackCalls int) {
+func (s *memoryDeliveryStore) counts() deliveryStoreCounts {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.nextCalls, s.getCalls, s.ackCalls
+	return deliveryStoreCounts{
+		probe: s.probeCalls,
+		next:  s.nextCalls,
+		get:   s.getCalls,
+		ack:   s.ackCalls,
+	}
 }
 
 func (s *memoryDeliveryStore) wait(ctx context.Context, pred func() bool) error {
@@ -441,6 +487,9 @@ func runDeliveryDemo(ctx context.Context, out io.Writer) error {
 	if err := deliveryLoginAndOnline(demoCtx, scope, out); err != nil {
 		return err
 	}
+	if err := deliveryIdleProbeArrivalAndConflict(demoCtx, scope, out); err != nil {
+		return err
+	}
 	if err := deliveryFullInventoryRetention(demoCtx, scope, out); err != nil {
 		return err
 	}
@@ -499,8 +548,7 @@ func deliveryLoginAndOnline(ctx context.Context, scope string, out io.Writer) er
 	pushes := new(deliveryPushTrace)
 	var ackCountAtSave atomic.Int64
 	repo.setOnSave(func() {
-		_, _, acks := store.counts()
-		ackCountAtSave.Store(int64(acks))
+		ackCountAtSave.Store(int64(store.counts().ack))
 	})
 
 	s, err := rt.mgr.Connect(demoGateContext(ctx, "delivery-login"), demoUID, core.NewResponser(pushes.receive))
@@ -594,7 +642,7 @@ func verifyLoginDeliveryStep(
 		var loginErr error
 		loginReply, loginErr = rt.users.Login(c.(core.Context), &msg.CSLogin{})
 		savesInsideLogin = rt.repo.Snapshot().saves
-		_, _, acksInsideLogin = store.counts()
+		acksInsideLogin = store.counts().ack
 		return loginErr
 	}); err != nil {
 		return nil, err
@@ -710,6 +758,7 @@ func verifyDeliveryReload(ctx context.Context, rt *deliveryRuntime, store *memor
 		return err
 	}
 	defer s.Close()
+	beforeLogin := store.counts()
 	reply, err := callLogin(s, rt.users)
 	if err != nil {
 		return err
@@ -719,17 +768,30 @@ func verifyDeliveryReload(ctx context.Context, rt *deliveryRuntime, store *memor
 		reply.GetUser().GetBasic().GetName() != deliveryUpdatedNickname {
 		return errors.New("重载后余额或昵称不符")
 	}
-	beforeNext, _, _ := store.counts()
-	if err := store.wait(ctx, func() bool {
-		next, _, _ := store.counts()
-		return next >= beforeNext+1
+	var afterLogin deliveryStoreCounts
+	if err := s.Call(func(life.Context, *ownership.Window) error {
+		afterLogin = store.counts()
+		return nil
 	}); err != nil {
 		return err
 	}
-	if rt.repo.Snapshot().saves != prevSaves {
-		return errors.New("无新单重载在周期检查中出现了立即落盘")
+	if afterLogin.get < beforeLogin.get+1 || afterLogin.next < beforeLogin.next+1 || afterLogin.ack != beforeLogin.ack {
+		return fmt.Errorf("重载登录未执行正式回执确认与首轮查单: before=%+v after=%+v", beforeLogin, afterLogin)
+	}
+	if err := store.wait(ctx, func() bool {
+		return store.counts().probe >= afterLogin.probe+2
+	}); err != nil {
+		return err
 	}
 	return s.Call(func(c life.Context, _ *ownership.Window) error {
+		afterIdle := store.counts()
+		if afterIdle.probe < afterLogin.probe+2 || afterIdle.get != afterLogin.get ||
+			afterIdle.next != afterLogin.next || afterIdle.ack != afterLogin.ack {
+			return fmt.Errorf("重载后空闲周期仍触发重复重查询: start=%+v end=%+v", afterLogin, afterIdle)
+		}
+		if rt.repo.Snapshot().saves != prevSaves {
+			return errors.New("无新单重载在周期检查中出现了立即落盘")
+		}
 		u := c.(core.Context).User()
 		got := u.Storage().EncodeClient().Items[deliveryPrimaryItemID]
 		if got != wantTotal {
@@ -740,6 +802,211 @@ func verifyDeliveryReload(ctx context.Context, rt *deliveryRuntime, store *memor
 		}
 		return nil
 	})
+}
+
+func deliveryIdleProbeArrivalAndConflict(ctx context.Context, scope string, out io.Writer) error {
+	node := newLocalNode(rand.Text())
+	repo := newDeliveryUserRepo(node)
+	store := newMemoryDeliveryStore(scope)
+	rt := newDeliveryRuntime(repo, store, nil)
+
+	s, err := rt.mgr.Connect(demoGateContext(ctx, "delivery-idle-probe"), demoUID, core.NewResponser(discardSend))
+	if err != nil {
+		return finishPlayer(ctx, rt.mgr, err)
+	}
+	runErr := func() error {
+		order2, proof2, afterArrival, err := verifyIdleProbeAndArrival(ctx, rt, s, store)
+		if err != nil {
+			return err
+		}
+		return verifyIdleProbeConflictBlocksAdvance(ctx, rt, s, store, order2, proof2, afterArrival)
+	}()
+	s.Close()
+	if err := finishPlayer(ctx, rt.mgr, runErr); err != nil {
+		return err
+	}
+	if err := checkRelease(node, repoSnapshot{}, repo.Snapshot()); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(out, "空闲周期轻量探测、新单到账复核与冲突阻断核对通过。")
+	return err
+}
+
+func verifyIdleProbeAndArrival(
+	ctx context.Context,
+	rt *deliveryRuntime,
+	s *life.Session,
+	store *memoryDeliveryStore,
+) (settlement.Delivery, *settlement.DeliveryProof, deliveryStoreCounts, error) {
+	order1 := store.enqueue("tx-probe-1", demoUID, deliveryProductGift, deliveryPriceGift, map[int64]uint64{deliveryPrimaryItemID: 100})
+	if _, err := callLogin(s, rt.users); err != nil {
+		return settlement.Delivery{}, nil, deliveryStoreCounts{}, err
+	}
+	if err := store.wait(ctx, func() bool { return store.isAcked(order1) }); err != nil {
+		return settlement.Delivery{}, nil, deliveryStoreCounts{}, fmt.Errorf("等待首单确认超时: %w", err)
+	}
+
+	// Synchronize on the single-key worker goroutine so the Ack tick's post-confirm
+	// NextPending has finished before measuring 5 idle probe ticks.
+	var (
+		idleStart   deliveryStoreCounts
+		savesAtIdle int
+	)
+	if err := s.Call(func(life.Context, *ownership.Window) error {
+		idleStart = store.counts()
+		savesAtIdle = rt.repo.Snapshot().saves
+		return nil
+	}); err != nil {
+		return settlement.Delivery{}, nil, deliveryStoreCounts{}, err
+	}
+
+	if err := store.wait(ctx, func() bool {
+		return store.counts().probe >= idleStart.probe+5
+	}); err != nil {
+		return settlement.Delivery{}, nil, deliveryStoreCounts{}, fmt.Errorf("等待空闲周期 5 次轻探测超时: %w", err)
+	}
+
+	// Synchronize on the worker after the 5th idle probe tick finishes, then inject a
+	// transient probe error and verify recovery without redundant re-queries or session drop.
+	var (
+		idleEnd    deliveryStoreCounts
+		savesAtEnd int
+	)
+	if err := s.Call(func(life.Context, *ownership.Window) error {
+		idleEnd = store.counts()
+		savesAtEnd = rt.repo.Snapshot().saves
+		store.setNextProbeErr(ownership.ErrUnknown)
+		return nil
+	}); err != nil {
+		return settlement.Delivery{}, nil, deliveryStoreCounts{}, err
+	}
+	if idleEnd.probe < idleStart.probe+5 || idleEnd.get != idleStart.get ||
+		idleEnd.next != idleStart.next || idleEnd.ack != idleStart.ack {
+		return settlement.Delivery{}, nil, deliveryStoreCounts{}, fmt.Errorf("空闲期 5 次轻探测出现重复重查询: start=%+v end=%+v", idleStart, idleEnd)
+	}
+	if savesAtEnd != savesAtIdle {
+		return settlement.Delivery{}, nil, deliveryStoreCounts{}, errors.New("空闲期轻探测触发了额外保存")
+	}
+
+	if err := store.wait(ctx, func() bool {
+		return store.counts().probe >= idleEnd.probe+1
+	}); err != nil {
+		return settlement.Delivery{}, nil, deliveryStoreCounts{}, fmt.Errorf("等待探针故障注入周期超时: %w", err)
+	}
+
+	// Enqueue next order while idle in the same activation: first verify the error-probe
+	// tick triggered no redundant queries, then verify probe detects order2, re-runs Get
+	// on the cached receipt in the same turn, and fetches/acks order2.
+	var (
+		afterErrProbe deliveryStoreCounts
+		order2        settlement.Delivery
+	)
+	if err := s.Call(func(life.Context, *ownership.Window) error {
+		afterErrProbe = store.counts()
+		order2 = store.enqueue("tx-probe-2", demoUID, deliveryProductGift, deliveryPriceGift, map[int64]uint64{deliveryPrimaryItemID: 250})
+		return nil
+	}); err != nil {
+		return settlement.Delivery{}, nil, deliveryStoreCounts{}, err
+	}
+	if afterErrProbe.probe < idleEnd.probe+1 || afterErrProbe.get != idleEnd.get ||
+		afterErrProbe.next != idleEnd.next || afterErrProbe.ack != idleEnd.ack {
+		return settlement.Delivery{}, nil, deliveryStoreCounts{}, fmt.Errorf("探针故障周期错误触发了重查询: before=%+v after=%+v", idleEnd, afterErrProbe)
+	}
+	beforeArrival := afterErrProbe
+	if err := store.wait(ctx, func() bool { return store.isAcked(order2) }); err != nil {
+		return settlement.Delivery{}, nil, deliveryStoreCounts{}, fmt.Errorf("空闲期新单到账确认超时: %w", err)
+	}
+
+	var (
+		afterArrival deliveryStoreCounts
+		proof2       *settlement.DeliveryProof
+		balance      uint64
+	)
+	if err := s.Call(func(c life.Context, _ *ownership.Window) error {
+		u := c.(core.Context).User()
+		afterArrival = store.counts()
+		proof2 = cloneDeliveryProof(u.DeliveryReceipt)
+		balance = u.Storage().EncodeClient().Items[deliveryPrimaryItemID]
+		return nil
+	}); err != nil {
+		return settlement.Delivery{}, nil, deliveryStoreCounts{}, err
+	}
+	if afterArrival.probe < beforeArrival.probe+1 || afterArrival.get < beforeArrival.get+1 ||
+		afterArrival.next < beforeArrival.next+1 || afterArrival.ack != beforeArrival.ack+1 {
+		return settlement.Delivery{}, nil, deliveryStoreCounts{}, fmt.Errorf("空闲期新单到账未按探测→Get对账→拉单→确认执行: before=%+v after=%+v", beforeArrival, afterArrival)
+	}
+	if balance != 350 || proof2 == nil || proof2.Order.TransID != order2.TransID {
+		return settlement.Delivery{}, nil, deliveryStoreCounts{}, fmt.Errorf("空闲期新单到账后余额或证明异常: balance=%d proof=%+v", balance, proof2)
+	}
+	return order2, proof2, afterArrival, nil
+}
+
+func verifyIdleProbeConflictBlocksAdvance(
+	ctx context.Context,
+	rt *deliveryRuntime,
+	s *life.Session,
+	store *memoryDeliveryStore,
+	order2 settlement.Delivery,
+	proof2 *settlement.DeliveryProof,
+	afterArrival deliveryStoreCounts,
+) error {
+	// Wait for one idle probe after order2 confirmation to prove light probing resumed.
+	if err := store.wait(ctx, func() bool {
+		return store.counts().probe >= afterArrival.probe+1
+	}); err != nil {
+		return fmt.Errorf("等待新单确认后恢复空闲轻探测超时: %w", err)
+	}
+
+	// Synchronize on the worker to verify the resumed idle probe triggered no redundant
+	// queries, then tamper external proof for order2 while idle and enqueue order3:
+	// HasPending must wake same-turn Get reconciliation, detect conflict, and block NextPending.
+	var (
+		beforeConflict      deliveryStoreCounts
+		savesBeforeConflict int
+		order3              settlement.Delivery
+	)
+	if err := s.Call(func(life.Context, *ownership.Window) error {
+		beforeConflict = store.counts()
+		savesBeforeConflict = rt.repo.Snapshot().saves
+		badProof := *proof2
+		badProof.ActivationID = "foreign-probe-conflict"
+		store.seedConflictingProof(order2, badProof)
+		order3 = store.enqueue("tx-probe-3", demoUID, deliveryProductGift, deliveryPriceGift, map[int64]uint64{deliveryPrimaryItemID: 400})
+		return nil
+	}); err != nil {
+		return err
+	}
+	if beforeConflict.probe < afterArrival.probe+1 || beforeConflict.get != afterArrival.get ||
+		beforeConflict.next != afterArrival.next || beforeConflict.ack != afterArrival.ack {
+		return fmt.Errorf("新单确认后空闲周期发生重复重查询: after=%+v resumed=%+v", afterArrival, beforeConflict)
+	}
+	if err := store.wait(ctx, func() bool {
+		return store.counts().get >= beforeConflict.get+2
+	}); err != nil {
+		return fmt.Errorf("等待空闲探测唤醒冲突复核超时: %w", err)
+	}
+
+	var (
+		afterConflict      deliveryStoreCounts
+		savesAfterConflict int
+		balance            uint64
+	)
+	if err := s.Call(func(c life.Context, _ *ownership.Window) error {
+		afterConflict = store.counts()
+		savesAfterConflict = rt.repo.Snapshot().saves
+		balance = c.(core.Context).User().Storage().EncodeClient().Items[deliveryPrimaryItemID]
+		return nil
+	}); err != nil {
+		return err
+	}
+	if afterConflict.probe < beforeConflict.probe+1 || afterConflict.get < beforeConflict.get+2 ||
+		afterConflict.next != beforeConflict.next || afterConflict.ack != beforeConflict.ack {
+		return fmt.Errorf("空闲探测发现新单后冲突未阻断拉单: before=%+v after=%+v", beforeConflict, afterConflict)
+	}
+	if store.isAcked(order3) || savesAfterConflict != savesBeforeConflict || balance != 350 {
+		return fmt.Errorf("证明冲突期间发生误发或额外落盘: acked=%v saves=%d/%d balance=%d", store.isAcked(order3), savesBeforeConflict, savesAfterConflict, balance)
+	}
+	return nil
 }
 
 func deliveryFullInventoryRetention(ctx context.Context, scope string, out io.Writer) error {
@@ -791,10 +1058,9 @@ func verifyFullInventorySession(ctx context.Context, rt *deliveryRuntime, s *lif
 	if _, err := callLogin(s, rt.users); err != nil {
 		return err
 	}
-	beforeNext, _, _ := store.counts()
+	beforeNext := store.counts().next
 	if err := store.wait(ctx, func() bool {
-		next, _, _ := store.counts()
-		return next >= beforeNext+2
+		return store.counts().next >= beforeNext+2
 	}); err != nil {
 		return err
 	}
@@ -1056,8 +1322,7 @@ func verifyAckUnknown(ctx context.Context, scope string, mode ackFaultMode) erro
 		}); err != nil {
 			return err
 		}
-		_, getCalls, _ := store.counts()
-		if getCalls == 0 {
+		if store.counts().get == 0 {
 			return errors.New("Ack 结果未知后未通过 Get 重读核对")
 		}
 		reply, err := callLogin(s, rt.users)
@@ -1196,10 +1461,10 @@ func verifyConflictingProofBlocksAdvance(ctx context.Context, scope string) erro
 		store.seedConflictingProof(order1, bad)
 		order2 := store.enqueue("tx-conflict-2", demoUID, deliveryProductGift, deliveryPriceGift, map[int64]uint64{deliveryPrimaryItemID: 222})
 
-		_, beforeGet, beforeAck := store.counts()
+		before := store.counts()
 		if err := store.wait(ctx, func() bool {
-			_, g, a := store.counts()
-			return g+a >= beforeGet+beforeAck+2
+			c := store.counts()
+			return c.get+c.ack >= before.get+before.ack+2
 		}); err != nil {
 			return err
 		}

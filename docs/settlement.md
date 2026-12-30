@@ -50,6 +50,12 @@ printf '%s\n' '{"match_id":7}' | bin/settle -conf "$conf" match
 
 `product` 是服务端商品表的正整数 ID。`gamedata.Load` 启动加载时在重复 ID 校验后对每条 `RechargeProduct` 执行静态预检（要求 `ID > 0`、`ProductID` 与 `Price` 均在 `1..MaxInt64` 范围内以对齐运行期 `VerifyRecharge`、`Prize` 非空、每项道具 `ID > 0` 且在 `ResourceItem` 中存在、数量非零且不超过 `min(MaxInt64, item.Max())`），防止越界商品与新毒单入库；不同内部 `ID` 仍可共享同一 `ProductID`（SKU），历史已冻结订单仍原样保留，不自动改写或跳单。Apple 票据可包含多笔交易，只确认指定的一笔，刷新票据外壳不改变已验证的交易身份。Google 传入含签名购买信息的 JSON 字符串。票据通过受控管道传入，禁止写入日志、命令行和环境变量。商店验票前中断由可信订单源同键对账。已核验新成交订单的背包自动兑现由 `PANTHEON_PAYMENT_DELIVERY=1` 显式开启并经玩家单键 Worker 与不可变持久化证明完成（详述见 [architecture.md](architecture.md#结算自动兑现r51)）；本域仍未接入退款、外部钱包或真实支付渠道。
 
+### 在线自动发货冗余查询治理（R72）
+
+- **激活内已确认回执记忆**：当不可变 `DeliveryReceipt` 在当前激活内经 PostgreSQL 精确确认后，Player 仅在内存中保存该回执的完整深拷贝（不写入 MongoDB 或传输协议）。普通业务保存保留该记忆；重载、换主接管及 CAS 提交新订单证明时自动清空；`Ack` 结果未知且重读未确认或证明冲突时不记录。
+- **空闲周期轻量 `EXISTS` 探测与冲突复核**：保留既有 `settlement.DeliveryStore` 接口不变，通过可选接口 `settlement.PendingProbe`（`HasPending(ctx, uid)`）复用 `payment_deliveries_pending(scope,uid,seq) WHERE state='pending'` 部分索引。仅在同激活内已记忆确认回执后的在线周期 tick 上，先执行一次轻量 `HasPending` 探测：无待发单时直接结束本轮（零 `Get`、零 `NextPending`、零 `Ack`）；一旦探测到新待发单，**同一轮**先对原 `DeliveryReceipt` 重新 `Get` 对账防冲突，确认无冲突后再调用 `NextPending` 推进，保持原有在线到账时效与单单串行语义。未提供 `PendingProbe` 的实现仍沿用原确认加拉单路径。
+- **围栏、恢复与不回填不变式**：登录、重载/换主与刚完成 `Ack` 确认的当轮仍直接查单；每次 PostgreSQL 调用前复核当前激活写权有效（失权返回 `ownership.ErrFenced` 且不再发请求）；历史未入队旧单不回填，毒单与满仓单继续阻塞队首原样保留。
+
 ### 支付异常订单只读诊断（R59）
 
 运行 `settle delivery-status` 仅需独立的最小只读权限账号（对 `settlement_scope` 与 `payment_deliveries` 具备 `SELECT` 及对应 schema 的 `USAGE` 权限，无需 `UPDATE`/`INSERT`/`DELETE`/DDL 权限），不依赖 `PANTHEON_PAYMENT_DELIVERY` 开关、不调用 `OpenDelivery` 或 `init`、不连接 MongoDB，也不推断玩家当前背包容量。

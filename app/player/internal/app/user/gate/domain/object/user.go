@@ -23,6 +23,7 @@ type User struct {
 	DevAdminInitialized bool
 	DeliveryPending     *settlement.Delivery
 	DeliveryReceipt     *settlement.DeliveryProof
+	DeliveryConfirmed   *settlement.DeliveryProof
 	DeliveryValid       func() bool
 
 	Version       int64

@@ -66,6 +66,7 @@ func TestPaymentDeliveryCommitReloadAndNormalSavePreservesProof(t *testing.T) {
 	// Legacy document has no receipt field and binds DeliveryValid to live persister.Valid.
 	p1 := load()
 	require.Nil(t, p1.user.DeliveryReceipt)
+	require.Nil(t, p1.user.DeliveryConfirmed)
 	require.Nil(t, p1.user.DeliveryPending)
 	require.NotNil(t, p1.user.DeliveryValid)
 	require.True(t, p1.user.DeliveryValid())
@@ -91,6 +92,7 @@ func TestPaymentDeliveryCommitReloadAndNormalSavePreservesProof(t *testing.T) {
 	}
 	require.Equal(t, int64(102), p1.user.Version)
 	require.Nil(t, p1.user.DeliveryPending)
+	require.Nil(t, p1.user.DeliveryConfirmed)
 	require.Equal(t, wantProof1, p1.user.DeliveryReceipt)
 	require.Contains(t, r.doc, deliveryReceiptField)
 
@@ -98,19 +100,24 @@ func TestPaymentDeliveryCommitReloadAndNormalSavePreservesProof(t *testing.T) {
 	order1.Prize[1] = 999
 	require.Equal(t, uint64(10), p1.user.DeliveryReceipt.Order.Prize[1])
 
-	// Normal save under the same owner advances player version without altering proof version/token.
+	// Normal save under the same owner preserves both historical proof and in-activation confirmed memory.
+	p1.user.DeliveryConfirmed = cloneDeliveryProof(wantProof1)
 	p1.user.Basic().Name = "after-delivery"
 	require.NoError(t, p1.Save(ctx))
 	require.Equal(t, int64(103), p1.user.Version)
 	require.Equal(t, wantProof1, p1.user.DeliveryReceipt)
+	require.Equal(t, wantProof1, p1.user.DeliveryConfirmed)
+	require.NotContains(t, r.doc, "delivery_confirmed")
 	require.NoError(t, p1.Release(ctx))
 
-	// Takeover / reload under a new owner with higher epoch restores identical immutable proof.
+	// Takeover / reload under a new owner with higher epoch restores identical immutable proof
+	// and clears in-activation confirmed memory.
 	p2 := load()
 	require.NotEqual(t, p1.Token(), p2.Token())
 	require.False(t, p1.user.DeliveryValid())
 	require.True(t, p2.user.DeliveryValid())
 	require.Equal(t, wantProof1, p2.user.DeliveryReceipt)
+	require.Nil(t, p2.user.DeliveryConfirmed)
 	require.Equal(t, uint64(10), p2.user.Storage().Items[1].Amount())
 
 	// Normal save under new owner must NOT overwrite historical proof's Version/Epoch/Token.
@@ -132,7 +139,9 @@ func TestPaymentDeliveryCommitReloadAndNormalSavePreservesProof(t *testing.T) {
 	require.Equal(t, wantProof1, p3.user.DeliveryReceipt)
 	p3.user.DeliveryPending = nil
 
-	// Next distinct order advances the single receipt slot to order 2 with new version & token.
+	// Next distinct order advances the single receipt slot to order 2 with new version & token
+	// and clears the prior activation-local confirmed receipt cache.
+	p3.user.DeliveryConfirmed = cloneDeliveryProof(wantProof1)
 	order2 := sampleDelivery(17, 2, "tx-2")
 	require.NoError(t, p3.user.Storage().AddItem(item, 10))
 	p3.user.DeliveryPending = order2
@@ -146,6 +155,7 @@ func TestPaymentDeliveryCommitReloadAndNormalSavePreservesProof(t *testing.T) {
 		ActivationID: p3.Token().ActivationID,
 	}
 	require.Equal(t, wantProof2, p3.user.DeliveryReceipt)
+	require.Nil(t, p3.user.DeliveryConfirmed)
 	require.Nil(t, p3.user.DeliveryPending)
 	require.NoError(t, p3.Release(ctx))
 

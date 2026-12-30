@@ -69,6 +69,12 @@ type DeliveryStore interface {
 	Ack(context.Context, DeliveryProof) error
 }
 
+type PendingProbe interface {
+	HasPending(ctx context.Context, uid int64) (bool, error)
+}
+
+var _ PendingProbe = (*pgDeliveryStore)(nil)
+
 func DeliveryEnabled() (bool, error) {
 	raw, ok := os.LookupEnv(DeliveryEnv)
 	if !ok || raw == "0" {
@@ -405,6 +411,33 @@ WHERE con.conrelid = $1::oid AND con.contype = 'p'`, tableOID).Scan(&pkCols)
 
 func (s *pgDeliveryStore) Scope() string {
 	return s.scope
+}
+
+func (s *pgDeliveryStore) HasPending(ctx context.Context, uid int64) (bool, error) {
+	if uid <= 0 {
+		return false, ErrInvalid
+	}
+	var (
+		activeScope string
+		hasPending  bool
+	)
+	err := s.db.QueryRowContext(ctx, `SELECT sc.scope, EXISTS(
+ SELECT 1
+ FROM payment_deliveries
+ WHERE scope=$1 AND uid=$2 AND state='pending'
+)
+FROM settlement_scope sc
+WHERE sc.singleton`, s.scope, uid).Scan(&activeScope, &hasPending)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, ErrConflict
+	}
+	if err != nil {
+		return false, err
+	}
+	if activeScope != s.scope {
+		return false, ErrConflict
+	}
+	return hasPending, nil
 }
 
 func (s *pgDeliveryStore) NextPending(ctx context.Context, uid int64) (*Delivery, error) {

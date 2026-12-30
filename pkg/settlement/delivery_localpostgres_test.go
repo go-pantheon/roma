@@ -571,6 +571,11 @@ func TestOpenDeliverySchemaAndPrivilegeChecks(t *testing.T) {
 	s, err := OpenDelivery(ctx, okDB, scope)
 	require.NoError(t, err)
 	require.Equal(t, scope, s.Scope())
+	probe, ok := s.(PendingProbe)
+	require.True(t, ok)
+	has, err := probe.HasPending(ctx, 1)
+	require.NoError(t, err)
+	require.False(t, has)
 
 	// Read-only role without UPDATE is rejected.
 	roDB := connectAs("delivery_ro")
@@ -712,4 +717,149 @@ func TestDeliveryBlocksStaleQueueAfterScopeChange(t *testing.T) {
 	var oldState string
 	require.NoError(t, db.QueryRowContext(ctx, "SELECT state FROM payment_deliveries WHERE scope=$1 AND trans_id='tx-old-scope'", oldScope).Scan(&oldState))
 	require.Equal(t, deliveryPending, oldState)
+}
+
+func TestDeliveryHasPendingSingleQueryIndexAndScopeGuards(t *testing.T) {
+	t.Parallel()
+
+	scope, err := DeliveryScope("prod", "probe", "player_db")
+	require.NoError(t, err)
+	otherScope, err := DeliveryScope("prod", "probe-other", "player_db")
+	require.NoError(t, err)
+	db, _ := setupDeliveryDB(t, scope)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	rec := &sqlRecorder{}
+	cfg := db.GetPool().Config().Copy()
+	cfg.ConnConfig.Tracer = rec
+	tracedPool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(tracedPool.Close)
+
+	store, err := OpenDelivery(ctx, pg.NewDB(tracedPool), scope)
+	require.NoError(t, err)
+	probe, ok := store.(PendingProbe)
+	require.True(t, ok)
+
+	// Invalid UID fails fast without touching PG.
+	rec.reset()
+	has, err := probe.HasPending(ctx, 0)
+	require.ErrorIs(t, err, ErrInvalid)
+	require.False(t, has)
+	require.Empty(t, rec.snapshot())
+
+	// Empty queue executes exactly one SELECT sc.scope, EXISTS(...) query and returns false.
+	rec.reset()
+	has, err = probe.HasPending(ctx, 100)
+	require.NoError(t, err)
+	require.False(t, has)
+	stmts := rec.snapshot()
+	require.Len(t, stmts, 1)
+	require.True(t, strings.HasPrefix(stmts[0], "SELECT sc.scope, EXISTS("))
+	require.Contains(t, stmts[0], "FROM settlement_scope sc")
+	require.Contains(t, stmts[0], "WHERE sc.singleton")
+
+	// Enqueue pending rows for UID 100 and UID 200; verify UID isolation and state transition.
+	enqueueOrder(t, ctx, db, Delivery{
+		Scope: scope, Store: "GooglePlay", TransID: "tx-p1", UID: 100,
+		Product: 1, Cents: 99, Prize: map[int64]uint64{1: 1000},
+	})
+	enqueueOrder(t, ctx, db, Delivery{
+		Scope: scope, Store: "GooglePlay", TransID: "tx-p2", UID: 200,
+		Product: 2, Cents: 999, Prize: map[int64]uint64{1: 12000},
+	})
+
+	rec.reset()
+	has, err = probe.HasPending(ctx, 100)
+	require.NoError(t, err)
+	require.True(t, has)
+	require.Len(t, rec.snapshot(), 1)
+
+	has, err = probe.HasPending(ctx, 200)
+	require.NoError(t, err)
+	require.True(t, has)
+
+	has, err = probe.HasPending(ctx, 300)
+	require.NoError(t, err)
+	require.False(t, has)
+
+	// Confirm the query plan reuses payment_deliveries_pending(scope,uid,seq) WHERE state='pending'.
+	var planLines []string
+	err = pgx.BeginFunc(ctx, db.GetPool(), func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SET LOCAL enable_seqscan = off"); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `EXPLAIN SELECT sc.scope, EXISTS(
+ SELECT 1
+ FROM payment_deliveries
+ WHERE scope=$1 AND uid=$2 AND state='pending'
+)
+FROM settlement_scope sc
+WHERE sc.singleton`, scope, int64(100))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var line string
+			if err := rows.Scan(&line); err != nil {
+				return err
+			}
+			planLines = append(planLines, line)
+		}
+		return rows.Err()
+	})
+	require.NoError(t, err)
+	require.Contains(t, strings.Join(planLines, "\n"), "payment_deliveries_pending")
+
+	// Delivering UID 100's order flips UID 100 back to false while UID 200 stays true.
+	next100, err := store.NextPending(ctx, 100)
+	require.NoError(t, err)
+	require.NotNil(t, next100)
+	require.NoError(t, store.Ack(ctx, DeliveryProof{
+		Order: *next100, Version: 2, Epoch: 1, BootID: "b1", ActivationID: "a1",
+	}))
+
+	has, err = probe.HasPending(ctx, 100)
+	require.NoError(t, err)
+	require.False(t, has)
+	has, err = probe.HasPending(ctx, 200)
+	require.NoError(t, err)
+	require.True(t, has)
+
+	// Canceled context propagates context.Canceled.
+	canceledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	has, err = probe.HasPending(canceledCtx, 200)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, has)
+
+	// Scope mismatch fails closed with ErrConflict regardless of whether pending rows exist.
+	_, err = db.ExecContext(ctx, "UPDATE settlement_scope SET scope=$1 WHERE singleton", otherScope)
+	require.NoError(t, err)
+	for _, uid := range []int64{100, 200} {
+		has, err = probe.HasPending(ctx, uid)
+		require.ErrorIs(t, err, ErrConflict)
+		require.False(t, has)
+	}
+
+	// New-scope store does not observe old scope's pending row.
+	otherStore, err := OpenDelivery(ctx, db, otherScope)
+	require.NoError(t, err)
+	otherProbe, ok := otherStore.(PendingProbe)
+	require.True(t, ok)
+	has, err = otherProbe.HasPending(ctx, 200)
+	require.NoError(t, err)
+	require.False(t, has)
+
+	// Missing settlement_scope singleton fails closed with ErrConflict.
+	_, err = db.ExecContext(ctx, "DELETE FROM settlement_scope")
+	require.NoError(t, err)
+	for _, p := range []PendingProbe{probe, otherProbe} {
+		has, err = p.HasPending(ctx, 200)
+		require.ErrorIs(t, err, ErrConflict)
+		require.False(t, has)
+	}
 }
