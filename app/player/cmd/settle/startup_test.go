@@ -36,7 +36,95 @@ func TestSettleReportPreservesBusinessErrorsAndFormatsStartupStages(t *testing.T
 	require.Equal(t, "settle startup failed stage=config_scan", report(startup.Fail(startup.StageConfigScan, errors.New("raw secret"))))
 	require.Equal(t, "settle startup failed stage=config_required", report(startup.Fail(startup.StageConfigRequired, errors.New("raw secret"))))
 	require.Equal(t, "settle startup failed stage=config_close", report(startup.Fail(startup.StageConfigClose, errors.New("raw secret"))))
+	require.Equal(t, "settle startup failed stage=catalog_load", report(startup.Fail(startup.StageCatalogLoad, errors.New("raw secret"))))
+	require.Equal(t, 1, startup.ExitCode(startup.Fail(startup.StageCatalogLoad, errors.New("raw secret"))))
 	require.Equal(t, "settle startup failed stage=arguments", report(startup.Fail(startup.StageArguments, errors.New("raw secret"))))
+}
+
+//nolint:paralleltest // mutates gamedata globals, default slog, and stdlib log.
+func TestSettleLoadPurchaseGameDataClassificationAndLogRestoration(t *testing.T) {
+	var slogBuf, stdBuf bytes.Buffer
+	prevSlog := slog.Default()
+	prevOut := log.Writer()
+	prevFlags := log.Flags()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&slogBuf, nil)))
+	log.SetFlags(log.LUTC)
+	log.SetOutput(&stdBuf)
+	t.Cleanup(func() {
+		slog.SetDefault(prevSlog)
+		log.SetFlags(prevFlags)
+		log.SetOutput(prevOut)
+	})
+
+	validCatalog, err := filepath.Abs("../../../../gen/gamedata/json")
+	require.NoError(t, err)
+	require.NoError(t, loadPurchaseGameData(validCatalog))
+
+	copyBadCatalog := func(t *testing.T, name, productsJSON string) string {
+		t.Helper()
+		dst := filepath.Join(t.TempDir(), name)
+		require.NoError(t, os.CopyFS(dst, os.DirFS(validCatalog)))
+		require.NoError(t, os.WriteFile(filepath.Join(dst, "RechargeProduct.json"), []byte(productsJSON), 0o600))
+		return dst
+	}
+
+	emptyDir := filepath.Join(t.TempDir(), "R62-EMPTY-DIR-SENTINEL")
+	require.NoError(t, os.MkdirAll(emptyDir, 0o700))
+	missingDir := filepath.Join(t.TempDir(), "R62-MISSING-DIR-SENTINEL")
+	emptyPrizeDir := copyBadCatalog(t, "R62-EMPTY-PRIZE-SENTINEL", `[{"ID":1,"Name":"Gift","ProductID":1,"Price":99,"Prize":{}}]`)
+	zeroPriceDir := copyBadCatalog(t, "R62-ZERO-PRICE-SENTINEL", `[{"ID":1,"Name":"Gift","ProductID":1,"Price":0,"Prize":{"1":1000}}]`)
+	overPriceDir := copyBadCatalog(t, "R62-OVER-PRICE-SENTINEL", `[{"ID":1,"Name":"Gift","ProductID":1,"Price":9223372036854775808,"Prize":{"1":1000}}]`)
+	zeroProductDir := copyBadCatalog(t, "R62-ZERO-SKU-SENTINEL", `[{"ID":1,"Name":"Gift","ProductID":0,"Price":99,"Prize":{"1":1000}}]`)
+
+	cases := []struct {
+		name      string
+		dir       string
+		forbidden string
+	}{
+		{name: "blank_dir", dir: "   "},
+		{name: "missing_dir", dir: missingDir, forbidden: "R62-MISSING-DIR-SENTINEL"},
+		{name: "empty_dir", dir: emptyDir, forbidden: "R62-EMPTY-DIR-SENTINEL"},
+		{name: "empty_prize", dir: emptyPrizeDir, forbidden: "R62-EMPTY-PRIZE-SENTINEL"},
+		{name: "zero_price", dir: zeroPriceDir, forbidden: "R62-ZERO-PRICE-SENTINEL"},
+		{name: "over_max_int64_price", dir: overPriceDir, forbidden: "R62-OVER-PRICE-SENTINEL"},
+		{name: "zero_product_id", dir: zeroProductDir, forbidden: "R62-ZERO-SKU-SENTINEL"},
+	}
+
+	for _, tc := range cases {
+		loadErr := loadPurchaseGameData(tc.dir)
+		require.Error(t, loadErr, tc.name)
+		stage, ok := startup.StageOf(loadErr)
+		require.True(t, ok, tc.name)
+		require.Equal(t, startup.StageCatalogLoad, stage, tc.name)
+		require.Equal(t, 1, startup.ExitCode(loadErr), tc.name)
+		msg := report(loadErr)
+		require.Equal(t, "settle startup failed stage=catalog_load", msg, tc.name)
+		require.NotContains(t, loadErr.Error(), "panic", tc.name)
+		if tc.forbidden != "" {
+			require.NotContains(t, loadErr.Error(), tc.forbidden, tc.name)
+			require.NotContains(t, msg, tc.forbidden, tc.name)
+		}
+	}
+
+	// Valid catalog reload must recover cleanly and logging must remain restored.
+	require.NoError(t, loadPurchaseGameData(validCatalog))
+	require.Equal(t, log.LUTC, log.Flags())
+	require.Equal(t, &stdBuf, log.Writer())
+	slog.Info("settle-catalog-restored")
+	log.Print("settle-catalog-std-restored")
+	require.Contains(t, slogBuf.String(), "settle-catalog-restored")
+	require.Contains(t, stdBuf.String(), "settle-catalog-std-restored")
+
+	// Unrelated panics must still classify as startup_panic via startup.Recover.
+	var panicErr error
+	func() {
+		defer startup.Recover(&panicErr)
+		panic("unexpected-runtime-boom")
+	}()
+	stage, ok := startup.StageOf(panicErr)
+	require.True(t, ok)
+	require.Equal(t, startup.StageStartupPanic, stage)
+	require.Equal(t, "settle startup failed stage=startup_panic", report(panicErr))
 }
 
 //nolint:paralleltest // mutates process env, default slog, and stdlib log.

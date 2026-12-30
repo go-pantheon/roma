@@ -146,3 +146,8 @@ Player、Room、Settle 与 Broadcaster 四个正式入口共用 `pkg/startup` �
 
 - **静态预检范围对齐（`gamedata/recharge_product.go`）**：在 `validateRechargeProducts` 保持重复 `ID` 优先校验（允许不同内部 `ID` 共享相同 `ProductID`）与正 `ID` 检查后、`Prize` 检查前，直接以 `uint64` 比较校验每条商品的 `ProductID` 与 `Price` 均处于 `1..math.MaxInt64`（与运行期 `VerifyRecharge` 完全对齐），拒绝 `0`、缺省零值与 `> math.MaxInt64`（如 `2^63`），报错包含 `RechargeProduct ID=<id>` 与越界字段名及原值。
 - **既有契约保留与回退**：沿用加载失败同步清空 `gamedata` 与 `gen/gamedata/base` 双层全局及修复后重载恢复语义；不改生成代码、Room 入口（保 R60 解耦不回归）、`VerifyRecharge` 运行期防线、历史已冻结权益、升级不发奖与 20 次独立抽合并语义。源码回退至基线 `e46c7a4`，独立包异常时另建空目录整体回退至 R60 独立包（`roomdemo-r60-darwin-arm64.tar.gz`）。
+
+## `settle purchase` 坏表分类与异常订单纯只读核对（R62）
+
+- **专用固定阶段 `stage=catalog_load`**：`pkg/startup` 新增 `StageCatalogLoad = "catalog_load"`；`app/player/cmd/settle/payment.go` 在 `payments.verify` 原位将 `gamedata.Load(dir)` 封装为 `loadPurchaseGameData(dir)`（局部静默日志并 `defer recover()`），同时在 `app/player/cmd/settle/main.go` 仅对返回 `StageCatalogLoad` 的连接池清理局部静默并恢复日志（其他路径不变），使配置表缺失或非法时 `stderr` 精确输出单行 `settle startup failed stage=catalog_load`（退出码 `1`、`stdout` 空、零路径/DSN/堆栈泄露），明确区分 PostgreSQL 故障（`stage=dependency_init`）与未预期 panic（`stage=startup_panic`）。此时保持订单原状态不变（仅原 `pending` 仍为 `pending`），原有订单状态优先（`cancelled`/`arbitration`/`conflict`/`not found`）、验票、写事务及 `delivery-status` 缺/坏表降级保持不变。
+- **纯只读人工核对与回退**：`docs/settlement.md` 与随包 `SERVICES.md` 补齐基于 `delivery-status`、`order` 与 `entitlement`（仅返回 JSON `product_id`/`cents`/`prize`，内部校验摘要且不输出摘要值）的纯只读人工核对步骤、各自真实 PostgreSQL `SELECT` 表权限、`frozen_ok`/`proof_valid` 区分与停手条件（不推断背包、纯只读核对不执行停写或排空，如需隔离另走运维审批，严禁跳单/`Ack`/盲重试/改库）。源码回退至基线 `b8aea27`，独立包异常时另建空目录整体回退至 R61 独立包（`roomdemo-r61-darwin-arm64.tar.gz`）。

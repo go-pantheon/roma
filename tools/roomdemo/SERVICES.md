@@ -267,3 +267,12 @@ export PANTHEON_GUILD_MONGO_SOURCE="pantheon_guild:<password>@<host>:27017/panth
 
 - **启动校验与运行期对齐**：`gamedata.Load` 在保持 `RechargeProduct` 重复 `ID` 优先校验（允许不同内部 `ID` 共享相同 `ProductID`）与正 `ID` 检查后、`Prize` 检查前，校验每条记录的 `ProductID` 与 `Price` 均在 `1..math.MaxInt64` 范围内（与 `VerifyRecharge` 对齐），拒绝 `0`、缺省零值与 `> math.MaxInt64`（如 `2^63`），失败时报错包含商品 `ID` 与字段名/值并同步清空双层全局状态，修复后重载恢复；不改历史冻结权益、20 次独立抽合并、升级不发奖或 R60 Room 解耦。
 - **离线验证与回退**：在独立包临时副本将 `catalog/RechargeProduct.json` 任一记录（含非首行）的 `Price` 或 `ProductID` 改为 `0` 或 `9223372036854775808`（`2^63`）时，`./roomdemo/roma-player --check-progression` 与 `--admin` 均在就绪前非零退出并报告对应商品 `ID` 与字段；改为正边界 `1`/`9223372036854775807`、不同 `ID` 同 SKU 或还原原表后恢复通过，且 `startup/check.py` 与 `--delivery` 回归通过。源码回退至 Roma `e46c7a4`，独立包异常时另建空目录整体回退至 R60 独立包（`roomdemo-r60-darwin-arm64.tar.gz`），勿混用各版程序。
+
+### `settle purchase` 坏表分类与异常订单纯只读核对（R62）
+
+- **坏表分类（`stage=catalog_load`）**：`roomdemo/startup/settle purchase` 加载缺失、空目录、空 `Prize` 或越界 `Price`/`ProductID` 配置表时，经局部日志静默与恢复返回精确单行 `settle startup failed stage=catalog_load`（退出码 `1`、`stdout` 空、零路径/DSN/底层错误/panic 或连接池关闭日志泄露），明确区分于 PostgreSQL 故障（`stage=dependency_init`）与其他未预期 panic（`stage=startup_panic`）；不执行写入，原订单保持原状态不变（仅原 `pending` 订单仍维持 `pending`），`orders`/`settlement_outbox`/`payment_deliveries` 零新增；已取消/仲裁等订单状态检查仍优先于表加载，`delivery-status` 仍降级标 `catalog_checked=false`。
+- **异常订单纯只读人工核对步骤**（不推断背包容量，**纯只读核对不执行停写或排空，严禁跳单、自动/手工 `Ack`、盲目重试或改库**）：
+  - 真实只读权限（均需 schema `USAGE` 与 `settlement_scope` `SELECT`，零写入/DDL）：`delivery-status` 另需 `payment_deliveries` `SELECT`（绕过 `PANTHEON_PAYMENT_DELIVERY`）；`order` 另需 `payment_intents` `SELECT`；`entitlement` 另需 `orders` 与 `payment_intents` `SELECT`（仅已成交单，内部校验摘要并返回 JSON `product_id`/`cents`/`prize`，不输出摘要值，无需当前商品表）。
+  - 按序执行：① `delivery-status` `{uid}` 查队首 `seq`、阻塞态与 `catalog_checked`；② `delivery-status` `{uid,store,transaction}` 核队首与被挡单，区分 `frozen_ok`（冻结字段/原始 JSON/摘要完整）与 `proof_valid`（已兑现有效证明，不被现行目录变化否定）及阻塞分类（`blocked_prize`/`blocked_behind_head`/`pending_catalog_unknown`/`corrupt_row`/`proof_conflict`/`not_found`）；③ `order` 核 `payment_intents.state`；④ 已成交单执行 `entitlement`（内部校验摘要、不输出摘要值），核对返回的 JSON `product_id`/`cents`/`prize` 并与可信订单源对照。
+  - 停手条件：命中 `corrupt_row`、`proof_conflict`、`blocked_prize`、`arbitration`、`catalog_checked=false` 或未知写入结果时立即停手并留存只读记录；纯只读核对本身不执行停写或排空，如需停写、排空或隔离处置，另走运维审批；严禁跳单、`Ack`、盲重试或改库。
+- **回退说明**：源码回退至 Roma `b8aea27`，独立包异常时另建空目录整体回退至 R61 独立包（`roomdemo-r61-darwin-arm64.tar.gz`），勿混用各版程序。

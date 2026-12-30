@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strings"
 
 	"github.com/go-pantheon/fabrica-util/data/db/pg"
 	"github.com/go-pantheon/roma/app/player/internal/app/recharge/gate/data"
@@ -18,6 +19,7 @@ import (
 	msg "github.com/go-pantheon/roma/gen/api/client/message"
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
 	"github.com/go-pantheon/roma/pkg/settlement"
+	"github.com/go-pantheon/roma/pkg/startup"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -160,6 +162,21 @@ func readIntent(ctx context.Context, tx pgx.Tx, o domain.Order) (string, error) 
 	return state, err
 }
 
+func loadPurchaseGameData(dir string) (err error) {
+	if strings.TrimSpace(dir) == "" {
+		return startup.Fail(startup.StageCatalogLoad, errors.New("catalog load failed"))
+	}
+	logState := startup.SilenceLogs()
+	defer logState.Restore()
+	defer func() {
+		if recover() != nil {
+			err = startup.Fail(startup.StageCatalogLoad, errors.New("catalog load failed"))
+		}
+	}()
+	gamedata.Load(dir)
+	return nil
+}
+
 func (p payments) verify(ctx context.Context, bc *conf.Bootstrap, dir string, v purchase) (any, error) {
 	o, err := p.status(ctx, v.orderKey)
 	if err != nil {
@@ -178,7 +195,9 @@ func (p payments) verify(ctx context.Context, bc *conf.Bootstrap, dir string, v 
 	if err != nil {
 		return nil, err
 	}
-	gamedata.Load(dir)
+	if err := loadPurchaseGameData(dir); err != nil {
+		return nil, err
+	}
 	arg := &msg.RechargeParamProto{ProductId: v.Product, Store: v.Store, Payload: []byte(v.Receipt)}
 	return svc.VerifyRecharge(principal{ctx, v.UID}, arg, v.Product, v.Transaction)
 }

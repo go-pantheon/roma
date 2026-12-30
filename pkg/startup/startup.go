@@ -31,6 +31,7 @@ const (
 	StageSchemaInit     = "schema_init"
 	StageSchemaVerify   = "schema_verify"
 	StageDependencyInit = "dependency_init"
+	StageCatalogLoad    = "catalog_load"
 	StageLifecycle      = "lifecycle"
 	StageStartupPanic   = "startup_panic"
 )

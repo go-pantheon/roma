@@ -63,6 +63,27 @@ printf '%s\n' '{"uid":42,"store":"AppleAppStore","transaction":"tx-1"}' | bin/se
 - 明确区分无记录（`not_found`）、待发（`pending` / 目录缺失或损坏时的 `pending_catalog_unknown`）、毒单阻塞（`blocked_prize`）、被队首阻挡（`blocked_behind_head`）、行/摘要损坏（`corrupt_row`）、已确认有效证明（`delivered`，含 `proof_version`/`proof_epoch`，且不被现行目录变更或目录缺失否定）与证明冲突（`proof_conflict`）。
 - 输出 JSON 仅含脱敏诊断字段，不打印原交易号、`scope`、`boot_id`、`activation_id`、DSN 或原始数据库错误；绝不执行 `Ack`、跳单或修库。
 
+### `purchase` 坏表错误分类与异常订单纯只读人工核对步骤（R62）
+
+- **`purchase` 配置表加载分类（`stage=catalog_load`）**：`settle purchase` 在完成订单状态检查（`not found`、`conflict`、`cancelled`、`arbitration` 优先）与支付域初始化后加载 `-gamedata`；目录缺失、空目录、坏 JSON、重复 ID、空奖品或越界 `Price`/`ProductID` 均在局部静默日志与恢复中收敛为精确单行 `settle startup failed stage=catalog_load`（退出码 `1`、`stdout` 为空、零路径/DSN/表内容/panic 堆栈或连接池关闭日志泄露），明确区分于 PostgreSQL 建池故障（`stage=dependency_init`）与未预期程序异常（`stage=startup_panic`）。此时不执行任何写入，订单保持原状态不变（仅原 `pending` 订单仍维持 `pending`，已成交订单仍维持 `settled`），`orders`、`settlement_outbox` 与 `payment_deliveries` 零新增；`delivery-status` 仍沿用缺/坏表降级（`catalog_checked=false`）。
+- **三项只读查询的真实最小权限**（均只需对应 schema 的 `USAGE` 与 `settlement_scope` 的 `SELECT`，零写入、零 DDL）：
+
+| 只读命令 | 必需 PostgreSQL `SELECT` 表 | 说明 |
+| --- | --- | --- |
+| `settle delivery-status` | `settlement_scope`、`payment_deliveries` | 绕过 `PANTHEON_PAYMENT_DELIVERY` 开关校验，不连 Mongo；缺/坏 `-gamedata` 降级标 `catalog_checked=false` |
+| `settle order` | `settlement_scope`、`payment_intents` | 查订单登记状态（`pending`/`settled`/`cancelled`/`arbitration`）；不连 Mongo、不加载 `-gamedata`（校验 `PANTHEON_PAYMENT_DELIVERY` 格式） |
+| `settle entitlement` | `settlement_scope`、`orders`、`payment_intents` | 仅对已成交订单内部校验归属与原单摘要并返回 JSON `product_id`/`cents`/`prize`（不返回摘要值），无需当前商品表；不连 Mongo（校验 `PANTHEON_PAYMENT_DELIVERY` 格式） |
+
+- **纯只读人工核对步骤**（全程仅用只读账号，不推断玩家背包容量，**不执行停写或排空，严禁跳单、自动或手工假 `Ack`、盲目重试或直接改库**）：
+  1. **查队首阻塞概览**：执行 `printf '%s\n' '{"uid":<uid>}' | bin/settle -conf "$conf" -gamedata "$gamedata" delivery-status`，记录 `catalog_checked`、`pending_count` 及 `head` 的 `seq`、`status`、`prize_status`、`frozen_ok` 与 `blocked`。
+  2. **按原键查队首与目标单**：对队首单与受阻/待核对目标单分别执行 `printf '%s\n' '{"uid":<uid>,"store":"<store>","transaction":"<tx>"}' | bin/settle -conf "$conf" -gamedata "$gamedata" delivery-status`，区分：
+     - `frozen_ok`：冻结字段、原始 `prize` JSON 与库内摘要是否一致（`false` 时待发单判 `corrupt_row`，已兑现单判 `proof_conflict`）。
+     - `proof_valid`：仅对已兑现单核验持久化证明（须同时满足 `frozen_ok=true`、`delivered_at`、`proof_version > 0`、`proof_epoch > 0` 与非空 `proof_boot_id`/`proof_activation_id`）；有效已兑现单返回 `status="delivered"` 与 `proof_version`/`proof_epoch`，**不被现行商品/道具目录变化否定**。
+     - 阻塞分类：`blocked_prize`（毒单/越界奖品阻塞队首）、`blocked_behind_head`（合法后单被 `head_seq` 阻塞）、`pending_catalog_unknown`（目录缺失或损坏导致未核验现行道具上限）、`corrupt_row`、`proof_conflict`、`not_found`。
+  3. **核对订单登记态**：执行 `printf '%s\n' '{"uid":<uid>,"store":"<store>","transaction":"<tx>"}' | bin/settle -conf "$conf" order`，确认原键在 `payment_intents` 中的 `state`（`pending`/`settled`/`cancelled`/`arbitration`）。
+  4. **核对已成交冻结权益**：当 `order` 为 `settled` 时，执行 `printf '%s\n' '{"uid":<uid>,"store":"<store>","transaction":"<tx>"}' | bin/settle -conf "$conf" entitlement`（命令内部校验原单归属与摘要，不输出摘要值），核对返回的 JSON `product_id`、`cents`、`prize` 并与可信外部订单源交叉对账。
+  5. **停手条件**：一旦命中 `corrupt_row`、`proof_conflict`、`blocked_prize`、`arbitration`，或 `catalog_checked=false` 无法核验现行表，或上游返回未知结果时，**立即停止自动推进与人工补单**，留存原始行与只读核对记录；纯只读核对本身不执行停写或排空，如需停写、排空、隔离或数据处置，另走运维变更审批流程；绝不跳单、绝不伪造或手工 `Ack`、绝不盲目重试或直接修改数据库。
+
 ## 未知结果和恢复
 
 退出码非零、超时或响应丢失时保留原业务键，通过 `match` 或 `order` 查证。不得推定失败、改键补发或用投影判断成交。部分命令返回当前状态，必须同时核对 JSON 的 `state`。封存后即使无人重访，后台也会从 PostgreSQL 发现未决行，按已知证据键读取 Mongo 主节点多数确认的结果。无跨键扫描或跨库事务。

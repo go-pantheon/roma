@@ -346,7 +346,13 @@ func run(op, path, dir string, in io.Reader, out io.Writer) (err error) {
 	if err != nil {
 		return startup.Fail(startup.StageDependencyInit, err)
 	}
-	defer cleanup()
+	defer func() {
+		if stage, ok := startup.StageOf(err); ok && stage == startup.StageCatalogLoad {
+			s := startup.SilenceLogs()
+			defer s.Restore()
+		}
+		cleanup()
+	}()
 	if pool.Config().ConnConfig.Database != confDB.Database {
 		return startup.Fail(startup.StageDependencyInit, errors.New("database mismatch"))
 	}
