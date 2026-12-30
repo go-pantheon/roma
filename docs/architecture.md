@@ -141,3 +141,8 @@ Player、Room、Settle 与 Broadcaster 四个正式入口共用 `pkg/startup` �
 
 - **入口解耦与兼容边界（`app/room/cmd/server/main.go`）**：Room 与同宿公会域不消费 `gamedata`，正式入口移除唯一的 `roma/gamedata` 导入、`loadGameData` 及 `serveRoom` 内的表加载调用与参数透传；保留 `-gamedata` 命令行参数及 `filepath.Abs` 基础路径校验（不访问磁盘目录）以兼容既有启动脚本与容器参数，不新增启动开关、不跳过 `schema.Verify`，原有配置快照、必填项与 etcd 校验、`PANTHEON_SCHEMA_MODE=init` 拒绝、注册、公会环境变量过滤与 `/readyz`/`/guild-readyz` 保护全部保持不变；Player、`settle` 与 `gamedata` 加载校验不变。
 - **离线双证与回归保护**：源仓测试通过 `go list -deps` 断言 `./app/room/cmd/server` 零 `gamedata` 传递依赖且 `./app/player/cmd/server` 仍保留该依赖；随包 `tools/roomdemo/startup_check.py`（纯 Python 标准库离线）对真实 `startup/room` 执行双证——核验 `room` 二进制不含 `roma/gamedata.Load`/`main.loadGameData`/`roma/gen/gamedata` 符号且阳性对照 `player` 二进制必含 `roma/gamedata.Load`，同时以有效单端点 etcd 配置且缺 UUID 实跑省略、合法、空、缺失与坏奖品五类 `-gamedata` 场景均精准落入建连前 `stage=schema_verify` 且保留 `-h`/错参/坏配置/模式分类保护。源码回退至基线 `aec8a00`，独立包异常时另建空目录整体回退至 R59 独立包（`roomdemo-r59-darwin-arm64.tar.gz`）。
+
+## 商品价格与平台 SKU 启动边界对齐（R61）
+
+- **静态预检范围对齐（`gamedata/recharge_product.go`）**：在 `validateRechargeProducts` 保持重复 `ID` 优先校验（允许不同内部 `ID` 共享相同 `ProductID`）与正 `ID` 检查后、`Prize` 检查前，直接以 `uint64` 比较校验每条商品的 `ProductID` 与 `Price` 均处于 `1..math.MaxInt64`（与运行期 `VerifyRecharge` 完全对齐），拒绝 `0`、缺省零值与 `> math.MaxInt64`（如 `2^63`），报错包含 `RechargeProduct ID=<id>` 与越界字段名及原值。
+- **既有契约保留与回退**：沿用加载失败同步清空 `gamedata` 与 `gen/gamedata/base` 双层全局及修复后重载恢复语义；不改生成代码、Room 入口（保 R60 解耦不回归）、`VerifyRecharge` 运行期防线、历史已冻结权益、升级不发奖与 20 次独立抽合并语义。源码回退至基线 `e46c7a4`，独立包异常时另建空目录整体回退至 R60 独立包（`roomdemo-r60-darwin-arm64.tar.gz`）。

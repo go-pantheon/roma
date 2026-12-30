@@ -3,6 +3,7 @@ package gamedata
 import (
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 )
 
@@ -11,8 +12,8 @@ type RechargeProductData struct {
 }
 
 // Generated lookup maps keep only the last duplicate. Check the source list too,
-// then statically validate every product prize against ResourceItem bounds so
-// poison recharge products cannot pass startup loading.
+// then statically validate every product ID, ProductID, Price, and Prize against
+// runtime bounds so poison or out-of-range recharge products cannot pass startup loading.
 func validateRechargeProducts() error {
 	if rechargeProductDatas == nil {
 		return fmt.Errorf("RechargeProduct table not loaded")
@@ -21,19 +22,25 @@ func validateRechargeProducts() error {
 		return err
 	}
 	for _, row := range rechargeProductDatas.List {
-		if err := validateRechargeProductPrize(row, GetResourceItemData); err != nil {
+		if err := validateRechargeProduct(row, GetResourceItemData); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateRechargeProductPrize(row *RechargeProductData, lookupItem func(int64) *ResourceItemData) error {
+func validateRechargeProduct(row *RechargeProductData, lookupItem func(int64) *ResourceItemData) error {
 	if row == nil || row.RechargeProductDataGen == nil || row.ProductDataBaseGen == nil {
 		return fmt.Errorf("RechargeProduct contains nil entry")
 	}
 	if row.ID <= 0 {
 		return fmt.Errorf("RechargeProduct ID=%d: non-positive ID", row.ID)
+	}
+	if row.ProductID == 0 || row.ProductID > math.MaxInt64 {
+		return fmt.Errorf("RechargeProduct ID=%d: ProductID=%d out of range 1..%d", row.ID, row.ProductID, int64(math.MaxInt64))
+	}
+	if row.Price == 0 || row.Price > math.MaxInt64 {
+		return fmt.Errorf("RechargeProduct ID=%d: Price=%d out of range 1..%d", row.ID, row.Price, int64(math.MaxInt64))
 	}
 	if len(row.Prize) == 0 {
 		return fmt.Errorf("RechargeProduct ID=%d: empty prize", row.ID)

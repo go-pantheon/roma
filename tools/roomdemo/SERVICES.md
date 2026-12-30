@@ -262,3 +262,8 @@ export PANTHEON_GUILD_MONGO_SOURCE="pantheon_guild:<password>@<host>:27017/panth
 - **解除无用耦合与参数兼容**：Roma `app/room/cmd/server` 不再导入或调用 `gamedata.Load`，避免非 Room 业务表缺失或损坏阻断 Room 启动；保留 `-gamedata` 命令行参数及路径基本校验（不访问磁盘目录）以兼容既有脚本与容器参数，不新增启动开关或绕过路径，原有配置快照、`schema.Verify`、注册、权限过滤与健康保护不变；Player、`settle` 与 `gamedata` 校验保持不变。
 - **独立包离线双证（`python3 -B roomdemo/startup/check.py`）**：纯 Python 标准库离线执行，在既有七服务坏配置分类外对正式 `room` 二进制追加双证——校验 `room` 不含 `roma/gamedata.Load`/`main.loadGameData`/`roma/gen/gamedata` 符号同时以 `player` 含 `roma/gamedata.Load` 作阳性对照（避免仅凭 `schema_verify` 误判或假绿），并实跑 `-h`/`--help`、`-gamedata` 缺值/错参（`stage=arguments`）、`PANTHEON_SCHEMA_MODE=init`（`stage=mode`）及有效单端点 etcd 配置缺 UUID 下省略、合法、空、缺失与坏奖品五类 `-gamedata` 场景精准在建连前拒绝为 `stage=schema_verify` 且零泄露。
 - **回退说明**：源码回退至 Roma `aec8a00`，独立包异常时另建空目录整体回退至 R59 独立包（`roomdemo-r59-darwin-arm64.tar.gz`），勿混用各版程序。
+
+### 商品价格与 SKU 启动范围校验（R61）
+
+- **启动校验与运行期对齐**：`gamedata.Load` 在保持 `RechargeProduct` 重复 `ID` 优先校验（允许不同内部 `ID` 共享相同 `ProductID`）与正 `ID` 检查后、`Prize` 检查前，校验每条记录的 `ProductID` 与 `Price` 均在 `1..math.MaxInt64` 范围内（与 `VerifyRecharge` 对齐），拒绝 `0`、缺省零值与 `> math.MaxInt64`（如 `2^63`），失败时报错包含商品 `ID` 与字段名/值并同步清空双层全局状态，修复后重载恢复；不改历史冻结权益、20 次独立抽合并、升级不发奖或 R60 Room 解耦。
+- **离线验证与回退**：在独立包临时副本将 `catalog/RechargeProduct.json` 任一记录（含非首行）的 `Price` 或 `ProductID` 改为 `0` 或 `9223372036854775808`（`2^63`）时，`./roomdemo/roma-player --check-progression` 与 `--admin` 均在就绪前非零退出并报告对应商品 `ID` 与字段；改为正边界 `1`/`9223372036854775807`、不同 `ID` 同 SKU 或还原原表后恢复通过，且 `startup/check.py` 与 `--delivery` 回归通过。源码回退至 Roma `e46c7a4`，独立包异常时另建空目录整体回退至 R60 独立包（`roomdemo-r60-darwin-arm64.tar.gz`），勿混用各版程序。

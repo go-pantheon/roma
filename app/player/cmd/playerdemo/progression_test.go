@@ -152,6 +152,169 @@ func TestCheckProgressionCLI(t *testing.T) {
 	require.Contains(t, stdout, "\nINVENTORY OK\n")
 }
 
+func TestRechargeProductRangeCLIContract(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	bin := filepath.Join(dir, "roma-player")
+	require.NoError(t, os.Link(exe, bin))
+
+	catalogDir := filepath.Join(dir, "catalog")
+	require.NoError(t, os.CopyFS(catalogDir, os.DirFS(sourceCatalog)))
+	root, err := os.OpenRoot(catalogDir)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, root.Close()) }()
+
+	origProducts, err := root.ReadFile("RechargeProduct.json")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	invoke := func(mode string) (string, string, error) {
+		cmd := exec.CommandContext(ctx, bin, "-test.run=^TestCheckProgressionCLI$") //nolint:gosec // re-exec current test binary
+		cmd.Env = append(os.Environ(), progressionEntryEnv+"="+mode)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		runErr := cmd.Run()
+		return stdout.String(), stderr.String(), runErr
+	}
+
+	writeProducts := func(mutate func(rows []map[string]any) []map[string]any) {
+		t.Helper()
+		dec := json.NewDecoder(bytes.NewReader(origProducts))
+		dec.UseNumber()
+		var rows []map[string]any
+		require.NoError(t, dec.Decode(&rows))
+		mutated, marshalErr := json.Marshal(mutate(rows))
+		require.NoError(t, marshalErr)
+		require.NoError(t, root.WriteFile("RechargeProduct.json", mutated, 0o600))
+	}
+
+	findRow := func(rows []map[string]any, targetID int64) map[string]any {
+		t.Helper()
+		for _, row := range rows {
+			if num, ok := row["ID"].(json.Number); ok {
+				if id, convErr := num.Int64(); convErr == nil && id == targetID {
+					return row
+				}
+			}
+		}
+		t.Fatalf("RechargeProduct row ID=%d not found", targetID)
+		return nil
+	}
+
+	const (
+		maxInt64Uint  = uint64(math.MaxInt64)
+		overInt64Uint = uint64(math.MaxInt64) + 1
+	)
+
+	badCases := []struct {
+		name      string
+		rowID     int64
+		mutate    func(row map[string]any)
+		wantID    string
+		wantField string
+	}{
+		{
+			name:      "price_zero_first_row",
+			rowID:     1,
+			mutate:    func(row map[string]any) { row["Price"] = uint64(0) },
+			wantID:    "RechargeProduct ID=1",
+			wantField: "Price=0",
+		},
+		{
+			name:      "price_over_max_int64_non_first_row",
+			rowID:     2,
+			mutate:    func(row map[string]any) { row["Price"] = overInt64Uint },
+			wantID:    "RechargeProduct ID=2",
+			wantField: "Price=9223372036854775808",
+		},
+		{
+			name:      "price_omitted_non_first_row",
+			rowID:     3,
+			mutate:    func(row map[string]any) { delete(row, "Price") },
+			wantID:    "RechargeProduct ID=3",
+			wantField: "Price=0",
+		},
+		{
+			name:      "product_id_zero_non_first_row",
+			rowID:     2,
+			mutate:    func(row map[string]any) { row["ProductID"] = uint64(0) },
+			wantID:    "RechargeProduct ID=2",
+			wantField: "ProductID=0",
+		},
+		{
+			name:      "product_id_over_max_int64_non_first_row",
+			rowID:     3,
+			mutate:    func(row map[string]any) { row["ProductID"] = overInt64Uint },
+			wantID:    "RechargeProduct ID=3",
+			wantField: "ProductID=9223372036854775808",
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			writeProducts(func(rows []map[string]any) []map[string]any {
+				tc.mutate(findRow(rows, tc.rowID))
+				return rows
+			})
+			for _, mode := range []string{"--check-progression", "--admin"} {
+				stdout, stderr, runErr := invoke(mode)
+				require.Error(t, runErr, "mode=%s stdout=%q stderr=%q", mode, stdout, stderr)
+				require.Empty(t, stdout, "mode=%s", mode)
+				require.Contains(t, stderr, tc.wantID, "mode=%s", mode)
+				require.Contains(t, stderr, tc.wantField, "mode=%s", mode)
+				require.NotContains(t, stderr, "panic:", "mode=%s", mode)
+			}
+		})
+	}
+
+	// Exact positive boundaries (1 and MaxInt64) plus shared SKU with distinct ID must pass.
+	writeProducts(func(rows []map[string]any) []map[string]any {
+		r1 := findRow(rows, 1)
+		r1["ProductID"] = uint64(1)
+		r1["Price"] = uint64(1)
+
+		r2 := findRow(rows, 2)
+		r2["ProductID"] = maxInt64Uint
+		r2["Price"] = maxInt64Uint
+
+		return append(rows, map[string]any{
+			"ID":        int64(4),
+			"Name":      "Shared Max SKU",
+			"ProductID": maxInt64Uint,
+			"Price":     uint64(1),
+			"Prize":     map[string]any{"1": uint64(500)},
+		})
+	})
+	stdout, stderr, err := invoke("--check-progression")
+	require.NoError(t, err, stderr)
+	require.Equal(t, "PROGRESSION WARNINGS 0\n", stdout)
+
+	stdout, stderr, err = invoke("--admin")
+	require.NoError(t, err, stderr)
+	require.Contains(t, stdout, "\nADMIN OK\n")
+
+	// Restoring original catalog recovers --check-progression, --admin, and --delivery.
+	require.NoError(t, root.WriteFile("RechargeProduct.json", origProducts, 0o600))
+	stdout, stderr, err = invoke("--check-progression")
+	require.NoError(t, err, stderr)
+	require.Equal(t, "PROGRESSION WARNINGS 0\n", stdout)
+
+	stdout, stderr, err = invoke("--admin")
+	require.NoError(t, err, stderr)
+	require.Contains(t, stdout, "\nADMIN OK\n")
+
+	stdout, stderr, err = invoke("--delivery")
+	require.NoError(t, err, stderr)
+	require.Contains(t, stdout, "DELIVERY_DIAG_OK\n")
+	require.Contains(t, stdout, "DELIVERY_OK\n")
+}
+
 type failWriter struct {
 	err error
 }

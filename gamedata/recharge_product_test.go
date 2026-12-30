@@ -1,10 +1,13 @@
 package gamedata
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
+	"strconv"
 	"testing"
 
 	recharge_base "github.com/go-pantheon/roma/gen/gamedata/base/recharge"
@@ -381,4 +384,237 @@ func TestRechargeProductInvalidPrizeClearsGlobalsAndRecovers(t *testing.T) {
 
 	Load(goodDir)
 	assertAllLoadedGlobalsPresent(t)
+}
+
+func mutateRechargeProductRowsExact(t *testing.T, root *os.Root, mutate func(rows []map[string]any) []map[string]any) {
+	t.Helper()
+
+	raw, err := root.ReadFile("RechargeProduct.json")
+	require.NoError(t, err)
+
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var rows []map[string]any
+	require.NoError(t, dec.Decode(&rows))
+
+	mutated, err := json.Marshal(mutate(rows))
+	require.NoError(t, err)
+	require.NoError(t, root.WriteFile("RechargeProduct.json", mutated, 0o600))
+}
+
+func findRechargeRowByIDExact(t *testing.T, rows []map[string]any, targetID int64) map[string]any {
+	t.Helper()
+
+	for _, row := range rows {
+		num, ok := row["ID"].(json.Number)
+		if !ok {
+			continue
+		}
+		id, err := num.Int64()
+		if err == nil && id == targetID {
+			return row
+		}
+	}
+	t.Fatalf("RechargeProduct row ID=%d not found", targetID)
+	return nil
+}
+
+func TestRechargeProductRejectsInvalidPriceAndProductIDOnLoad(t *testing.T) {
+	t.Parallel()
+
+	const (
+		maxInt64Uint  = uint64(math.MaxInt64)
+		overInt64Uint = uint64(math.MaxInt64) + 1
+		maxInt64Str   = "9223372036854775807"
+		overInt64Str  = "9223372036854775808"
+	)
+
+	cases := []struct {
+		name        string
+		rowID       int64
+		mutate      func(row map[string]any)
+		wantContain string
+	}{
+		{
+			name:        "first_row_product_id_zero",
+			rowID:       1,
+			mutate:      func(row map[string]any) { row["ProductID"] = uint64(0) },
+			wantContain: "RechargeProduct ID=1: ProductID=0 out of range 1.." + maxInt64Str,
+		},
+		{
+			name:        "non_first_row_product_id_omitted",
+			rowID:       2,
+			mutate:      func(row map[string]any) { delete(row, "ProductID") },
+			wantContain: "RechargeProduct ID=2: ProductID=0 out of range 1.." + maxInt64Str,
+		},
+		{
+			name:        "first_row_product_id_exceeds_max_int64",
+			rowID:       1,
+			mutate:      func(row map[string]any) { row["ProductID"] = overInt64Uint },
+			wantContain: "RechargeProduct ID=1: ProductID=" + overInt64Str + " out of range 1.." + maxInt64Str,
+		},
+		{
+			name:        "non_first_row_product_id_exceeds_max_int64",
+			rowID:       3,
+			mutate:      func(row map[string]any) { row["ProductID"] = overInt64Uint },
+			wantContain: "RechargeProduct ID=3: ProductID=" + overInt64Str + " out of range 1.." + maxInt64Str,
+		},
+		{
+			name:        "first_row_price_zero",
+			rowID:       1,
+			mutate:      func(row map[string]any) { row["Price"] = uint64(0) },
+			wantContain: "RechargeProduct ID=1: Price=0 out of range 1.." + maxInt64Str,
+		},
+		{
+			name:        "non_first_row_price_omitted",
+			rowID:       3,
+			mutate:      func(row map[string]any) { delete(row, "Price") },
+			wantContain: "RechargeProduct ID=3: Price=0 out of range 1.." + maxInt64Str,
+		},
+		{
+			name:        "first_row_price_exceeds_max_int64",
+			rowID:       1,
+			mutate:      func(row map[string]any) { row["Price"] = overInt64Uint },
+			wantContain: "RechargeProduct ID=1: Price=" + overInt64Str + " out of range 1.." + maxInt64Str,
+		},
+		{
+			name:        "non_first_row_price_exceeds_max_int64",
+			rowID:       2,
+			mutate:      func(row map[string]any) { row["Price"] = overInt64Uint },
+			wantContain: "RechargeProduct ID=2: Price=" + overInt64Str + " out of range 1.." + maxInt64Str,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := copyGameDataCatalog(t)
+			root, err := os.OpenRoot(dir)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, root.Close()) }()
+
+			mutateRechargeProductRowsExact(t, root, func(rows []map[string]any) []map[string]any {
+				tc.mutate(findRechargeRowByIDExact(t, rows, tc.rowID))
+				return rows
+			})
+
+			out, err := runRechargeLoadSubprocess(t, dir)
+			require.Error(t, err, out)
+			require.Contains(t, out, tc.wantContain)
+			require.NotContains(t, out, "LOADED_RECHARGE")
+		})
+	}
+
+	t.Run("duplicate_id_checked_before_price_and_product_id", func(t *testing.T) {
+		t.Parallel()
+		dir := copyGameDataCatalog(t)
+		root, err := os.OpenRoot(dir)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, root.Close()) }()
+
+		mutateRechargeProductRowsExact(t, root, func(rows []map[string]any) []map[string]any {
+			findRechargeRowByIDExact(t, rows, 1)["Price"] = uint64(0)
+			dup := map[string]any{
+				"ID":        int64(1),
+				"Name":      "Dup Zero Price",
+				"ProductID": uint64(0),
+				"Price":     uint64(0),
+				"Prize":     map[string]any{"1": uint64(10)},
+			}
+			return append(rows, dup)
+		})
+
+		out, err := runRechargeLoadSubprocess(t, dir)
+		require.Error(t, err, out)
+		require.Contains(t, out, "RechargeProduct duplicate ID=1")
+	})
+
+	t.Run("exact_positive_bounds_and_shared_sku_allowed", func(t *testing.T) {
+		t.Parallel()
+		dir := copyGameDataCatalog(t)
+		root, err := os.OpenRoot(dir)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, root.Close()) }()
+
+		mutateRechargeProductRowsExact(t, root, func(rows []map[string]any) []map[string]any {
+			r1 := findRechargeRowByIDExact(t, rows, 1)
+			r1["ProductID"] = uint64(1)
+			r1["Price"] = uint64(1)
+
+			r2 := findRechargeRowByIDExact(t, rows, 2)
+			r2["ProductID"] = maxInt64Uint
+			r2["Price"] = maxInt64Uint
+
+			return append(rows, map[string]any{
+				"ID":        int64(4),
+				"Name":      "Shared Max SKU",
+				"ProductID": maxInt64Uint,
+				"Price":     uint64(1),
+				"Prize":     map[string]any{"1": uint64(500)},
+			})
+		})
+
+		out, err := runRechargeLoadSubprocess(t, dir)
+		require.NoError(t, err, out)
+		require.Contains(
+			t,
+			out,
+			"LOADED_RECHARGE count=4 p1SKU=1 p1Price=1 p1Prize1=1000 "+
+				"p2SKU="+strconv.FormatUint(maxInt64Uint, 10)+" p2Price="+strconv.FormatUint(maxInt64Uint, 10)+" p2Prize1=12000 "+
+				"p3SKU=3 p3Price=1999 p3Prize1=28000 "+
+				"p4SKU="+strconv.FormatUint(maxInt64Uint, 10)+" p4Price=1 p4Prize1=500",
+		)
+	})
+}
+
+//nolint:paralleltest // mutates package-level gamedata globals
+func TestRechargeProductInvalidPriceOrProductIDClearsGlobalsAndRecovers(t *testing.T) {
+	cases := []struct {
+		name        string
+		mutate      func(row map[string]any)
+		wantContain string
+	}{
+		{
+			name:        "zero_price_non_first_row",
+			mutate:      func(row map[string]any) { row["Price"] = uint64(0) },
+			wantContain: "RechargeProduct ID=2: Price=0 out of range 1..9223372036854775807",
+		},
+		{
+			name:        "over_max_product_id_non_first_row",
+			mutate:      func(row map[string]any) { row["ProductID"] = uint64(math.MaxInt64) + 1 },
+			wantContain: "RechargeProduct ID=2: ProductID=9223372036854775808 out of range 1..9223372036854775807",
+		},
+	}
+
+	goodDir := copyGameDataCatalog(t)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			badDir := copyGameDataCatalog(t)
+			root, err := os.OpenRoot(badDir)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, root.Close()) }()
+
+			mutateRechargeProductRowsExact(t, root, func(rows []map[string]any) []map[string]any {
+				tc.mutate(findRechargeRowByIDExact(t, rows, 2))
+				return rows
+			})
+
+			Load(goodDir)
+			assertAllLoadedGlobalsPresent(t)
+			assertOriginalRechargeProducts(t)
+
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				Load(badDir)
+			}()
+			require.NotNil(t, recovered)
+			require.Contains(t, fmt.Sprint(recovered), tc.wantContain)
+			assertAllLoadedGlobalsCleared(t)
+
+			Load(goodDir)
+			assertAllLoadedGlobalsPresent(t)
+			assertOriginalRechargeProducts(t)
+		})
+	}
 }
