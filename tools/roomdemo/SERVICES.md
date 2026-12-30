@@ -153,8 +153,8 @@ R52 仅扩展全服公开 `Broadcast` 下行通道，使 Broadcaster 在受信�
   - Janus 正常执行完成返回 gRPC `OK`，通过单值规范非负整数 trailer `x-pantheon-queued` 与 `x-pantheon-failed` 报告计数：`q>0, f=0, pushed=true` 对应 `queued`；`q=0, f=0, pushed=false` 对应 `empty`；`q>0, f>0, pushed=false` 对应 `partial`；`q=0, f>0, pushed=false` 对应 `failed`。入队前明确拒绝返回 `PermissionDenied` 或 `InvalidArgument` 并附单值 trailer `x-pantheon-rejected=1`；其余错误、状态/计数矛盾或缺失回执一律判为 `unknown`。
   - Broadcaster 通过 gRPC trailer 返回 `x-pantheon-gates=<N>` 与按固定配置顺序逗号分隔的 `x-pantheon-results`（每项取 `queued`、`empty`、`partial`、`failed`、`rejected`、`unknown` 之一）；仅全部为 `queued` 或 `empty` 时返回 `OK`，其余情况均返回非 `OK`。正式调用方应使用 `Publisher.BroadcastWithReport` 解析并校验完整回执；缺失或矛盾仅返回不可确认，不做业务重发，不承诺玩家端实收，也不提供补发。
 - **离线验证与回退顺序**：
-  - 独立发行包提供纯回环验证入口 `./roomdemo/janus-room --downlink`（联动同目录 `roma-broadcast --downlink` 与 `--downlink-partial`，末行输出 `DOWNLINK_OK`），用于核对双网关匹配实收、错色错区隔离与部分失败不重发，与旧入口 `python3 roomdemo/run.py --broadcast`（默认 Redis 发布路径）独立；不连接真实外部网络，不替代源仓换代并发/队列满/排空/非法来源/失回执单元测试或生产网络验收。
-  - **回退顺序**：回退默认 Redis 发布时，必须**先停 Broadcaster 直发（移除 `PANTHEON_BROADCAST_GATES` 并确认切回 Redis 发布），再停 Janus 接收（移除 `PANTHEON_GATE_BROADCAST_CALLERS`）**；确需回退服务端代码时分别切换至 Roma `166dba3` 与 Janus `9a19fc8`，本地演示包异常时另建空目录整体回退至 R51 独立包，勿混用各版程序。
+  - 独立发行包提供纯回环验证入口 `./roomdemo/janus-room --downlink`（联动同目录 `roma-broadcast --downlink`、`--downlink-partial` 与 R71 新增的仅回环 `--downlink-slow`，先输出唯一独立行 `DOWNLINK_SLOW_OK` 再以唯一末行 `DOWNLINK_OK` 收尾），用于核对双网关匹配实收、错色错区隔离、部分失败不重发及慢端防护，与旧入口 `python3 roomdemo/run.py --broadcast`（默认 Redis 发布路径）独立；不连接真实外部网络，不替代源仓确定性慢端时序、换代并发、排空、非法来源或生产网络验收。
+  - **回退顺序**：回退默认 Redis 发布时，必须**先停 Broadcaster 直发（移除 `PANTHEON_BROADCAST_GATES` 并确认切回 Redis 发布），再停 Janus 接收（移除 `PANTHEON_GATE_BROADCAST_CALLERS`）**；确需回退 R71 慢端防护改动时分别切换至 Janus `a1eee5b` 与 Roma `d502d03`（若需整体退回 R52 直连前源码则切至 Roma `166dba3` 与 Janus `9a19fc8`），本地交付目录异常时另建空目录整体回退至 R70 自足交付目录，勿混用各版程序。详情见 [网关直连广播慢端防护与上游下游恢复（R71）](#网关直连广播慢端防护与上游下游恢复r71)。
 
 ### 公会独立域与 Room 同宿部署配置
 
@@ -367,3 +367,16 @@ printf '%s\n' '{"uid":42,"store":"GooglePlay","transaction":"<original-transacti
 - **跨侧错配精准降级（Janus `classifyBindRecvErr`）**：当 Janus 启用 `PANTHEON_GUILD=1` 而目标 Roma Room 未启用公会时，Room 在公会 `Bind` 阶段返回 gRPC `FailedPrecondition` 且消息精确为 `"guild disabled"`。Janus 仅在 `classifyBindRecvErr` 公会绑定接收阶段精确匹配该错误，走既有 `GuildCodeUnavailable`（`code=5`）响应并驱逐本次绑定、不做重试，绝不拆断整条玩家连接，也不泛化吞掉其他 `FailedPrecondition` 错误；其余协议、路由与 `--guild`/`--guild-health` 行为保持不变。
 - **随包组合验证与检查器断言**：R70 中间交付直接提供独立自足的 `roomdemo/` 目录（不附 `.tar.gz` 归档，复制到全新空目录后于父目录运行）。复用既有 `python3 -B roomdemo/run.py --player`（对应 `janus-room --player-journey`，沿用双下游与原有首尾输出），仅在该组合演示的 `demoGateway` 玩家分支启用公会并赋予正 `SID`，对接关闭公会的 `roma-room`：在首个房主连接关闭前验证一次公会请求返回 `code=5`，再在同一连接上验证一次 Room 操作与一次 Player 心跳均成功，最后由 `janus-room` 精确单独打印一行 `GUILD_DISABLED_ISOLATION_OK`（不由宿主或 Python 脚本代答）。`python3 -B roomdemo/check.py roomdemo` 在保留全部原有 `--player` 断言的同时，严格校验 `GUILD_DISABLED_ISOLATION_OK` 恰出现一次独立行（缺漏、重复或前后缀均拒绝）。
 - **边界与回退**：本地 `--player` 仅使用本机回环与进程内内存存储，不构成真实生产集群验收；正式环境仍须按双端协同开关与既有停用顺序操作。源码回退基线为 Janus `96a4bbd`、Roma `a0f5ace`；若仅本地交付目录异常，另建空目录整体回退至 R69 自足交付目录，勿混用各版程序。
+
+### 网关直连广播慢端防护与上游下游恢复（R71）
+
+- **真实路径与生产调度**：直连广播继续走冻结单帧公告契约（`mod=7, seq=1, obj=0, data_version=0`）与原生产链路：上游 Broadcaster 经正式 `Publisher.BroadcastWithReport` 按静态顺序逐网关单次有界调用 Janus gRPC `PushService.Push`（无业务重试，不回落 Redis）；下游 Janus 对经正式会话链路（`Auth → OnConnected → RegisterPublication → RegisterBroadcastWorker`）登记的已认证 TCP 会话执行有界慢端防护调度，满队慢端通过 `PushGuarded` 实际等待队列或期限并各自仅尝试一次，不阻塞同网关正常快速 TCP 会话入队，最终由正式服务端汇总真实 `x-pantheon-queued`/`x-pantheon-failed` trailer 并分类为 `partial`（或触发真实截止后返回 `unknown`），绝不在演示宿主合成回执或替代调度/分类。
+- **随包三步验证与内部兄弟 CLI**：R71 中间交付直接提供独立自足的 `roomdemo/` 目录（不附 `.tar.gz` 归档，复制到全新空目录后于父目录运行）。保留公开入口 `./roomdemo/janus-room --downlink` 原有前两步（`roma-broadcast --downlink` `"公告一"` `DOWNLINK_SENT` 与 `--downlink-partial` `"公告二"` `DOWNLINK_PARTIAL`）及既有 CLI 不变，新增第三步：
+  1. 复用双网关，在 `gw2` 注册 16 个受控预填满队列的慢端 Worker（独立 UID 与生命周期 `ctx`，经正式 `Auth → OnConnected → RegisterPublication → RegisterBroadcastWorker` 注册，仅作为受控传输依赖边界替身，结束按原 Worker 引用 `UnregisterBroadcastWorker` 并取消 `ctx`），正常真实 TCP 客户端保持在线接收。
+  2. 调用同目录仅回环兄弟命令 `./roomdemo/roma-broadcast --downlink-slow 127.0.0.1:<port1>,127.0.0.1:<port2>`（复用既有双网关回环参数校验），经正式 `BroadcastWithReport` 发送 `"公告三"`，严格要求 `rpcErr` 非 `nil`、非 `ErrUnavailable` 且按网关回执严格等于 `[queued,partial]`，通过后输出唯一独立行 `DOWNLINK_SLOW_PARTIAL`。
+  3. Janus 独立核对真实 TCP 正常客户端 `c1`/`c2` 各实收 `"公告三"` 一次、16 个满队慢端各恰好尝试一次、错色/错区客户端零投递且无重发，输出唯一独立行 `DOWNLINK_SLOW_OK` 后仍以唯一末行 `DOWNLINK_OK` 退出 `0`。
+  4. `python3 -B roomdemo/check.py roomdemo` 在保留原有 `DOWNLINK_OK` 与 `--downlink` / `--downlink-partial` 参数拒绝校验的同时，强制校验 `DOWNLINK_SLOW_OK` 为位于末行 `DOWNLINK_OK` 之前的唯一独立 LF 行（缺漏、重复、前后缀、倒序或 CRLF 均拒绝），并补充 `roma-broadcast --downlink-slow` 缺参、多参、非回环地址及异常标记泄露反例校验。
+- **上游与下游恢复行为**：
+  - **上游恢复（Broadcaster 与调用方）**：收到 `partial`（非 `OK`、非 `ErrUnavailable` 且具备完整有序回执）或真实截止触发的 `unknown` 时，禁止自动重试或回落 Redis，避免正常客户端重复收包；上游依据 `BroadcastWithReport` 有序回执区分已成功入队的 `queued` 网关与受影响的 `partial`/`failed`/`unknown` 网关，待下游慢端问题解除后由上层业务决定是否发布新公告。
+  - **下游恢复（Janus 网关）**：单个或局部慢端队列满/背压仅影响受阻会话入队，不阻断同网关正常快速会话的公告接收，也不破坏该网关的注册、房间或玩家绑定流；当慢端恢复读取、断开重连或完成 `UnregisterBroadcastWorker` 注销后，后续直连公告自动恢复正常全量 `queued`，无需重启网关或中断健康会话。
+- **边界与回退**：随包 `--downlink` 第三步以 16 个受控预填满队列 Worker 替代 OS 大缓冲与灌流量，不依赖真实外网或高并发压测；确定性 500ms/3s 慢前快后时序、精确计数及真实截止 `unknown` 由源仓核心单元测试独立覆盖。正式环境切回默认 Redis 发布仍须**先停 Broadcaster 直发（移除 `PANTHEON_BROADCAST_GATES`），再停 Janus 接收（移除 `PANTHEON_GATE_BROADCAST_CALLERS`）**；源码回退基线为 Janus `a1eee5b`、Roma `d502d03`，若仅本地交付目录异常，另建空目录整体回退至 R70 自足交付目录，勿混用各版程序。

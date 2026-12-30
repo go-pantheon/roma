@@ -621,8 +621,14 @@ def verify_gate_downlink_output(stdout, stderr, returncode):
     if not stdout or "\r" in stdout or not stdout.endswith("\n"):
         raise RuntimeError("janus --downlink stdout must use LF line endings and end with newline")
     lines = stdout[:-1].split("\n")
-    if lines[-1] != "DOWNLINK_OK" or lines.count("DOWNLINK_OK") != 1:
+    slow_hits = [idx for idx, line in enumerate(lines) if "DOWNLINK_SLOW_OK" in line]
+    if len(slow_hits) != 1 or lines[slow_hits[0]] != "DOWNLINK_SLOW_OK":
+        raise RuntimeError(f"janus --downlink missing unique standalone 'DOWNLINK_SLOW_OK': {lines[-5:]!r}")
+    ok_hits = [idx for idx, line in enumerate(lines) if "DOWNLINK_OK" in line]
+    if len(ok_hits) != 1 or ok_hits[0] != len(lines) - 1 or lines[-1] != "DOWNLINK_OK":
         raise RuntimeError(f"janus --downlink missing final standalone 'DOWNLINK_OK': {lines[-5:]!r}")
+    if slow_hits[0] >= ok_hits[0]:
+        raise RuntimeError(f"janus --downlink 'DOWNLINK_SLOW_OK' must precede 'DOWNLINK_OK': {lines[-5:]!r}")
 
 
 def verify_gate_downlink(janus_bin, broadcast_bin, invoke):
@@ -635,7 +641,8 @@ def verify_gate_downlink(janus_bin, broadcast_bin, invoke):
     for extra in (("--unexpected",), ("extra",), ("--room", "72")):
         bad = invoke(janus_bin, "--downlink", *extra, timeout=15)
         if (bad.returncode == 0 or bad.stdout or not bad.stderr or
-                "panic:" in bad.stderr or "DOWNLINK_OK" in bad.stdout):
+                "panic:" in bad.stderr or
+                "DOWNLINK_OK" in bad.stdout or "DOWNLINK_SLOW_OK" in bad.stdout):
             raise RuntimeError(f"unexpected janus --downlink arguments accepted {extra!r}: exit={bad.returncode}")
     for bad_args in (
         ("--downlink",),
@@ -644,11 +651,15 @@ def verify_gate_downlink(janus_bin, broadcast_bin, invoke):
         ("--downlink-partial",),
         ("--downlink-partial", "127.0.0.1:1", "extra"),
         ("--downlink-partial", "192.0.2.1:9100"),
+        ("--downlink-slow",),
+        ("--downlink-slow", "127.0.0.1:1", "extra"),
+        ("--downlink-slow", "192.0.2.1:9100"),
     ):
         bad = invoke(broadcast_bin, *bad_args, timeout=15)
         if (bad.returncode == 0 or bad.stdout or not bad.stderr or
                 "panic:" in bad.stderr or
-                "DOWNLINK_SENT" in bad.stdout or "DOWNLINK_PARTIAL" in bad.stdout):
+                "DOWNLINK_SENT" in bad.stdout or "DOWNLINK_PARTIAL" in bad.stdout or
+                "DOWNLINK_SLOW_PARTIAL" in bad.stdout):
             raise RuntimeError(
                 f"unexpected roma-broadcast downlink arguments accepted {bad_args!r}: exit={bad.returncode}"
             )
@@ -661,7 +672,7 @@ def verify_janus_help(janus_bin, invoke):
     combined = (res.stdout or "") + (res.stderr or "")
     if res.returncode != 0 or "panic:" in combined or not combined.strip():
         raise RuntimeError(f"janus-room --help failed: exit={res.returncode}")
-    for forbidden in ("GUILD_OK", "DOWNLINK_OK", "PLAYER OK", "DONE ", "RESUMED "):
+    for forbidden in ("GUILD_OK", "DOWNLINK_OK", "DOWNLINK_SLOW_OK", "PLAYER OK", "DONE ", "RESUMED "):
         if forbidden in combined:
             raise RuntimeError(f"janus-room --help unexpectedly emitted {forbidden!r}")
 
@@ -1136,10 +1147,12 @@ def check(package, *, scope="full"):
         janus_only.mkdir()
         lonely_janus = shutil.copy(package / "janus-room", janus_only / "janus-room")
         missing_sibling = invoke(lonely_janus, "--downlink", timeout=15)
-        if (missing_sibling.returncode == 0 or "DOWNLINK_OK" in missing_sibling.stdout or
+        if (missing_sibling.returncode == 0 or
+                "DOWNLINK_OK" in missing_sibling.stdout or
+                "DOWNLINK_SLOW_OK" in missing_sibling.stdout or
                 "panic:" in missing_sibling.stderr or not missing_sibling.stderr):
             raise RuntimeError(f"janus --downlink without sibling roma-broadcast accepted: {missing_sibling}")
-        print("dual-gateway direct broadcast downlink, isolation and partial-failure checks OK")
+        print("dual-gateway direct broadcast downlink, isolation, partial-failure and slow-peer checks OK")
 
         verify_janus_help(package / "janus-room", invoke)
         print("janus-room --help exit 0 OK")

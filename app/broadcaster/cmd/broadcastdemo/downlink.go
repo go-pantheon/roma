@@ -86,7 +86,70 @@ func parseLoopbackDownlinkGates(raw string) ([]string, error) {
 	return gates, nil
 }
 
-func runDownlink(ctx context.Context, rawGates string, partialMode bool, out io.Writer) (err error) {
+type downlinkMode int
+
+const (
+	downlinkHealthy downlinkMode = iota
+	downlinkPartial
+	downlinkSlow
+)
+
+type downlinkSpec struct {
+	text      string
+	want      []downlink.Status
+	marker    string
+	expectErr bool
+}
+
+func specForDownlinkMode(mode downlinkMode) (downlinkSpec, error) {
+	switch mode {
+	case downlinkHealthy:
+		return downlinkSpec{
+			text:   "公告一",
+			want:   []downlink.Status{downlink.StatusQueued, downlink.StatusQueued},
+			marker: "DOWNLINK_SENT",
+		}, nil
+	case downlinkPartial:
+		return downlinkSpec{
+			text:      "公告二",
+			want:      []downlink.Status{downlink.StatusQueued, downlink.StatusUnknown},
+			marker:    "DOWNLINK_PARTIAL",
+			expectErr: true,
+		}, nil
+	case downlinkSlow:
+		return downlinkSpec{
+			text:      "公告三",
+			want:      []downlink.Status{downlink.StatusQueued, downlink.StatusPartial},
+			marker:    "DOWNLINK_SLOW_PARTIAL",
+			expectErr: true,
+		}, nil
+	default:
+		return downlinkSpec{}, fmt.Errorf("未知直连广播模式：%d", mode)
+	}
+}
+
+func verifyDownlinkResult(spec downlinkSpec, report downlink.Report, rpcErr error) error {
+	if spec.expectErr {
+		if rpcErr == nil {
+			return fmt.Errorf("部分失败模式预期返回错误，实际成功，结果 %v", report.Results)
+		}
+		if errors.Is(rpcErr, downlink.ErrUnavailable) {
+			return fmt.Errorf("部分失败模式未获取有效每网关回执：%w", rpcErr)
+		}
+	} else if rpcErr != nil {
+		return fmt.Errorf("直连全服广播失败（结果 %v）：%w", report.Results, rpcErr)
+	}
+	if !slices.Equal(report.Results, spec.want) {
+		return fmt.Errorf("每网关回执不符：实际 %v，预期 %v", report.Results, spec.want)
+	}
+	return nil
+}
+
+func runDownlink(ctx context.Context, rawGates string, mode downlinkMode, out io.Writer) (err error) {
+	spec, err := specForDownlinkMode(mode)
+	if err != nil {
+		return err
+	}
 	gates, err := parseLoopbackDownlinkGates(rawGates)
 	if err != nil {
 		return err
@@ -147,39 +210,20 @@ func runDownlink(ctx context.Context, rawGates string, partialMode bool, out io.
 	pubClient := broadcasterclient.NewPublisher(conn)
 	callCtx := xcontext.AppendToServerContext(ctx, xcontext.CtxColor, downlinkColor, xcontext.CtxSID, downlinkSID)
 
-	text := "公告一"
-	want := []downlink.Status{downlink.StatusQueued, downlink.StatusQueued}
-	marker := "DOWNLINK_SENT"
-	if partialMode {
-		text = "公告二"
-		want = []downlink.Status{downlink.StatusQueued, downlink.StatusUnknown}
-		marker = "DOWNLINK_PARTIAL"
-	}
-
 	bodies := []*push.PushBody{{
 		Mod:         downlink.AnnouncementMod,
 		Seq:         downlink.AnnouncementSeq,
 		Obj:         0,
 		DataVersion: 0,
-		Data:        []byte(text),
+		Data:        []byte(spec.text),
 	}}
 	report, rpcErr := pubClient.BroadcastWithReport(callCtx, bodies)
-	if partialMode {
-		if rpcErr == nil {
-			return fmt.Errorf("部分失败模式预期返回错误，实际成功，结果 %v", report.Results)
-		}
-		if errors.Is(rpcErr, downlink.ErrUnavailable) {
-			return fmt.Errorf("部分失败模式未获取有效每网关回执：%w", rpcErr)
-		}
-	} else if rpcErr != nil {
-		return fmt.Errorf("直连全服广播失败（结果 %v）：%w", report.Results, rpcErr)
-	}
-	if !slices.Equal(report.Results, want) {
-		return fmt.Errorf("每网关回执不符：实际 %v，预期 %v", report.Results, want)
+	if err := verifyDownlinkResult(spec, report, rpcErr); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintln(out, marker)
+	_, err = fmt.Fprintln(out, spec.marker)
 	return err
 }
