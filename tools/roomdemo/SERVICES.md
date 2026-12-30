@@ -425,7 +425,7 @@ printf '%s\n' '{"uid":42,"store":"GooglePlay","transaction":"<original-transacti
 
 ### 网关直连广播多传输接入（TCP/WS/KCP）与三标记核对（R75）
 
-- **统一三传输挂接与不变量**：R75 仅涉及 Janus 与 Roma（固定 `fabrica-net` `247dba6`、公开公告协议 `mod=7, seq=1, obj=0, data_version=0` 及其他仓位不变）。Janus 统一经正式 `afterBroadcastConnect`/`afterBroadcastDisconnect` 挂接 TCP、WS、KCP 三传输（共用同一 `Service`）：连接建立后先 `RegisterPublication` 再 `RegisterBroadcastWorker`，任一步失败不得残留登记；断连时按 Worker 引用精确注销；完整保留原会话授权、WS Origin 校验、跨协议同 UID 换代 guard（`PushGuarded`/`BeforeWrite`）与 R71 有界工作池。
+- **统一三传输挂接与不变量**：R75 仅涉及 Janus 与 Roma（保持 Janus `deps/fabrica-net` `247dba6`、Roma `deps/fabrica-net` `7567678`、公开公告协议 `mod=7, seq=1, obj=0, data_version=0` 及其他仓位不变）。Janus 统一经正式 `afterBroadcastConnect`/`afterBroadcastDisconnect` 挂接 TCP、WS、KCP 三传输（共用同一 `Service`）：连接建立后先 `RegisterPublication` 再 `RegisterBroadcastWorker`，任一步失败不得残留登记；断连时按 Worker 引用精确注销；完整保留原会话授权、WS Origin 校验、跨协议同 UID 换代 guard（`PushGuarded`/`BeforeWrite`）与 R71 有界工作池。
 - **复用 `--downlink` 三步与端口分配**：不新增 CLI 参数，复用 `./roomdemo/janus-room --downlink` 与同目录 `roma-broadcast` 静态双网关原三步；端口采用方案 2（TCP/WS 仅遇 `EADDRINUSE` 在清理成功后有界重试最多 3 次，KCP 构造即绑定 `:0` 取实际地址，处理上下文取消并按逆序清理）：
   1. `gw1` 在原匹配 TCP 之外增加同域（`blue`/SID `1`）不同 UID 的真实 WS（原生帧）与 KCP（单 smux 流）客户端，三协议与原 TCP 共用同一 `Service`；第一步 `roma-broadcast --downlink` 发送 `"公告一"`，`gw1` 三端（TCP/WS/KCP）与 `gw2` 真实 TCP 各解密核验 `mod=7, seq=1` `"公告一"` 恰一次；随后真实断开 `gw1` WS 并等待广播登记数下降。
   2. 第二步 `roma-broadcast --downlink-partial` 将 `gw2` 替换为未监听端口发送 `"公告二"`，核对 `[queued,unknown]`、无重发以及 `gw1` 剩余 TCP 与 KCP 各实收一次（已断开 WS 零投递）。

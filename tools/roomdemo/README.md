@@ -1,12 +1,12 @@
-# Go Pantheon R74 · 本地演示与开发服务客户端
+# Go Pantheon · 本地演示与开发服务客户端
 
 预编译包适用于 macOS Apple Silicon，需 Python 3.9 或以上版本。十二种本地模式（默认双人房间模式与十一种显式本地模式：`--player`、`--player-idle`、`--inventory`、`--admin`、`--unlock`、`--broadcast`、`--guild`、`--guild-health`、`--mercury`、`--sid`、`--multi-sid`）只使用本机回环端口，无需联网、Go、Git、数据库、证书文件或项目源码。`--inspect` 和 `--service` 都会登录开发服务，只有 `--service` 会发起房间业务写入。
 
-附带 [Janus 注册配置检查器](SERVICES.md#自定义网关部署)、Roma/Lares 多地址 etcd 注册预检入口（见 [多地址 etcd 注册配置](SERVICES.md#多地址-etcd-注册配置)）、离线多服务配置生成与脱敏预览入口（见 [离线多服务配置生成与校验](#离线多服务配置生成与校验)）、双不可变 Secret 部署配置自检入口（见 [双不可变 Secret 部署配置自检](#双不可变-secret-部署配置自检)）、Lares Account 受控安全模板与使用说明（见 [Lares Account 配置模板与端口对齐](#lares-account-配置模板与端口对齐)）、新结算订单自动兑现离线核对入口（见 [结算订单自动兑现配置](SERVICES.md#结算订单自动兑现配置)）、双网关全服公开广播直连下行核对入口（见 [全服公开广播直连网关下行配置](SERVICES.md#全服公开广播直连网关下行配置)）、公会独立域同宿本地核对入口（见 [公会独立域与 Room 同宿部署配置](SERVICES.md#公会独立域与-room-同宿部署配置)）、服务端权威选服与错服隔离核对入口（见 [服务端权威选服与错服隔离（R73）](SERVICES.md#服务端权威选服与错服隔离r73)）以及多服隔离与受控跨服只读核对入口（见 [多服隔离与受控跨服只读（R74）](SERVICES.md#多服隔离与受控跨服只读r74)）。
+附带 [Janus 注册配置检查器](SERVICES.md#自定义网关部署)、Roma/Lares 多地址 etcd 注册预检入口（见 [多地址 etcd 注册配置](SERVICES.md#多地址-etcd-注册配置)）、离线多服务配置生成与脱敏预览入口（见 [离线多服务配置生成与校验](#离线多服务配置生成与校验)）、双不可变 Secret 部署配置自检入口（见 [双不可变 Secret 部署配置自检](#双不可变-secret-部署配置自检)）、Lares Account 受控安全模板与使用说明（见 [Lares Account 配置模板与端口对齐](#lares-account-配置模板与端口对齐)）、新结算订单自动兑现离线核对入口（见 [结算订单自动兑现配置](SERVICES.md#结算订单自动兑现配置)）、双网关全服公开广播直连下行核对入口（见 [全服公开广播直连网关下行配置](SERVICES.md#全服公开广播直连网关下行配置) 与 [网关直连广播多传输接入（TCP/WS/KCP）与三标记核对（R75）](SERVICES.md#网关直连广播多传输接入tcpwskcp与三标记核对r75)）、公会独立域同宿本地核对入口（见 [公会独立域与 Room 同宿部署配置](SERVICES.md#公会独立域与-room-同宿部署配置)）、服务端权威选服与错服隔离核对入口（见 [服务端权威选服与错服隔离（R73）](SERVICES.md#服务端权威选服与错服隔离r73)）以及多服隔离与受控跨服只读核对入口（见 [多服隔离与受控跨服只读（R74）](SERVICES.md#多服隔离与受控跨服只读r74)）。
 
 ## 运行本地演示
 
-R74 中间交付直接提供独立自足的 `roomdemo/` 目录（不附带 `.tar.gz` 归档，验收时复制到全新空目录即可独立运行）。在该目录的父目录直接执行下列命令（首条命令执行完整本地归并检查）：
+当前交付直接提供独立自足的 `roomdemo/` 目录（不附带 `.tar.gz` 归档，验收时复制到全新空目录即可独立运行）。在该目录的父目录直接执行下列命令（首条命令执行完整本地归并检查）：
 
 ```sh
 python3 -B roomdemo/check.py roomdemo
@@ -620,7 +620,7 @@ python3 -B roomdemo/registry/config_check.py
 新旧入口与协议约束：
 
 - **仅扩展全服公开 `Broadcast`**：默认未设置 `PANTHEON_BROADCAST_GATES` 时，Broadcaster 沿原 Redis `gate.broadcast.message` 发布，HTTP 与 gRPC 行为保持不变。启用 `PANTHEON_BROADCAST_GATES`（1–16 个唯一受信静态 `IPv4:port`）后，仅 Broadcaster 原授权 gRPC `Broadcast` 改为逐网关一次有界直连 Janus gRPC `PushService.Push`（无业务重试，不回落 Redis），HTTP `Broadcast` 启用期明确返回 501 拒绝（避免丢失按网关回执），单推 `Push` 与多播 `Multicast` 不变。
-- **冻结公开公告下行契约（R52 首次冻结，R58 正式登记，R75 扩展至 TCP/WS/KCP；既有线格式与 gitlink 冻结）**：R52 最初冻结该公开公告下行契约，R58 已在顶层 `api/api-client`（`d96efe8`）与随包 `roomdemo/contract/`（`packet/packet.proto`、`module/modules.proto`、`sequence/announcement.proto`、`docs/client-frames.{json,md}`）正式登记 `ModuleID.Announcement=7` 与 `AnnouncementSeq.PublicNotice=1`；R75 固定 `fabrica-net` `247dba6` 不动，既有 `Packet` 线格式、模块 `1..6` 及三仓全部子模块 gitlink 保持冻结不变。两侧严格校验单条公开公告专用 `Packet`：`mod=7`（不占用客户端既有 `1..6` 或握手）、`seq=1`、`obj=0`、`data_version=0`、`data` 为 `1..1024` 字节合法 UTF-8 纯文本且不含控制字符，私信及一切其他载荷均拒绝。`PushRequest.body` 直接投影，通过单值 gRPC metadata `x-pantheon-color`（`[a-z][a-z0-9-]{0,31}`）与 `x-pantheon-sid`（规范正 `int64`）精确匹配已认证存活的 TCP、WS、KCP 会话（当前 Lares 签发本服正 `ServerId`，公开广播 `SID` 用于范围匹配，旧零票仅在 `PANTHEON_SID` 默认未显式配置且 `CS` 为 `0` 或 `1` 时按兼容条件映射至 `1`）。
+- **冻结公开公告下行契约（R52 首次冻结，R58 正式登记，R75 扩展至 TCP/WS/KCP；既有线格式与 gitlink 冻结）**：R52 最初冻结该公开公告下行契约，R58 已在顶层 `api/api-client`（`d96efe8`）与随包 `roomdemo/contract/`（`packet/packet.proto`、`module/modules.proto`、`sequence/announcement.proto`、`docs/client-frames.{json,md}`）正式登记 `ModuleID.Announcement=7` 与 `AnnouncementSeq.PublicNotice=1`；R75 保持既有子模块指针不变（Janus `deps/fabrica-net` 固定 `247dba6`、Roma `deps/fabrica-net` 固定 `7567678`），既有 `Packet` 线格式、模块 `1..6` 及三仓全部子模块 gitlink 保持冻结不变。两侧严格校验单条公开公告专用 `Packet`：`mod=7`（不占用客户端既有 `1..6` 或握手）、`seq=1`、`obj=0`、`data_version=0`、`data` 为 `1..1024` 字节合法 UTF-8 纯文本且不含控制字符，私信及一切其他载荷均拒绝。`PushRequest.body` 直接投影，通过单值 gRPC metadata `x-pantheon-color`（`[a-z][a-z0-9-]{0,31}`）与 `x-pantheon-sid`（规范正 `int64`）精确匹配已认证存活的 TCP、WS、KCP 会话（当前 Lares 签发本服正 `ServerId`，公开广播 `SID` 用于范围匹配，旧零票仅在 `PANTHEON_SID` 默认未显式配置且 `CS` 为 `0` 或 `1` 时按兼容条件映射至 `1`）。
 - **信任网前提、真实回环与满队边界**：两端均仅限受信隔离内网，由上游完成业务鉴权。Broadcaster 绑定静态受信网关清单，Janus 以 `PANTHEON_GATE_BROADCAST_CALLERS` 校验精确直连 IPv4 白名单（默认禁用、不信任转发头、HTTP Push 永久禁用）。入队计数与状态仅代表写入网关单写队列的结果，不承诺玩家端实收，也不自动重发或补发：上游 Broadcaster 与调用方收到 `partial`（非 `OK`、非 `ErrUnavailable`）或触及单网关期限返回 `unknown` 时禁止自动重发，须按 `BroadcastWithReport` 有序回执定位受影响网关并在下游恢复后由上层业务决定是否另发新公告；下游 Janus 单个或局部慢端队列满或单连接断开均不阻塞同网关其他健康会话（TCP/WS/KCP）及其他绑定流，慢端恢复或注销释放后后续公告自动恢复正常 `queued`。随包 `--downlink` 中 `gw1` 的 TCP/WS/KCP 与 `gw2` 的 TCP 走真实本机回环收发，而 `gw2` 的 16 个满队慢端为受控队列边界替身（不依赖外部网络或 P10）；跨协议同 UID 换代、非法 WS Origin、端口争用、错域、慢/断清理以及确定性 500ms/3s 慢端时序、排空、非法来源与失回执由 Janus 与 Roma 源仓测试覆盖。
 - **历史 R71 适用范围与回退顺序**：R71 仅覆盖 TCP 会话与双标记（`DOWNLINK_SLOW_OK` → `DOWNLINK_OK`），仅适用于回退至 R71–R74 时期；R75 统一覆盖 TCP/WS/KCP 并要求三标记（`DOWNLINK_SLOW_OK` → `DOWNLINK_TRANSPORT_OK` → `DOWNLINK_OK`）。正式环境切回默认 Redis 发布时，必须**先停 Broadcaster 直发（移除 `PANTHEON_BROADCAST_GATES`），再停 Janus 接收（移除 `PANTHEON_GATE_BROADCAST_CALLERS`）**；R75 仅需回退至 R74 时源码切回 Janus `9e1aa9a` 与 Roma `ed8784d`，本地交付目录异常时另建空目录整体回退至 R74 自足交付目录，勿混用各版程序（更早历史回退基线见 [SERVICES.md](SERVICES.md#网关直连广播慢端防护与上游下游恢复r71) 与 [SERVICES.md](SERVICES.md#网关直连广播多传输接入tcpwskcp与三标记核对r75)）。
 
@@ -792,7 +792,7 @@ python3 -B roomdemo/run.py --player
 ./roomdemo/startup/mercury --help
 ```
 
-回退说明：R75 中间交付沿用独立自足 `roomdemo/` 目录（不附 `.tar.gz`，共 60 个文件，完整保留 R74 `--multi-sid`、R73 `--sid` 及既有全部本地模式，不扩展 R76，禁止 P10 与外部网络）。R75 仅更新 Janus 与 Roma（固定 `fabrica-net` `247dba6`、协议与单服/多服配置语义不变），将直连公开广播统一扩展至 TCP/WS/KCP 三传输并要求 `./roomdemo/janus-room --downlink` 严格输出三标记 `DOWNLINK_SLOW_OK` → `DOWNLINK_TRANSPORT_OK` → `DOWNLINK_OK`。R75 源码回退至 R74 基线为 Janus `9e1aa9a`、Roma `ed8784d`（其余仓位保持 Lares `c50ad66`、`api/api-client` `c1092da`、`api/api-server` `efeec52`）；若仅本地交付目录异常，另建空目录整体回退至 R74 自足交付目录，勿混用各版程序。
+回退说明：R75 中间交付沿用独立自足 `roomdemo/` 目录（不附 `.tar.gz`，共 60 个文件，完整保留 R74 `--multi-sid`、R73 `--sid` 及既有全部本地模式，不扩展 R76，禁止 P10 与外部网络）。R75 仅更新 Janus 与 Roma（保持 Janus `deps/fabrica-net` `247dba6`、Roma `deps/fabrica-net` `7567678`、既有协议与单服/多服配置语义不变），将直连公开广播统一扩展至 TCP/WS/KCP 三传输并要求 `./roomdemo/janus-room --downlink` 严格输出三标记 `DOWNLINK_SLOW_OK` → `DOWNLINK_TRANSPORT_OK` → `DOWNLINK_OK`。R75 源码回退至 R74 基线为 Janus `9e1aa9a`、Roma `ed8784d`（其余仓位保持 Lares `c50ad66`、`api/api-client` `c1092da`、`api/api-server` `efeec52`）；若仅本地交付目录异常，另建空目录整体回退至 R74 自足交付目录，勿混用各版程序。
 
 如需自行从源码打包为 `.tar.gz` 归档（可选，解包后再于 `roomdemo/` 的父目录运行 `python3 -B roomdemo/check.py roomdemo`）：
 
