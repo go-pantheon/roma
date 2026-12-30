@@ -16,6 +16,8 @@ import (
 	climod "github.com/go-pantheon/roma/gen/api/client/module"
 	clipkt "github.com/go-pantheon/roma/gen/api/client/packet"
 	cliseq "github.com/go-pantheon/roma/gen/api/client/sequence"
+	"github.com/go-pantheon/roma/mercury/internal/core"
+	"github.com/go-pantheon/roma/mercury/internal/task"
 	guildtask "github.com/go-pantheon/roma/mercury/internal/task/guild"
 	"github.com/go-pantheon/roma/pkg/clientwire"
 	"github.com/stretchr/testify/require"
@@ -450,11 +452,106 @@ func TestBoundedNoticeHistoryAndIdleReceive(t *testing.T) {
 	require.Equal(t, "n2", retained[0].Text)
 	require.Equal(t, "n3", retained[1].Text)
 
-	// Unexpected non-notice packet during idle ReceiveNotice is rejected.
+	// Unexpected non-notice packet during idle ReceiveNotice is rejected and marks desynced.
 	dlg.recv <- mustMarshalPacket(t, &clipkt.Packet{
 		Mod: clientwire.GuildMod, Seq: clientwire.GuildSeqDetail, Index: 1, RouteId: 72, Obj: 72,
 		Data: clientwire.EncodeGuildErrorReply(clientwire.GuildCodeUnavailable),
 	})
 	_, err = w.ReceiveNotice(t.Context())
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrDesynced)
+}
+
+type cancelInRouteTask struct {
+	task.Taskable
+	cancel context.CancelFunc
+}
+
+func (t *cancelInRouteTask) RouteID(w core.Worker) (int64, error) {
+	id, err := t.Taskable.RouteID(w)
+	if err != nil {
+		return 0, err
+	}
+	t.cancel()
+	return id, nil
+}
+
+func TestCancelBeforeDialogSendDoesNotDesync(t *testing.T) {
+	t.Parallel()
+
+	dlg := newScriptedDialog(2, func(req *clipkt.Packet, recv chan<- xnet.Pack) error {
+		recv <- mustMarshalPacket(t, &clipkt.Packet{
+			Mod:     req.Mod,
+			Seq:     req.Seq,
+			Index:   req.Index,
+			RouteId: req.RouteId,
+			Obj:     req.RouteId,
+			Data:    clientwire.EncodeGuildErrorReply(clientwire.GuildCodeNotFound),
+		})
+		return nil
+	})
+	w, err := NewDialogWorker(17, slog.New(slog.DiscardHandler), xnet.DefaultSession(), dlg)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	err = w.Exchange(ctx, &cancelInRouteTask{
+		Taskable: guildtask.NewDetailTask(72, nil),
+		cancel:   cancel,
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, ErrDesynced)
+	require.Empty(t, dlg.sent)
+	require.Zero(t, w.SentMsgCount.Load())
+	require.Zero(t, w.session.CSIndex())
+
+	// Worker remains reusable after pre-send cancellation.
+	gt := guildtask.NewDetailTask(72, nil)
+	require.NoError(t, w.Exchange(t.Context(), gt))
+	reply, ok := gt.Reply()
+	require.True(t, ok)
+	require.Equal(t, clientwire.GuildCodeNotFound, reply.Code)
+	require.Len(t, dlg.sent, 1)
+}
+
+func TestDesyncRetainsFirstErrorAndBlocksWorkerReuse(t *testing.T) {
+	t.Parallel()
+
+	dlg := newScriptedDialog(4, func(req *clipkt.Packet, recv chan<- xnet.Pack) error {
+		recv <- mustMarshalPacket(t, &clipkt.Packet{
+			Mod:     req.Mod,
+			Seq:     req.Seq,
+			Index:   req.Index,
+			RouteId: req.RouteId,
+			Obj:     req.RouteId,
+			Data:    []byte{1, 7}, // invalid business code -> done=true, err!=nil
+		})
+		return nil
+	})
+	w, err := NewDialogWorker(17, slog.New(slog.DiscardHandler), xnet.DefaultSession(), dlg)
+	require.NoError(t, err)
+
+	firstErr := w.Exchange(t.Context(), guildtask.NewDetailTask(72, nil))
+	require.ErrorIs(t, firstErr, ErrDesynced)
+	require.ErrorContains(t, firstErr, "invalid guild reply code=7")
+
+	// Queue a notice that must remain untouched.
+	dlg.recv <- mustMarshalPacket(t, &clipkt.Packet{
+		Mod:  clientwire.AnnouncementMod,
+		Seq:  clientwire.AnnouncementSeq,
+		Data: []byte("未吞公告"),
+	})
+
+	// Even with canceled ctx or invalid task args, first desync error is retained without touching transport.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err2 := w.Exchange(canceledCtx, guildtask.NewCreateTask(0, nil))
+	require.ErrorIs(t, err2, ErrDesynced)
+	require.ErrorContains(t, err2, "invalid guild reply code=7")
+	require.NotErrorIs(t, err2, context.Canceled)
+
+	_, err3 := w.ReceiveNotice(t.Context())
+	require.ErrorIs(t, err3, ErrDesynced)
+	require.ErrorContains(t, err3, "invalid guild reply code=7")
+
+	require.Len(t, dlg.sent, 1)
+	require.Len(t, dlg.recv, 1)
 }

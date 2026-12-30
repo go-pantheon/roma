@@ -84,26 +84,28 @@ func isLowerEvenHex(s string) bool {
 type runtimeGuildDialog struct {
 	xnet.ClientDialog
 
-	ctx     context.Context
-	rt      *guild.Runtime
-	uid     int64
-	sid     int64
-	recv    chan xnet.Pack
-	mu      sync.Mutex
-	binding *guild.Binding
-	boundID int64
-	inject  map[int][]xnet.Pack
-	sendSeq int
+	ctx            context.Context
+	rt             *guild.Runtime
+	uid            int64
+	sid            int64
+	recv           chan xnet.Pack
+	mu             sync.Mutex
+	binding        *guild.Binding
+	boundID        int64
+	inject         map[int][]xnet.Pack
+	dropReplyCalls map[int]bool
+	sendSeq        int
 }
 
 func newRuntimeGuildDialog(ctx context.Context, rt *guild.Runtime, uid, sid int64) *runtimeGuildDialog {
 	return &runtimeGuildDialog{
-		ctx:    ctx,
-		rt:     rt,
-		uid:    uid,
-		sid:    sid,
-		recv:   make(chan xnet.Pack, 16),
-		inject: make(map[int][]xnet.Pack),
+		ctx:            ctx,
+		rt:             rt,
+		uid:            uid,
+		sid:            sid,
+		recv:           make(chan xnet.Pack, 16),
+		inject:         make(map[int][]xnet.Pack),
+		dropReplyCalls: make(map[int]bool),
 	}
 }
 
@@ -111,6 +113,18 @@ func (d *runtimeGuildDialog) queueInjectOnCall(callNum int, frames ...xnet.Pack)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.inject[callNum] = append(d.inject[callNum], frames...)
+}
+
+func (d *runtimeGuildDialog) dropReplyOnCall(callNum int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.dropReplyCalls[callNum] = true
+}
+
+func (d *runtimeGuildDialog) sendCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.sendSeq
 }
 
 func (d *runtimeGuildDialog) Send(raw xnet.Pack) error {
@@ -124,6 +138,8 @@ func (d *runtimeGuildDialog) Send(raw xnet.Pack) error {
 	callNum := d.sendSeq
 	injected := d.inject[callNum]
 	delete(d.inject, callNum)
+	dropReply := d.dropReplyCalls[callNum]
+	delete(d.dropReplyCalls, callNum)
 	b := d.binding
 	boundID := d.boundID
 	d.mu.Unlock()
@@ -140,9 +156,15 @@ func (d *runtimeGuildDialog) Send(raw xnet.Pack) error {
 		b, err = d.rt.Bind(d.ctx, req.RouteId, d.uid, d.sid, req.Seq == guild.SeqCreate)
 		if err != nil {
 			if errors.Is(err, ownership.ErrMissing) {
+				if dropReply {
+					return nil
+				}
 				return d.pushGuildReply(req, clientwire.EncodeGuildErrorReply(clientwire.GuildCodeNotFound))
 			}
 			if errors.Is(err, guild.ErrDependencyUnavailable) {
+				if dropReply {
+					return nil
+				}
 				return d.pushGuildReply(req, clientwire.EncodeGuildErrorReply(clientwire.GuildCodeUnavailable))
 			}
 			return err
@@ -156,6 +178,9 @@ func (d *runtimeGuildDialog) Send(raw xnet.Pack) error {
 	replyData, err := b.Execute(d.ctx, req.Seq, req.Data)
 	if err != nil {
 		return err
+	}
+	if dropReply {
+		return nil
 	}
 	return d.pushGuildReply(req, replyData)
 }
@@ -281,6 +306,10 @@ func runMercuryDemo(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 	}
 
 	if err := verifyMercuryNegativeClientRules(ctx, logger); err != nil {
+		_ = gr.DrainResult()
+		return err
+	}
+	if err := verifyMercuryDesyncAndRecovery(ctx, logger, node, noticeFrames[0]); err != nil {
 		_ = gr.DrainResult()
 		return err
 	}
@@ -500,6 +529,129 @@ func verifyMercuryNegativeClientRules(ctx context.Context, logger *slog.Logger) 
 		if _, err := cli.GuildDetail(ctx, guildDemoID); err == nil {
 			return fmt.Errorf("negative case %s unexpectedly succeeded", tc.name)
 		}
+	}
+	return nil
+}
+
+// verifyMercuryDesyncAndRecovery proves on a real guild.Runtime that a write
+// which succeeds server-side but loses its wire reply marks the old Client
+// desynced (blocking all further sends/reads without consuming buffered frames)
+// and recovers via a new connection + new Client read-only GuildDetail query
+// without duplicating the write.
+func verifyMercuryDesyncAndRecovery(ctx context.Context, logger *slog.Logger, node ownership.Node, staleNotice xnet.Pack) error {
+	store := newMemoryGuildStore(guildDemoID, node)
+	rt := guild.New(store, node)
+
+	staleDlg := newRuntimeGuildDialog(ctx, rt, mercuryLeaderUID, mercuryLeaderSID)
+	defer staleDlg.CloseBinding()
+	staleCli, err := mercuryclient.New(mercuryclient.Config{
+		UID:             mercuryLeaderUID,
+		Logger:          logger,
+		Session:         xnet.DefaultSession(),
+		Dialog:          staleDlg,
+		ExchangeTimeout: 40 * time.Millisecond,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = staleCli.Stop(context.Background()) }()
+
+	// Pre-send validation, pre-send cancel, and idle ReceiveNotice timeout must not desync.
+	if _, err := staleCli.CreateGuild(ctx, 0); err == nil || errors.Is(err, mercuryclient.ErrDesynced) {
+		return fmt.Errorf("pre-send invalid guild ID unexpected err=%w", err)
+	}
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := staleCli.CreateGuild(canceledCtx, guildDemoID); !errors.Is(err, context.Canceled) || errors.Is(err, mercuryclient.ErrDesynced) {
+		return fmt.Errorf("pre-send canceled unexpected err=%w", err)
+	}
+	if _, err := staleCli.ReceiveNotice(ctx); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, mercuryclient.ErrDesynced) {
+		return fmt.Errorf("idle receive notice timeout unexpected err=%w", err)
+	}
+	if staleDlg.sendCount() != 0 {
+		return fmt.Errorf("pre-send controls sent %d frames, want 0", staleDlg.sendCount())
+	}
+
+	// Execute a real CreateGuild write on guild.Runtime, but drop its wire reply.
+	staleDlg.dropReplyOnCall(1)
+	if _, err := staleCli.CreateGuild(ctx, guildDemoID); !errors.Is(err, mercuryclient.ErrDesynced) || !errors.Is(err, context.DeadlineExceeded) {
+		_ = rt.DrainResult()
+		return fmt.Errorf("lost-reply create unexpected err=%w", err)
+	}
+	if saves := len(store.Audit().Saves); saves != 1 {
+		_ = rt.DrainResult()
+		return fmt.Errorf("expected 1 persisted save after lost-reply create, got %d", saves)
+	}
+
+	// Buffer a frame on the stale transport and verify all public operations reject
+	// without touching the transport or swallowing the buffered frame.
+	staleDlg.recv <- staleNotice
+	for _, tc := range []struct {
+		name string
+		call func() error
+	}{
+		{"create", func() error { _, err := staleCli.CreateGuild(ctx, guildDemoID); return err }},
+		{"apply", func() error { _, err := staleCli.ApplyGuild(ctx, guildDemoID); return err }},
+		{"approve", func() error { _, err := staleCli.ApproveGuild(ctx, guildDemoID, mercuryApplicantUID); return err }},
+		{"detail", func() error { _, err := staleCli.GuildDetail(ctx, guildDemoID); return err }},
+		{"receive_notice", func() error { _, err := staleCli.ReceiveNotice(ctx); return err }},
+	} {
+		err := tc.call()
+		if !errors.Is(err, mercuryclient.ErrDesynced) || !errors.Is(err, context.DeadlineExceeded) {
+			_ = rt.DrainResult()
+			return fmt.Errorf("desynced %s unexpected err=%w", tc.name, err)
+		}
+	}
+	if staleDlg.sendCount() != 1 || staleCli.SentCount() != 1 || len(staleDlg.recv) != 1 {
+		_ = rt.DrainResult()
+		return fmt.Errorf("desynced client touched transport: dialogSends=%d clientSends=%d buffered=%d", staleDlg.sendCount(), staleCli.SentCount(), len(staleDlg.recv))
+	}
+	if saves := len(store.Audit().Saves); saves != 1 {
+		_ = rt.DrainResult()
+		return fmt.Errorf("desynced calls mutated store: saves=%d", saves)
+	}
+
+	_ = staleCli.Stop(context.Background())
+	staleDlg.CloseBinding()
+
+	// Recover via a brand-new connection and Client by querying the original guild ID read-only.
+	freshDlg := newRuntimeGuildDialog(ctx, rt, mercuryLeaderUID, mercuryLeaderSID)
+	defer freshDlg.CloseBinding()
+	freshCli, err := mercuryclient.New(mercuryclient.Config{
+		UID:             mercuryLeaderUID,
+		Logger:          logger,
+		Session:         xnet.DefaultSession(),
+		Dialog:          freshDlg,
+		ExchangeTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		_ = rt.DrainResult()
+		return err
+	}
+	defer func() { _ = freshCli.Stop(context.Background()) }()
+
+	recovered, err := freshCli.GuildDetail(ctx, guildDemoID)
+	if err != nil {
+		_ = rt.DrainResult()
+		return fmt.Errorf("recovery guild detail failed: %w", err)
+	}
+	if err := expectGuildOK(recovered, 1, clientwire.GuildRoleLeader, []int64{mercuryLeaderUID}); err != nil {
+		_ = rt.DrainResult()
+		return fmt.Errorf("recovery guild detail reply: %w", err)
+	}
+	if saves := len(store.Audit().Saves); saves != 1 || freshDlg.sendCount() != 1 {
+		_ = rt.DrainResult()
+		return fmt.Errorf("unexpected recovery audit: saves=%d freshSends=%d", saves, freshDlg.sendCount())
+	}
+
+	_ = freshCli.Stop(context.Background())
+	freshDlg.CloseBinding()
+	if err := rt.DrainResult(); err != nil {
+		return fmt.Errorf("recovery runtime drain failed: %w", err)
+	}
+	snap, err := store.Load(guildDemoID)
+	if err != nil || snap.Version != 1 || store.Held() {
+		return fmt.Errorf("unexpected recovery snapshot: version=%d held=%t err=%w", snap.Version, store.Held(), err)
 	}
 	return nil
 }

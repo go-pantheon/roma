@@ -4,6 +4,10 @@
 // Callbacks (OnNotice, OnPush) run synchronously on the receive path without
 // holding internal locks and MUST NOT block. Concurrent or reentrant request /
 // receive calls on the same Client fail fast with ErrBusy instead of deadlocking.
+// Once a send fails or an in-flight request terminates without a validated
+// matching reply, the Client becomes permanently desynced (ErrDesynced) and
+// rejects further guild / ReceiveNotice calls without touching the transport;
+// callers must open a new connection and Client and query state by original ID.
 package client
 
 import (
@@ -28,6 +32,15 @@ const DefaultNoticeLimit = worker.DefaultNoticeLimit
 // idle-receive operation is attempted on a Client that already has an active
 // operation in flight.
 var ErrBusy = errors.New("mercury client busy: concurrent or reentrant operation rejected")
+
+// ErrDesynced indicates that the underlying connection may have lost protocol
+// synchronization after entering transport send (or receiving a corrupt /
+// unexpected stream frame) and MUST NOT be reused. The first failure wraps both
+// ErrDesynced and its underlying cause for errors.Is checks; subsequent calls
+// fail fast with the latched error without reading or writing the transport.
+// Callers must open a new connection and Client and query by original ID rather
+// than automatically retrying uncertain writes.
+var ErrDesynced = worker.ErrDesynced
 
 // Notice is one validated mod=7 public announcement received by the client.
 type Notice = worker.Notice

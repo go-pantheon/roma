@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/hex"
 	"io"
+	"log/slog"
 	"strings"
 	"testing"
 
@@ -86,5 +88,24 @@ func TestMercuryDemoRejectsMalformedStdin(t *testing.T) {
 				t.Fatalf("case %s leaked MERCURY_OK: %q", tc.name, stdout.String())
 			}
 		})
+	}
+}
+
+func TestMercuryDemoDesyncAndRecovery(t *testing.T) {
+	t.Parallel()
+
+	initProfile()
+	noticeRaw, err := proto.Marshal(&clipkt.Packet{
+		Mod:  clientwire.AnnouncementMod,
+		Seq:  clientwire.AnnouncementSeq,
+		Data: []byte("失同步滞留测试公告"),
+	})
+	if err != nil {
+		t.Fatalf("marshal notice: %v", err)
+	}
+	node := newLocalNode(rand.Text())
+	logger := slog.New(slog.DiscardHandler)
+	if err := verifyMercuryDesyncAndRecovery(t.Context(), logger, node, noticeRaw); err != nil {
+		t.Fatalf("verifyMercuryDesyncAndRecovery failed: %v", err)
 	}
 }

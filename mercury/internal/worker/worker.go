@@ -112,6 +112,8 @@ type Worker struct {
 	startTime    time.Time
 	workDuration time.Duration
 
+	desyncErr atomic.Pointer[desyncError]
+
 	CompletedChan chan struct{}
 	completed     atomic.Bool
 	SentMsgCount  atomic.Uint32
@@ -314,17 +316,46 @@ func (w *Worker) isStopped() bool {
 	}
 }
 
+func (w *Worker) desyncedErr() error {
+	if err := w.desyncErr.Load(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (w *Worker) markDesynced(cause error) error {
+	if cause == nil {
+		cause = errors.New("protocol stream desynced")
+	}
+	var already *desyncError
+	if errors.As(cause, &already) {
+		w.desyncErr.CompareAndSwap(nil, already)
+		return w.desyncErr.Load()
+	}
+	next := &desyncError{cause: cause}
+	if w.desyncErr.CompareAndSwap(nil, next) {
+		return next
+	}
+	return w.desyncErr.Load()
+}
+
 func (w *Worker) checkWaitActive(ctx context.Context) error {
 	if w.isStopped() {
 		return xsync.ErrStopByTrigger
 	}
-	return ctx.Err()
+	if ctx != nil {
+		return ctx.Err()
+	}
+	return nil
 }
 
 // Exchange executes one formal request/response exchange on this Worker,
 // delivering interleaved announcements and legacy pushes without resetting the
 // overall wait deadline.
 func (w *Worker) Exchange(ctx context.Context, t task.Taskable) error {
+	if err := w.desyncedErr(); err != nil {
+		return err
+	}
 	if t == nil {
 		return errors.New("task is nil")
 	}
@@ -337,23 +368,27 @@ func (w *Worker) Exchange(ctx context.Context, t task.Taskable) error {
 	return w.exchange(ctx, t)
 }
 
-func (w *Worker) nextPacket(ctx context.Context) (*clipkt.Packet, error) {
+func (w *Worker) nextPacket(ctx context.Context) (*clipkt.Packet, bool, error) {
 	if err := w.checkWaitActive(ctx); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	select {
 	case <-w.StopTriggered():
-		return nil, xsync.ErrStopByTrigger
+		return nil, false, xsync.ErrStopByTrigger
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, false, ctx.Err()
 	case raw, ok := <-w.dialog.Receive():
 		if err := w.checkWaitActive(ctx); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if !ok {
-			return nil, errors.Errorf("tcp client disconnected")
+			return nil, true, errors.Errorf("tcp client disconnected")
 		}
-		return w.decode(raw)
+		pkt, err := w.decode(raw)
+		if err != nil {
+			return nil, true, err
+		}
+		return pkt, false, nil
 	}
 }
 
@@ -361,6 +396,9 @@ func (w *Worker) nextPacket(ctx context.Context) (*clipkt.Packet, error) {
 // idle (without sending a request), reusing decode validation and one overall
 // wait deadline while preserving interleaved legacy 1..6 pushes.
 func (w *Worker) ReceiveNotice(ctx context.Context) (Notice, error) {
+	if err := w.desyncedErr(); err != nil {
+		return Notice{}, err
+	}
 	if w.dialog == nil {
 		return Notice{}, errors.New("client dialog is nil")
 	}
@@ -374,8 +412,11 @@ func (w *Worker) ReceiveNotice(ctx context.Context) (Notice, error) {
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	for {
-		resp, err := w.nextPacket(waitCtx)
+		resp, streamErr, err := w.nextPacket(waitCtx)
 		if err != nil {
+			if streamErr {
+				return Notice{}, w.markDesynced(err)
+			}
 			return Notice{}, err
 		}
 		if climod.ModuleID(resp.Mod) == climod.ModuleID_Announcement {
@@ -399,7 +440,7 @@ func (w *Worker) ReceiveNotice(ctx context.Context) (Notice, error) {
 			}
 			continue
 		}
-		return Notice{}, errors.Errorf("unexpected non-notice packet while idle: mod=%d seq=%d", resp.Mod, resp.Seq)
+		return Notice{}, w.markDesynced(errors.Errorf("unexpected non-notice packet while idle: mod=%d seq=%d", resp.Mod, resp.Seq))
 	}
 }
 
@@ -417,7 +458,7 @@ func (w *Worker) Notices() []Notice {
 }
 
 func (w *Worker) exchange(ctx context.Context, t task.Taskable) error {
-	req, err := w.send(t)
+	req, err := w.sendContext(ctx, t)
 	if err != nil {
 		return err
 	}
@@ -432,8 +473,11 @@ func (w *Worker) exchange(ctx context.Context, t task.Taskable) error {
 	defer cancel()
 	for {
 		done, err := w.receive(waitCtx, t, req)
-		if err != nil || done {
-			return err
+		if err != nil {
+			return w.markDesynced(err)
+		}
+		if done {
+			return nil
 		}
 	}
 }
@@ -453,8 +497,15 @@ func validNext(prev, p *clipkt.Packet) bool {
 }
 
 func (w *Worker) send(t task.Taskable) (*clipkt.Packet, error) {
-	if w.isStopped() {
-		return nil, xsync.ErrStopByTrigger
+	return w.sendContext(context.Background(), t)
+}
+
+func (w *Worker) sendContext(ctx context.Context, t task.Taskable) (*clipkt.Packet, error) {
+	if err := w.desyncedErr(); err != nil {
+		return nil, err
+	}
+	if err := w.checkWaitActive(ctx); err != nil {
+		return nil, err
 	}
 	routeID, err := t.RouteID(w)
 	if err != nil {
@@ -462,6 +513,9 @@ func (w *Worker) send(t task.Taskable) (*clipkt.Packet, error) {
 	}
 
 	pkt := t.CSPacket()
+	if pkt == nil {
+		return nil, errors.New("outbound packet is nil")
+	}
 	pkt.RouteId = routeID
 	if err := validateOutboundPacket(pkt); err != nil {
 		return nil, err
@@ -472,6 +526,9 @@ func (w *Worker) send(t task.Taskable) (*clipkt.Packet, error) {
 	if cur := w.session.CSIndex(); cur < 0 || cur == math.MaxInt32 {
 		return nil, errors.Errorf("packet index out of positive range: current=%d", cur)
 	}
+	if err := w.checkWaitActive(ctx); err != nil {
+		return nil, err
+	}
 	pkt.Index = w.session.IncreaseCSIndex()
 	if pkt.Index <= 0 {
 		return nil, errors.Errorf("packet index must be positive, got %d", pkt.Index)
@@ -481,12 +538,15 @@ func (w *Worker) send(t task.Taskable) (*clipkt.Packet, error) {
 	if err != nil {
 		return nil, errors.Wrapf(err, "Packet marshal failed. uid=%d mod=%d seq=%d", w.UID(), pkt.Mod, pkt.Seq)
 	}
+	if err := w.checkWaitActive(ctx); err != nil {
+		return nil, err
+	}
 
 	w.SentMsgCount.Add(1)
 	task.LogCS(w.log, w.UID(), pkt)
 
 	if err := w.dialog.Send(in); err != nil {
-		return nil, err
+		return nil, w.markDesynced(err)
 	}
 	corr := proto.CloneOf(pkt)
 	if pkt.FragId != 0 && pkt.FragIndex == 0 {
@@ -527,7 +587,7 @@ func validateOutboundPacket(p *clipkt.Packet) error {
 }
 
 func (w *Worker) receive(ctx context.Context, t task.Taskable, req *clipkt.Packet) (done bool, err error) {
-	resp, err := w.nextPacket(ctx)
+	resp, _, err := w.nextPacket(ctx)
 	if err != nil {
 		return false, err
 	}
