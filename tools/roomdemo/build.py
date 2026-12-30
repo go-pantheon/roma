@@ -1,5 +1,7 @@
-"""Build a native, relocatable demo archive from sibling Janus, Lares, deploy and Roma sources."""
+"""Build a native, relocatable demo archive from sibling Janus, Lares, deploy, api-client and Roma sources."""
 import argparse
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -10,6 +12,17 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROMA = HERE.parents[1]
+CONTRACT_FILES = (
+    "packet/packet.proto",
+    "module/modules.proto",
+    "sequence/announcement.proto",
+    "sequence/guild.proto",
+    "docs/client-frames.json",
+    "docs/client-frames.md",
+)
+_FRAME_KEYS = frozenset({"name", "kind", "valid", "packet_hex", "data_hex"})
+_FRAME_KINDS = frozenset({"notice", "guild_request", "guild_reply"})
+_LOWER_HEX = re.compile(r"^(?:[0-9a-f]{2})*$")
 REGISTRY_FILES = (
     "layout.py",
     "registration.py",
@@ -119,9 +132,87 @@ def collect_tracked_account_files(lares):
     return files
 
 
-def build(janus, lares, deploy, output):
+_TOP_LEVEL_FRAME_KEYS = frozenset({"version", "frames"})
+
+
+def _reject_duplicate_json_keys(pairs):
+    obj = {}
+    for key, val in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        obj[key] = val
+    return obj
+
+
+def validate_client_frames_json(content):
+    try:
+        doc = json.loads(content, object_pairs_hook=_reject_duplicate_json_keys)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(f"invalid docs/client-frames.json: {exc}") from exc
+    if not isinstance(doc, dict) or set(doc.keys()) != _TOP_LEVEL_FRAME_KEYS:
+        raise ValueError("docs/client-frames.json must have exact top-level keys version and frames")
+    version = doc["version"]
+    if type(version) is not int or version != 1:
+        raise ValueError("docs/client-frames.json must have integer version=1")
+    frames = doc["frames"]
+    if not isinstance(frames, list) or not frames:
+        raise ValueError("docs/client-frames.json must contain non-empty frames list")
+    valid_notices = set()
+    for idx, frame in enumerate(frames):
+        if not isinstance(frame, dict) or set(frame.keys()) != _FRAME_KEYS:
+            raise ValueError(f"docs/client-frames.json frame[{idx}] has invalid keys")
+        if not isinstance(frame["name"], str) or not frame["name"]:
+            raise ValueError(f"docs/client-frames.json frame[{idx}] has invalid name")
+        if frame["kind"] not in _FRAME_KINDS:
+            raise ValueError(f"docs/client-frames.json frame[{idx}] has invalid kind")
+        if type(frame["valid"]) is not bool:
+            raise ValueError(f"docs/client-frames.json frame[{idx}] has non-bool valid")
+        pkt_hex = frame["packet_hex"]
+        data_hex = frame["data_hex"]
+        if not isinstance(pkt_hex, str) or not pkt_hex or not _LOWER_HEX.fullmatch(pkt_hex):
+            raise ValueError(f"docs/client-frames.json frame[{idx}] has invalid packet_hex")
+        if not isinstance(data_hex, str) or not _LOWER_HEX.fullmatch(data_hex):
+            raise ValueError(f"docs/client-frames.json frame[{idx}] has invalid data_hex")
+        if frame["kind"] == "notice" and frame["valid"]:
+            valid_notices.add(pkt_hex)
+    if len(valid_notices) < 2:
+        raise ValueError("docs/client-frames.json must contain at least 2 distinct valid notice frames")
+
+
+def collect_contract_files(api_client):
+    api_client = Path(api_client)
+    collected = []
+    for rel in CONTRACT_FILES:
+        src = api_client / rel
+        if not src.is_file() or src.is_symlink():
+            raise FileNotFoundError(f"missing authoritative contract file: {src}")
+        raw = src.read_bytes()
+        if rel == "docs/client-frames.json":
+            validate_client_frames_json(raw.decode("utf-8"))
+        digest = hashlib.sha256(raw).hexdigest()
+        collected.append((rel, src, digest))
+    return collected
+
+
+def write_contract_bundle(api_client, dest_dir):
+    dest_dir = Path(dest_dir)
+    collected = collect_contract_files(api_client)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    lines = []
+    for rel, src, digest in sorted(collected, key=lambda item: item[0]):
+        dest = dest_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dest)
+        lines.append(f"{digest}  {rel}\n")
+    (dest_dir / "SHA256SUMS").write_text("".join(lines), encoding="utf-8")
+
+
+def build(janus, lares, deploy, output, api_client=None):
+    if api_client is None:
+        api_client = ROMA.parent / "api/api-client"
     env = dict(os.environ, GOWORK="off", GOTOOLCHAIN="local", CGO_ENABLED="0")
     account_files = collect_tracked_account_files(lares)
+    collect_contract_files(api_client)
     with tempfile.TemporaryDirectory() as tmp:
         package = Path(tmp) / "roomdemo"
         package.mkdir()
@@ -174,6 +265,7 @@ def build(janus, lares, deploy, output):
         if not startup_check_src.is_file() or startup_check_src.is_symlink():
             raise FileNotFoundError(f"missing startup check script: {startup_check_src}")
         shutil.copyfile(startup_check_src, startup_dir / "check.py")
+        write_contract_bundle(api_client, package / "contract")
         with tarfile.open(output, "x:gz") as bundle:
             bundle.add(package, arcname=package.name)
     print(output.resolve())
@@ -184,6 +276,7 @@ if __name__ == "__main__":
     parser.add_argument("--janus", type=Path, default=ROMA.parent / "janus")
     parser.add_argument("--lares", type=Path, default=ROMA.parent / "lares")
     parser.add_argument("--deploy", type=Path, default=ROMA.parent / "deploy")
+    parser.add_argument("--api-client", type=Path, default=ROMA.parent / "api/api-client")
     parser.add_argument("output", type=Path, help="new .tar.gz file")
     args = parser.parse_args()
-    build(args.janus, args.lares, args.deploy, args.output)
+    build(args.janus, args.lares, args.deploy, args.output, api_client=args.api_client)

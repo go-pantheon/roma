@@ -88,7 +88,16 @@ func (t *CommonTask) CSPacket() *clipkt.Packet {
 }
 
 func (t *CommonTask) RouteID(ctx core.Worker) (int64, error) {
-	if t.Mod != climod.ModuleID_Room {
+	switch t.Mod {
+	case climod.ModuleID_Announcement:
+		return 0, errors.New("announcement module is downlink-only")
+	case climod.ModuleID_Guild:
+		if t.ObjectID <= 0 {
+			return 0, errors.Errorf("positive guild ID required for seq=%d", t.Seq)
+		}
+		return t.ObjectID, nil
+	case climod.ModuleID_Room:
+	default:
 		return ctx.UID(), nil
 	}
 	if t.Seq == int32(cliseq.RoomSeq_RoomList) {

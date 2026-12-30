@@ -100,5 +100,70 @@ class StartupPackagingTests(unittest.TestCase):
         self.assertFalse(checker.is_symlink())
 
 
+class ContractPackagingTests(unittest.TestCase):
+    def _make_api_client(self, root: Path):
+        files = {
+            "packet/packet.proto": 'syntax = "proto3";\n',
+            "module/modules.proto": 'syntax = "proto3";\n',
+            "sequence/announcement.proto": 'syntax = "proto3";\n',
+            "sequence/guild.proto": 'syntax = "proto3";\n',
+            "docs/client-frames.md": "# Client Frames\n",
+            "docs/client-frames.json": (
+                '{"version":1,"frames":['
+                '{"name":"notice_1","kind":"notice","valid":true,"packet_hex":"080710012a026131","data_hex":"6131"},'
+                '{"name":"notice_2","kind":"notice","valid":true,"packet_hex":"080710012a026132","data_hex":"6132"}'
+                ']}\n'
+            ),
+        }
+        for rel, content in files.items():
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+
+    def test_writes_contract_tree_and_sha256sums(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "api-client"
+            out = Path(tmp) / "contract"
+            self._make_api_client(src)
+            build.write_contract_bundle(src, out)
+
+            for rel in build.CONTRACT_FILES:
+                self.assertTrue((out / rel).is_file(), rel)
+            sums = (out / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(sums), len(build.CONTRACT_FILES))
+            self.assertEqual([line.split("  ", 1)[1] for line in sums], sorted(build.CONTRACT_FILES))
+
+    def test_rejects_missing_or_invalid_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "api-client"
+            self._make_api_client(src)
+            (src / "docs/client-frames.md").unlink()
+            with self.assertRaises(FileNotFoundError):
+                build.collect_contract_files(src)
+
+        bad_payloads = (
+            '{"version":1,"frames":[{"name":"only_one","kind":"notice","valid":true,"packet_hex":"aa","data_hex":""}]}\n',
+            '{"version":true,"frames":['
+            '{"name":"n1","kind":"notice","valid":true,"packet_hex":"aa","data_hex":""},'
+            '{"name":"n2","kind":"notice","valid":true,"packet_hex":"bb","data_hex":""}]}\n',
+            '{"version":1,"extra":1,"frames":['
+            '{"name":"n1","kind":"notice","valid":true,"packet_hex":"aa","data_hex":""},'
+            '{"name":"n2","kind":"notice","valid":true,"packet_hex":"bb","data_hex":""}]}\n',
+            '{"version":1,"version":1,"frames":['
+            '{"name":"n1","kind":"notice","valid":true,"packet_hex":"aa","data_hex":""},'
+            '{"name":"n2","kind":"notice","valid":true,"packet_hex":"bb","data_hex":""}]}\n',
+            '{"version":1,"frames":['
+            '{"name":"n1","name":"n1b","kind":"notice","valid":true,"packet_hex":"aa","data_hex":""},'
+            '{"name":"n2","kind":"notice","valid":true,"packet_hex":"bb","data_hex":""}]}\n',
+        )
+        for bad_json in bad_payloads:
+            with self.subTest(bad_json=bad_json), tempfile.TemporaryDirectory() as tmp:
+                src = Path(tmp) / "api-client"
+                self._make_api_client(src)
+                (src / "docs/client-frames.json").write_text(bad_json, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    build.collect_contract_files(src)
+
+
 if __name__ == "__main__":
     unittest.main()

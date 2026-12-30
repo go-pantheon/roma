@@ -35,6 +35,14 @@ func LogCS(logger *slog.Logger, uid int64, p *clipkt.Packet) {
 		logger.Info("[REQU]", "frag", p.FragId, "frag_index", p.FragIndex, "frag_count", p.FragCount)
 		return
 	}
+	switch climod.ModuleID(p.Mod) {
+	case climod.ModuleID_Guild:
+		logger.Info("[REQU]", "binary_len", len(p.Data))
+		return
+	case climod.ModuleID_Announcement:
+		logger.Info("[REQU]", "notice_len", len(p.Data))
+		return
+	}
 	if cs, err := codec.UnmarshalCS(p.Mod, p.Seq, p.Data); err != nil {
 		logger.Error("[REQU]", "error", err)
 	} else {
@@ -44,6 +52,14 @@ func LogCS(logger *slog.Logger, uid int64, p *clipkt.Packet) {
 
 func LogSC(logger *slog.Logger, uid int64, p *clipkt.Packet) {
 	logger = logger.With("uid", uid, "index", p.Index, "mod", p.Mod, "seq", p.Seq, "oid", p.Obj)
+	switch climod.ModuleID(p.Mod) {
+	case climod.ModuleID_Announcement:
+		logger.Info("[PUSH]", "notice_len", len(p.Data))
+		return
+	case climod.ModuleID_Guild:
+		logger.Info("[RESP]", "route", p.RouteId, "binary_len", len(p.Data))
+		return
+	}
 	var tag string
 
 	if codec.IsPushSC(climod.ModuleID(p.Mod), p.Seq) {

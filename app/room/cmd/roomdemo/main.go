@@ -60,6 +60,7 @@ type options struct {
 	idle        bool
 	guild       bool
 	guildHealth bool
+	mercury     bool
 }
 
 func parseOptions(args []string, stderr io.Writer) (options, error) {
@@ -69,37 +70,16 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 	idle := flags.Bool("idle", false, "等待首次空闲释放并核验第二代重新激活")
 	guildMode := flags.Bool("guild", false, "运行公会独立演示后端（固定 ID 72）")
 	guildHealthMode := flags.Bool("guild-health", false, "运行公会专库独立健康与降级恢复演示后端（固定 ID 72）")
+	mercuryMode := flags.Bool("mercury", false, "运行正式 Mercury 公告与公会四操作独立演示")
 	if err := flags.Parse(args); err != nil {
 		return options{}, err
 	}
-	var roomSet, idleSet, guildSet, guildHealthSet bool
-	flags.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "room":
-			roomSet = true
-		case "idle":
-			idleSet = true
-		case "guild":
-			guildSet = true
-		case "guild-health":
-			guildHealthSet = true
-		}
-	})
-	const usage = "用法: roma-room (--room 正整数 [--idle] | --guild | --guild-health)"
-	if *guildHealthMode {
-		if roomSet || idleSet || guildSet || flags.NArg() != 0 {
-			return options{}, errors.New(usage)
-		}
-		return options{roomID: guildDemoID, guildHealth: true}, nil
-	}
-	if *guildMode {
-		if roomSet || idleSet || guildHealthSet || flags.NArg() != 0 {
-			return options{}, errors.New(usage)
-		}
-		return options{roomID: guildDemoID, guild: true}, nil
-	}
-	if guildSet || guildHealthSet {
-		return options{}, errors.New(usage)
+	set := make(map[string]bool, 5)
+	flags.Visit(func(f *flag.Flag) { set[f.Name] = true })
+
+	const usage = "用法: roma-room (--room 正整数 [--idle] | --guild | --guild-health | --mercury)"
+	if opts, handled, err := parseStandaloneMode(set, *guildMode, *guildHealthMode, *mercuryMode, flags.NArg(), usage); handled {
+		return opts, err
 	}
 	id, err := strconv.ParseInt(*raw, 10, 64)
 	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != *raw || flags.NArg() != 0 {
@@ -108,10 +88,32 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 	return options{roomID: id, idle: *idle}, nil
 }
 
+func parseStandaloneMode(set map[string]bool, guildMode, guildHealthMode, mercuryMode bool, nArg int, usage string) (options, bool, error) {
+	if !set["guild"] && !set["guild-health"] && !set["mercury"] {
+		return options{}, false, nil
+	}
+	if len(set) != 1 || nArg != 0 {
+		return options{}, true, errors.New(usage)
+	}
+	switch {
+	case mercuryMode:
+		return options{roomID: guildDemoID, mercury: true}, true, nil
+	case guildHealthMode:
+		return options{roomID: guildDemoID, guildHealth: true}, true, nil
+	case guildMode:
+		return options{roomID: guildDemoID, guild: true}, true, nil
+	default:
+		return options{}, true, errors.New(usage)
+	}
+}
+
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	opts, err := parseOptions(args, stderr)
 	if err != nil {
 		return err
+	}
+	if opts.mercury {
+		return runMercuryDemo(ctx, stdin, stdout, stderr)
 	}
 	node := newLocalNode(rand.Text())
 	repo := newMemoryDirectory(opts.roomID, node)

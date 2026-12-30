@@ -363,6 +363,81 @@ def run_guild_health(verbose, root=HERE, ready_timeout=15, step_timeout=20, shut
     print("GUILD_HEALTH_OK", flush=True)
 
 
+def run_mercury(verbose, root=HERE, timeout=30):
+    root = Path(root)
+    janus_bin = root / "janus-room"
+    roma_bin = root / "roma-room"
+    frames_path = root / "contract" / "docs" / "client-frames.json"
+    if not janus_bin.is_file():
+        raise FileNotFoundError(f"缺少可执行文件：{janus_bin.name}")
+    if not roma_bin.is_file():
+        raise FileNotFoundError(f"缺少可执行文件：{roma_bin.name}")
+    if not frames_path.is_file() or frames_path.is_symlink():
+        raise FileNotFoundError(f"缺少权威报文样例：{frames_path.relative_to(root)}")
+    frames_raw = frames_path.read_bytes()
+
+    janus_res = subprocess.run(
+        [janus_bin, "--client-frames"],
+        input=frames_raw,
+        capture_output=True,
+        timeout=timeout,
+    )
+    janus_stderr = (janus_res.stderr or b"").decode("utf-8", errors="replace")
+    try:
+        janus_stdout = (janus_res.stdout or b"").decode("ascii")
+    except UnicodeDecodeError as exc:
+        if verbose or janus_stderr:
+            print(janus_stderr, end="", file=sys.stderr)
+        raise RuntimeError("网关契约校验输出包含非 ASCII 字符") from exc
+
+    valid_janus_lf = bool(janus_stdout) and "\r" not in janus_stdout and janus_stdout.endswith("\n")
+    janus_lines = janus_stdout[:-1].split("\n") if valid_janus_lf else []
+    janus_ok = (
+        janus_res.returncode == 0
+        and "panic:" not in janus_stderr
+        and len(janus_lines) == 3
+        and janus_lines[2] == "CLIENT_FRAMES_OK"
+        and all(re.fullmatch(r"(?:[0-9a-f]{2})+", line) for line in janus_lines[:2])
+        and janus_lines[0] != janus_lines[1]
+    )
+    if verbose or not janus_ok:
+        if janus_stderr:
+            print(janus_stderr, end="", file=sys.stderr)
+    if not janus_ok:
+        raise RuntimeError("网关未确认权威报文样例校验（期望两行小写十六进制公告与 CLIENT_FRAMES_OK）")
+
+    forwarded = f"{janus_lines[0]}\n{janus_lines[1]}\n".encode("ascii")
+    roma_res = subprocess.run(
+        [roma_bin, "--mercury"],
+        input=forwarded,
+        capture_output=True,
+        timeout=timeout,
+    )
+    roma_stderr = (roma_res.stderr or b"").decode("utf-8", errors="replace")
+    roma_stdout = (roma_res.stdout or b"").decode("utf-8", errors="replace")
+    valid_roma_lf = bool(roma_stdout) and "\r" not in roma_stdout and roma_stdout.endswith("\n")
+    roma_lines = roma_stdout[:-1].split("\n") if valid_roma_lf else roma_stdout.splitlines()
+    roma_ok = (
+        roma_res.returncode == 0
+        and "panic:" not in roma_stderr
+        and valid_roma_lf
+        and bool(roma_lines)
+        and roma_lines[-1] == "MERCURY_OK"
+        and roma_lines.count("MERCURY_OK") == 1
+    )
+    if verbose or not roma_ok:
+        if roma_stderr:
+            print(roma_stderr, end="", file=sys.stderr)
+    if not roma_ok:
+        safe_lines = [line for line in roma_lines if "MERCURY_OK" not in line]
+        if safe_lines:
+            print("\n".join(safe_lines), file=sys.stderr)
+        raise RuntimeError("Mercury 客户端演示未确认完成（期望末行 MERCURY_OK）")
+    if roma_lines[:-1]:
+        print("\n".join(roma_lines[:-1]), flush=True)
+    print("MERCURY_OK", flush=True)
+
+
 def interrupt(*_):
     raise KeyboardInterrupt
 
@@ -383,6 +458,7 @@ if __name__ == "__main__":
     mode.add_argument("--broadcast", action="store_true", help="观察单推换址、多播部分失败和全服广播丢回复")
     mode.add_argument("--guild", action="store_true", help="运行公会跨服申请、离线审批、同号隔离与空闲回收重载")
     mode.add_argument("--guild-health", action="store_true", help="运行公会专库独立健康、降级隔离与恢复演示")
+    mode.add_argument("--mercury", action="store_true", help="校验权威报文样例并运行正式 Mercury 公告与公会演示")
     args = parser.parse_args()
     if args.service is not None or args.inspect is not None:
         paths = args.inspect or args.service
@@ -394,11 +470,13 @@ if __name__ == "__main__":
             os.execv(HERE / "roma-service", ["roma-service", *flags, paths[0]])
         except OSError:
             sys.exit("无法启动服务客户端，请检查 roma-service 是否存在且可执行")
-    if (args.player or args.player_idle or args.unlock or args.admin or args.inventory or args.broadcast or args.guild or args.guild_health) and (args.room is not None or args.idle):
+    if (args.player or args.player_idle or args.unlock or args.admin or args.inventory or args.broadcast or args.guild or args.guild_health or args.mercury) and (args.room is not None or args.idle):
         parser.error("--room 和 --idle 仅限房间模式")
     signal.signal(signal.SIGTERM, interrupt)
     try:
-        if args.guild_health:
+        if args.mercury:
+            run_mercury(args.verbose)
+        elif args.guild_health:
             run_guild_health(args.verbose)
         elif args.guild:
             run_guild(args.verbose)

@@ -429,6 +429,7 @@ time.sleep(30)
 
             for conflict in (
                 ("--guild",),
+                ("--mercury",),
                 ("--room", "72"),
                 ("--idle",),
                 ("--player",),
@@ -439,6 +440,112 @@ time.sleep(30)
             ):
                 with self.subTest(conflict=conflict):
                     bad = self._run_cli(pkg, "--guild-health", *conflict)
+                    self.assertEqual(bad.returncode, 2)
+                    self.assertEqual(bad.stdout, "")
+
+
+class RunMercuryOrchestrationTests(unittest.TestCase):
+    def _make_package(self, tmp, roma_body, janus_body, frames_json='{"version":1,"frames":[]}\n'):
+        pkg = Path(tmp)
+        shutil.copy(ROOMDEMO_DIR / "run.py", pkg / "run.py")
+        _write_executable(pkg / "roma-room", f"#!{sys.executable}\n{roma_body}")
+        _write_executable(pkg / "janus-room", f"#!{sys.executable}\n{janus_body}")
+        if frames_json is not None:
+            docs = pkg / "contract" / "docs"
+            docs.mkdir(parents=True, exist_ok=True)
+            (docs / "client-frames.json").write_text(frames_json, encoding="utf-8")
+        return pkg
+
+    def _run_cli(self, pkg, *extra_args, timeout=15):
+        return subprocess.run(
+            [sys.executable, "-I", str(pkg / "run.py"), *extra_args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=timeout,
+        )
+
+    def test_happy_path_forwards_contract_and_two_notice_lines_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            frames_payload = '{"version":1,"frames":[{"name":"n1"}]}\n'
+            got_janus_in = Path(tmp) / "janus.in"
+            got_roma_in = Path(tmp) / "roma.in"
+            janus_body = f"""
+import pathlib, sys
+assert sys.argv[1:] == ["--client-frames"], sys.argv
+pathlib.Path({str(got_janus_in)!r}).write_bytes(sys.stdin.buffer.read())
+sys.stdout.write("080710012a026131\\n080710012a026132\\nCLIENT_FRAMES_OK\\n")
+sys.stdout.flush()
+"""
+            roma_body = f"""
+import pathlib, sys
+assert sys.argv[1:] == ["--mercury"], sys.argv
+pathlib.Path({str(got_roma_in)!r}).write_bytes(sys.stdin.buffer.read())
+sys.stdout.write("MERCURY_OK\\n")
+sys.stdout.flush()
+"""
+            pkg = self._make_package(tmp, roma_body, janus_body, frames_json=frames_payload)
+            res = self._run_cli(pkg, "--mercury")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stderr, "")
+            self.assertEqual(res.stdout, "MERCURY_OK\n")
+            self.assertEqual(got_janus_in.read_text(encoding="utf-8"), frames_payload)
+            self.assertEqual(
+                got_roma_in.read_text(encoding="utf-8"),
+                "080710012a026131\n080710012a026132\n",
+            )
+
+    def test_rejects_bad_janus_or_roma_outputs_and_missing_contract(self):
+        roma_ok = "import sys\nsys.stdout.write('MERCURY_OK\\n')\n"
+        janus_ok = "import sys\nsys.stdout.write('080710012a026131\\n080710012a026132\\nCLIENT_FRAMES_OK\\n')\n"
+        cases = (
+            ("janus_nonzero", roma_ok, janus_ok + "sys.exit(1)\n"),
+            ("janus_panic", roma_ok, "import sys\nsys.stderr.write('panic: x\\n')\n" + janus_ok),
+            ("janus_one_notice", roma_ok, "import sys\nsys.stdout.write('080710012a026131\\nCLIENT_FRAMES_OK\\n')\n"),
+            ("janus_three_notices", roma_ok, "import sys\nsys.stdout.write('aa\\nbb\\ncc\\nCLIENT_FRAMES_OK\\n')\n"),
+            ("janus_missing_marker", roma_ok, "import sys\nsys.stdout.write('aa\\nbb\\nOTHER\\n')\n"),
+            ("janus_uppercase_hex", roma_ok, "import sys\nsys.stdout.write('AA\\nbb\\nCLIENT_FRAMES_OK\\n')\n"),
+            ("janus_odd_hex", roma_ok, "import sys\nsys.stdout.write('aaa\\nbb\\nCLIENT_FRAMES_OK\\n')\n"),
+            ("janus_duplicate_notice", roma_ok, "import sys\nsys.stdout.write('aa\\naa\\nCLIENT_FRAMES_OK\\n')\n"),
+            ("janus_crlf", roma_ok, "import sys\nsys.stdout.write('aa\\r\\nbb\\r\\nCLIENT_FRAMES_OK\\r\\n')\n"),
+            ("roma_nonzero", roma_ok + "sys.exit(1)\n", janus_ok),
+            ("roma_panic", "import sys\nsys.stderr.write('panic: y\\n')\n" + roma_ok, janus_ok),
+            ("roma_missing_marker", "import sys\nsys.stdout.write('DONE\\n')\n", janus_ok),
+            ("roma_duplicate_marker", "import sys\nsys.stdout.write('MERCURY_OK\\nMERCURY_OK\\n')\n", janus_ok),
+        )
+        for name, rb, jb in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                pkg = self._make_package(tmp, rb, jb)
+                res = self._run_cli(pkg, "--mercury")
+                self.assertNotEqual(res.returncode, 0, name)
+                self.assertNotIn("MERCURY_OK", res.stdout, name)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = self._make_package(tmp, roma_ok, janus_ok, frames_json=None)
+            res = self._run_cli(pkg, "--mercury")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertNotIn("MERCURY_OK", res.stdout)
+
+    def test_rejects_mode_conflicts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = self._make_package(tmp, "", "")
+            for conflict in (
+                ("--guild",),
+                ("--guild-health",),
+                ("--room", "72"),
+                ("--idle",),
+                ("--player",),
+                ("--player-idle",),
+                ("--unlock",),
+                ("--admin",),
+                ("--inventory",),
+                ("--broadcast",),
+                ("--service", "service.json"),
+                ("--inspect", "service.json"),
+                ("extra",),
+            ):
+                with self.subTest(conflict=conflict):
+                    bad = self._run_cli(pkg, "--mercury", *conflict)
                     self.assertEqual(bad.returncode, 2)
                     self.assertEqual(bad.stdout, "")
 

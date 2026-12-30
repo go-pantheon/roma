@@ -244,3 +244,9 @@ export PANTHEON_GUILD_MONGO_SOURCE="pantheon_guild:<password>@<host>:27017/panth
 
 - **建连前拦截与一次性快照**：配置加载封装 Kratos `Source.Load` 且不启动真实异步 Watch，在静默默认 `slog` 与标准库 `log` 中完成 `Load → Scan → Close` 后恢复日志；Player 与 Room 在 `schema.Verify` 之前完成必填配置校验，Gate 在控制监听之前完成校验，Settle 在 `pg.NewPool` 之前完成 `init` + 标准输入 `{}` 的坏配置拦截；`xlog.Init` 之后的依赖初始化与失败清理同样受启动日志保护，正常运行前恢复正式日志。
 - **独立包离线校验入口**：随包 `roomdemo/startup/{player,room,settle,broadcaster,gate,account,notice}` 对应七个正式二进制，`python3 -B roomdemo/startup/check.py` 在临时干净环境且不连外网条件下依次验证坏 YAML（`config_load`）、`data` 类型错（`config_scan`）与缺段/空对象 `{}`（`config_required`，含 `settle -conf <tmp> init` 标准输入 `{}`），确认非零退出、精确 `stage=` 与零哨兵泄露，末行输出 `STARTUP_OK`。
+
+### 公告、公会正式协议与 Mercury 客户端验证（R58）
+
+顶层 `api/api-client` 权威契约随包复制到 `roomdemo/contract/`（保持目录结构，含 `packet/packet.proto`、`module/modules.proto`、`sequence/announcement.proto`、`sequence/guild.proto`、`docs/client-frames.{json,md}` 及覆盖全部契约文件的 `SHA256SUMS`），不改动既有 `Packet` 线格式、`1..6` 模块编号或各仓 `api/client` gitlink。
+
+- **独立包离线校验入口**：`python3 -B roomdemo/run.py --mercury`（与全部其他模式互斥）读取 `roomdemo/contract/docs/client-frames.json` 原文送 `janus-room --client-frames` 标准输入，严格核验退出码 `0`、两行小写十六进制公告 `Packet` 与末行 `CLIENT_FRAMES_OK`，随后仅将前两行公告原样转发给 `roma-room --mercury` 标准输入；`roma-room --mercury` 通过外部公开门面 `mercury/client`（复用正式 `Worker.Exchange` 与四公会任务）直连进程内真实 `guild.Runtime`，演练双 UID 四操作、连续公告按序交付、旧 `1..6` 推送保留及错误关联/畸形帧拒绝，末行输出 `MERCURY_OK` 退出 `0`。原有 `--guild`、`--guild-health`、`--downlink` 与 `startup/check.py` 保持不变。

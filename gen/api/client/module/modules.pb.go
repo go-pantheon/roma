@@ -35,6 +35,10 @@ const (
 	ModuleID_Storage ModuleID = 4
 	ModuleID_Hero    ModuleID = 5
 	ModuleID_Room    ModuleID = 6
+	// Announcement downlink module.
+	ModuleID_Announcement ModuleID = 7
+	// Guild module.
+	ModuleID_Guild ModuleID = 8
 )
 
 // Enum value maps for ModuleID.
@@ -47,6 +51,8 @@ var (
 		4: "Storage",
 		5: "Hero",
 		6: "Room",
+		7: "Announcement",
+		8: "Guild",
 	}
 	ModuleID_value = map[string]int32{
 		"ModuleUnspecified": 0,
@@ -56,6 +62,8 @@ var (
 		"Storage":           4,
 		"Hero":              5,
 		"Room":              6,
+		"Announcement":      7,
+		"Guild":             8,
 	}
 )
 
@@ -90,7 +98,7 @@ var File_module_modules_proto protoreflect.FileDescriptor
 
 const file_module_modules_proto_rawDesc = "" +
 	"\n" +
-	"\x14module/modules.proto\x12\x06module*a\n" +
+	"\x14module/modules.proto\x12\x06module*~\n" +
 	"\bModuleID\x12\x15\n" +
 	"\x11ModuleUnspecified\x10\x00\x12\n" +
 	"\n" +
@@ -99,7 +107,9 @@ const file_module_modules_proto_rawDesc = "" +
 	"\x04User\x10\x03\x12\v\n" +
 	"\aStorage\x10\x04\x12\b\n" +
 	"\x04Hero\x10\x05\x12\b\n" +
-	"\x04Room\x10\x06B\x1aZ\x18api/client/module;climodb\x06proto3"
+	"\x04Room\x10\x06\x12\x10\n" +
+	"\fAnnouncement\x10\a\x12\t\n" +
+	"\x05Guild\x10\bB\x1aZ\x18api/client/module;climodb\x06proto3"
 
 var (
 	file_module_modules_proto_rawDescOnce sync.Once

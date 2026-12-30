@@ -12,6 +12,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	climod "github.com/go-pantheon/roma/gen/api/client/module"
+	cliseq "github.com/go-pantheon/roma/gen/api/client/sequence"
 	v1 "github.com/go-pantheon/roma/gen/api/server/broadcaster/service/push/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -22,8 +24,8 @@ const (
 	BroadcastGatesEnv = "PANTHEON_BROADCAST_GATES"
 	MaxGates          = 16
 
-	AnnouncementMod      int32 = 7
-	AnnouncementSeq      int32 = 1
+	AnnouncementMod      int32 = int32(climod.ModuleID_Announcement)
+	AnnouncementSeq      int32 = int32(cliseq.AnnouncementSeq_PublicNotice)
 	MaxAnnouncementBytes       = 1024
 
 	HeaderColor     = "x-pantheon-color"

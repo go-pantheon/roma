@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -23,11 +25,61 @@ import (
 	"github.com/go-pantheon/roma/mercury/internal/job"
 	"github.com/go-pantheon/roma/mercury/internal/job/system"
 	"github.com/go-pantheon/roma/mercury/internal/task"
+	"github.com/go-pantheon/roma/pkg/clientwire"
 	"github.com/pkg/errors"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
+
+const (
+	defaultExchangeTimeout = 10 * time.Second
+	// DefaultNoticeLimit bounds the in-memory recent notice history per Worker.
+	DefaultNoticeLimit = 64
+)
+
+// Notice is one validated mod=7 public announcement received by a Worker.
+type Notice struct {
+	Mod  climod.ModuleID
+	Seq  int32
+	Text string
+	Raw  []byte
+}
+
+// DialogOption configures a Worker created with injected session and dialog.
+type DialogOption func(*Worker)
+
+// WithNoticeHandler registers an ordered callback for validated mod=7 notices.
+func WithNoticeHandler(fn func(Notice)) DialogOption {
+	return func(w *Worker) {
+		w.onNotice = fn
+	}
+}
+
+// WithPushHandler registers an ordered callback for legacy mod 1..6 pushes.
+func WithPushHandler(fn func(*clipkt.Packet)) DialogOption {
+	return func(w *Worker) {
+		w.onPush = fn
+	}
+}
+
+// WithExchangeTimeout overrides the overall per-exchange wait deadline.
+func WithExchangeTimeout(d time.Duration) DialogOption {
+	return func(w *Worker) {
+		if d > 0 {
+			w.exchangeTimeout = d
+		}
+	}
+}
+
+// WithNoticeLimit bounds how many most recent notices are retained in memory.
+func WithNoticeLimit(limit int) DialogOption {
+	return func(w *Worker) {
+		if limit > 0 {
+			w.noticeLimit = limit
+		}
+	}
+}
 
 var _ core.Worker = (*Worker)(nil)
 
@@ -40,14 +92,22 @@ type Worker struct {
 	adminCli *core.AdminClients
 	dialog   xnet.ClientDialog
 
-	taskChan chan task.Taskable
-	partial  *clipkt.Packet // owned by the work loop
+	taskChan          chan task.Taskable
+	partial           *clipkt.Packet // owned by the work loop
+	partialFirstIndex int32          // first fragment index for reply correlation
 
-	userId     int64
-	sid        int64
-	hsInfo     *HandshakeInfo
-	clientUser *climsg.UserProto
-	session    xnet.Session
+	userId          int64
+	sid             int64
+	hsInfo          *HandshakeInfo
+	clientUser      *climsg.UserProto
+	session         xnet.Session
+	exchangeTimeout time.Duration
+
+	noticeMu    sync.Mutex
+	notices     []Notice
+	noticeLimit int
+	onNotice    func(Notice)
+	onPush      func(*clipkt.Packet)
 
 	startTime    time.Time
 	workDuration time.Duration
@@ -57,21 +117,59 @@ type Worker struct {
 	SentMsgCount  atomic.Uint32
 	RecvMsgCount  atomic.Uint32
 	PushMsgCount  atomic.Uint32
+	NoticeCount   atomic.Uint32
 }
 
 func NewWorker(userId int64, logger *slog.Logger) *Worker {
 	w := &Worker{
-		Stoppable:     xsync.NewStopper(time.Second * 10),
-		log:           logger.With("module", fmt.Sprintf("worker-%d", userId)),
-		userId:        userId,
-		sid:           core.ServerId(),
-		hsInfo:        &HandshakeInfo{},
-		session:       xnet.DefaultSession(),
-		taskChan:      make(chan task.Taskable),
-		CompletedChan: make(chan struct{}),
+		Stoppable:       xsync.NewStopper(time.Second * 10),
+		log:             logger.With("module", fmt.Sprintf("worker-%d", userId)),
+		userId:          userId,
+		sid:             core.ServerId(),
+		hsInfo:          &HandshakeInfo{},
+		session:         xnet.DefaultSession(),
+		exchangeTimeout: defaultExchangeTimeout,
+		noticeLimit:     DefaultNoticeLimit,
+		taskChan:        make(chan task.Taskable),
+		CompletedChan:   make(chan struct{}),
 	}
 
 	return w
+}
+
+// NewDialogWorker constructs a formal Worker with an injected session and
+// ClientDialog without reading Mercury global configuration.
+func NewDialogWorker(userID int64, logger *slog.Logger, session xnet.Session, dialog xnet.ClientDialog, opts ...DialogOption) (*Worker, error) {
+	if userID <= 0 {
+		return nil, errors.Errorf("positive user ID required, got %d", userID)
+	}
+	if dialog == nil {
+		return nil, errors.New("client dialog is required")
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if session == nil {
+		session = xnet.DefaultSession()
+	}
+	w := &Worker{
+		Stoppable:       xsync.NewStopper(defaultExchangeTimeout),
+		log:             logger.With("module", fmt.Sprintf("worker-%d", userID)),
+		userId:          userID,
+		hsInfo:          &HandshakeInfo{},
+		session:         session,
+		dialog:          dialog,
+		exchangeTimeout: defaultExchangeTimeout,
+		noticeLimit:     DefaultNoticeLimit,
+		taskChan:        make(chan task.Taskable),
+		CompletedChan:   make(chan struct{}),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(w)
+		}
+	}
+	return w, nil
 }
 
 func (w *Worker) RunSession(ctx context.Context, jobs []*job.Job) (err error) {
@@ -204,15 +302,136 @@ func (w *Worker) work(ctx context.Context, heartbeat <-chan time.Time) error {
 	})
 }
 
+func (w *Worker) isStopped() bool {
+	if w.Stoppable == nil {
+		return false
+	}
+	select {
+	case <-w.StopTriggered():
+		return true
+	default:
+		return false
+	}
+}
+
+func (w *Worker) checkWaitActive(ctx context.Context) error {
+	if w.isStopped() {
+		return xsync.ErrStopByTrigger
+	}
+	return ctx.Err()
+}
+
+// Exchange executes one formal request/response exchange on this Worker,
+// delivering interleaved announcements and legacy pushes without resetting the
+// overall wait deadline.
+func (w *Worker) Exchange(ctx context.Context, t task.Taskable) error {
+	if t == nil {
+		return errors.New("task is nil")
+	}
+	if w.dialog == nil {
+		return errors.New("client dialog is nil")
+	}
+	if err := w.checkWaitActive(ctx); err != nil {
+		return err
+	}
+	return w.exchange(ctx, t)
+}
+
+func (w *Worker) nextPacket(ctx context.Context) (*clipkt.Packet, error) {
+	if err := w.checkWaitActive(ctx); err != nil {
+		return nil, err
+	}
+	select {
+	case <-w.StopTriggered():
+		return nil, xsync.ErrStopByTrigger
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case raw, ok := <-w.dialog.Receive():
+		if err := w.checkWaitActive(ctx); err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, errors.Errorf("tcp client disconnected")
+		}
+		return w.decode(raw)
+	}
+}
+
+// ReceiveNotice explicitly waits for one validated mod=7 announcement while
+// idle (without sending a request), reusing decode validation and one overall
+// wait deadline while preserving interleaved legacy 1..6 pushes.
+func (w *Worker) ReceiveNotice(ctx context.Context) (Notice, error) {
+	if w.dialog == nil {
+		return Notice{}, errors.New("client dialog is nil")
+	}
+	if err := w.checkWaitActive(ctx); err != nil {
+		return Notice{}, err
+	}
+	timeout := w.exchangeTimeout
+	if timeout <= 0 {
+		timeout = defaultExchangeTimeout
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for {
+		resp, err := w.nextPacket(waitCtx)
+		if err != nil {
+			return Notice{}, err
+		}
+		if climod.ModuleID(resp.Mod) == climod.ModuleID_Announcement {
+			w.PushMsgCount.Add(1)
+			w.NoticeCount.Add(1)
+			task.LogSC(w.log, w.UID(), resp)
+			notice := w.deliverNotice(resp)
+			if err := w.checkWaitActive(waitCtx); err != nil {
+				return Notice{}, err
+			}
+			return notice, nil
+		}
+		if codec.IsPushSC(climod.ModuleID(resp.Mod), resp.Seq) {
+			w.PushMsgCount.Add(1)
+			task.LogSC(w.log, w.UID(), resp)
+			if w.onPush != nil {
+				w.onPush(proto.CloneOf(resp))
+			}
+			if err := w.checkWaitActive(waitCtx); err != nil {
+				return Notice{}, err
+			}
+			continue
+		}
+		return Notice{}, errors.Errorf("unexpected non-notice packet while idle: mod=%d seq=%d", resp.Mod, resp.Seq)
+	}
+}
+
+// Notices returns a snapshot copy of the bounded most recent validated mod=7
+// announcements in strict arrival order.
+func (w *Worker) Notices() []Notice {
+	w.noticeMu.Lock()
+	defer w.noticeMu.Unlock()
+	out := make([]Notice, len(w.notices))
+	for i, n := range w.notices {
+		n.Raw = bytes.Clone(n.Raw)
+		out[i] = n
+	}
+	return out
+}
+
 func (w *Worker) exchange(ctx context.Context, t task.Taskable) error {
-	if err := w.send(t); err != nil {
+	req, err := w.send(t)
+	if err != nil {
 		return err
 	}
 	if w.partial != nil {
 		return nil
 	}
+	timeout := w.exchangeTimeout
+	if timeout <= 0 {
+		timeout = defaultExchangeTimeout
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	for {
-		done, err := w.receive(ctx, t)
+		done, err := w.receive(waitCtx, t, req)
 		if err != nil || done {
 			return err
 		}
@@ -233,73 +452,185 @@ func validNext(prev, p *clipkt.Packet) bool {
 		p.Mod == prev.Mod && p.Seq == prev.Seq && p.RouteId == prev.RouteId && p.ConnId == prev.ConnId && p.DataVersion == prev.DataVersion
 }
 
-func (w *Worker) send(t task.Taskable) (err error) {
+func (w *Worker) send(t task.Taskable) (*clipkt.Packet, error) {
+	if w.isStopped() {
+		return nil, xsync.ErrStopByTrigger
+	}
 	routeID, err := t.RouteID(w)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	pkt := t.CSPacket()
 	pkt.RouteId = routeID
+	if err := validateOutboundPacket(pkt); err != nil {
+		return nil, err
+	}
 	if !validNext(w.partial, pkt) {
-		return errors.New("invalid fragment sequence")
+		return nil, errors.New("invalid fragment sequence")
+	}
+	if cur := w.session.CSIndex(); cur < 0 || cur == math.MaxInt32 {
+		return nil, errors.Errorf("packet index out of positive range: current=%d", cur)
 	}
 	pkt.Index = w.session.IncreaseCSIndex()
+	if pkt.Index <= 0 {
+		return nil, errors.Errorf("packet index must be positive, got %d", pkt.Index)
+	}
 
 	in, err := proto.Marshal(pkt)
 	if err != nil {
-		err = errors.Wrapf(err, "Packet marshal failed. uid=%d mod=%d seq=%d", w.UID(), pkt.Mod, pkt.Seq)
-		return
+		return nil, errors.Wrapf(err, "Packet marshal failed. uid=%d mod=%d seq=%d", w.UID(), pkt.Mod, pkt.Seq)
 	}
 
 	w.SentMsgCount.Add(1)
 	task.LogCS(w.log, w.UID(), pkt)
 
 	if err := w.dialog.Send(in); err != nil {
-		return err
+		return nil, err
+	}
+	corr := proto.CloneOf(pkt)
+	if pkt.FragId != 0 && pkt.FragIndex == 0 {
+		w.partialFirstIndex = pkt.Index
 	}
 	w.partial = nil
 	if pkt.FragIndex+1 < pkt.FragCount {
 		w.partial = pkt
+	} else if pkt.FragId != 0 {
+		corr.Index = w.partialFirstIndex
+		w.partialFirstIndex = 0
+	}
+	return corr, nil
+}
+
+func validateOutboundPacket(p *clipkt.Packet) error {
+	if p == nil {
+		return errors.New("outbound packet is nil")
+	}
+	switch climod.ModuleID(p.Mod) {
+	case climod.ModuleID_Announcement:
+		return errors.New("announcement module is downlink-only")
+	case climod.ModuleID_Guild:
+		if p.RouteId <= 0 {
+			return errors.Errorf("guild packet requires positive route_id, got %d", p.RouteId)
+		}
+		if p.Obj != 0 {
+			return errors.Errorf("guild request obj must be zero, got %d", p.Obj)
+		}
+		if err := clientwire.ValidateGuildPacketHeader(p); err != nil {
+			return err
+		}
+		if _, ok := clientwire.DecodeGuildRequest(p.Seq, p.Data); !ok {
+			return errors.Errorf("invalid guild request payload for seq=%d", p.Seq)
+		}
 	}
 	return nil
 }
 
-func (w *Worker) receive(ctx context.Context, t task.Taskable) (done bool, err error) {
-	var resp *clipkt.Packet
+func (w *Worker) receive(ctx context.Context, t task.Taskable, req *clipkt.Packet) (done bool, err error) {
+	resp, err := w.nextPacket(ctx)
+	if err != nil {
+		return false, err
+	}
 
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
-	select {
-	case <-w.StopTriggered():
-		return false, xsync.ErrStopByTrigger
-	case <-ctx.Done():
-		return false, ctx.Err()
-	case bytes, ok := <-w.dialog.Receive():
-		if !ok {
-			return false, errors.Errorf("tcp client disconnected")
-		}
-
-		if resp, err = w.decode(bytes); err != nil {
+	if climod.ModuleID(resp.Mod) == climod.ModuleID_Announcement {
+		w.PushMsgCount.Add(1)
+		w.NoticeCount.Add(1)
+		task.LogSC(w.log, w.UID(), resp)
+		w.deliverNotice(resp)
+		if err := w.checkWaitActive(ctx); err != nil {
 			return false, err
 		}
+		return false, nil
 	}
 
 	isPush := codec.IsPushSC(climod.ModuleID(resp.Mod), resp.Seq)
 	if isPush {
 		w.PushMsgCount.Add(1)
-	} else {
-		w.RecvMsgCount.Add(1)
-	}
-
-	task.LogSC(w.log, w.UID(), resp)
-
-	if isPush {
+		task.LogSC(w.log, w.UID(), resp)
+		if w.onPush != nil {
+			w.onPush(proto.CloneOf(resp))
+		}
+		if err := w.checkWaitActive(ctx); err != nil {
+			return false, err
+		}
 		return false, nil
 	}
 
+	w.RecvMsgCount.Add(1)
+	task.LogSC(w.log, w.UID(), resp)
+	if err := validateResponseCorrelation(req, resp); err != nil {
+		return false, err
+	}
+
 	return true, t.Receive(w, resp)
+}
+
+func (w *Worker) deliverNotice(resp *clipkt.Packet) Notice {
+	n := Notice{
+		Mod:  climod.ModuleID(resp.Mod),
+		Seq:  resp.Seq,
+		Text: string(resp.Data),
+		Raw:  bytes.Clone(resp.Data),
+	}
+	limit := w.noticeLimit
+	if limit <= 0 {
+		limit = DefaultNoticeLimit
+	}
+	w.noticeMu.Lock()
+	w.notices = append(w.notices, n)
+	if len(w.notices) > limit {
+		excess := len(w.notices) - limit
+		copy(w.notices, w.notices[excess:])
+		clear(w.notices[limit:])
+		w.notices = w.notices[:limit]
+	}
+	w.noticeMu.Unlock()
+	out := Notice{
+		Mod:  n.Mod,
+		Seq:  n.Seq,
+		Text: n.Text,
+		Raw:  bytes.Clone(n.Raw),
+	}
+	if w.onNotice != nil {
+		w.onNotice(Notice{
+			Mod:  out.Mod,
+			Seq:  out.Seq,
+			Text: out.Text,
+			Raw:  bytes.Clone(out.Raw),
+		})
+	}
+	return out
+}
+
+func validateResponseCorrelation(req, resp *clipkt.Packet) error {
+	if req == nil || resp == nil {
+		return errors.New("missing request or response packet")
+	}
+	if resp.Mod != req.Mod || resp.Seq != req.Seq {
+		return errors.Errorf("response mod/seq mismatch: got <%d-%d> want <%d-%d>", resp.Mod, resp.Seq, req.Mod, req.Seq)
+	}
+	if climod.ModuleID(req.Mod) == climod.ModuleID_Guild {
+		if resp.Index != req.Index || resp.Index <= 0 {
+			return errors.Errorf("guild response index mismatch: got %d want %d", resp.Index, req.Index)
+		}
+		if resp.ConnId != req.ConnId {
+			return errors.Errorf("guild response conn_id mismatch: got %d want %d", resp.ConnId, req.ConnId)
+		}
+		if resp.RouteId != req.RouteId || resp.Obj != req.RouteId {
+			return errors.Errorf("guild response route/obj mismatch: route=%d obj=%d want=%d", resp.RouteId, resp.Obj, req.RouteId)
+		}
+		return nil
+	}
+	if resp.Index != 0 && resp.Index != req.Index {
+		return errors.Errorf("response index mismatch: got %d want %d", resp.Index, req.Index)
+	}
+	if resp.ConnId != 0 && resp.ConnId != req.ConnId {
+		return errors.Errorf("response conn_id mismatch: got %d want %d", resp.ConnId, req.ConnId)
+	}
+	if resp.RouteId != 0 && req.RouteId != 0 && resp.RouteId != req.RouteId {
+		return errors.Errorf("response route mismatch: got %d want %d", resp.RouteId, req.RouteId)
+	}
+	return nil
 }
 
 func (w *Worker) decode(pack []byte) (p *clipkt.Packet, err error) {
@@ -308,6 +639,19 @@ func (w *Worker) decode(pack []byte) (p *clipkt.Packet, err error) {
 	err = proto.Unmarshal(pack, p)
 	if err != nil {
 		return nil, errors.Wrapf(err, "Packet unmarshal failed. uid=%d mod=%d seq=%d", w.UID(), p.Mod, p.Seq)
+	}
+
+	switch climod.ModuleID(p.Mod) {
+	case climod.ModuleID_Announcement:
+		if _, err := clientwire.ValidateAnnouncementPacket(p); err != nil {
+			return nil, errors.Wrapf(err, "invalid announcement packet. uid=%d", w.UID())
+		}
+		return p, nil
+	case climod.ModuleID_Guild:
+		if err := clientwire.ValidateGuildPacketHeader(p); err != nil {
+			return nil, errors.Wrapf(err, "invalid guild packet. uid=%d", w.UID())
+		}
+		return p, nil
 	}
 
 	if p.Compress {
@@ -342,8 +686,10 @@ func decompressPacket(data []byte) ([]byte, error) {
 
 func (w *Worker) Stop(ctx context.Context) error {
 	return w.TurnOff(func() (err error) {
-		if err = w.tcpCli.Stop(ctx); err != nil {
-			return err
+		if w.tcpCli != nil {
+			if err = w.tcpCli.Stop(ctx); err != nil {
+				return err
+			}
 		}
 
 		w.workDuration = time.Since(w.startTime)

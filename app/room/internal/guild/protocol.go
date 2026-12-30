@@ -4,15 +4,18 @@ package guild
 
 import (
 	"encoding/binary"
+
+	climod "github.com/go-pantheon/roma/gen/api/client/module"
+	cliseq "github.com/go-pantheon/roma/gen/api/client/sequence"
 )
 
 const (
-	ModuleID int32 = 8
+	ModuleID int32 = int32(climod.ModuleID_Guild)
 
-	SeqCreate  int32 = 101
-	SeqApply   int32 = 102
-	SeqApprove int32 = 103
-	SeqDetail  int32 = 104
+	SeqCreate  int32 = int32(cliseq.GuildSeq_GuildCreate)
+	SeqApply   int32 = int32(cliseq.GuildSeq_GuildApply)
+	SeqApprove int32 = int32(cliseq.GuildSeq_GuildApprove)
+	SeqDetail  int32 = int32(cliseq.GuildSeq_GuildDetail)
 
 	WireVersion byte = 1
 
