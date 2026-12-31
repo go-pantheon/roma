@@ -98,3 +98,54 @@ func TestLocalStackFullLoopbackLifecycle(t *testing.T) {
 	_, err = http.Get(stack.ReadyURL)
 	require.Error(t, err)
 }
+
+func TestLocalStackMultiSIDMultiGateIsolationAndFailover(t *testing.T) {
+	t.Parallel()
+	stack, err := Start(startup.TopologyOptions{
+		Profile:         "SIM",
+		Color:           "blue",
+		SIDs:            []int64{1, 2},
+		GateCount:       4,
+		GuildEnabled:    true,
+		GuildV2Enabled:  true,
+		PaymentDelivery: false,
+		TimersEnabled:   true,
+		BroadcastMode:   startup.BroadcastModeStatic,
+	})
+	require.NoError(t, err)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, stack.Shutdown(ctx))
+	}()
+
+	require.Len(t, stack.GateAddrs(), 4)
+
+	// SID 1 broadcast is accepted only by SID 1 gates (indices 0, 2) and rejected by SID 2 gates (indices 1, 3).
+	rep1, err := stack.PushAnnouncement(t.Context(), "blue", 1, []byte("sid1-only"))
+	require.NoError(t, err)
+	require.Equal(t, []downlink.Status{
+		downlink.StatusQueued,
+		downlink.StatusRejected,
+		downlink.StatusQueued,
+		downlink.StatusRejected,
+	}, rep1.Results)
+
+	// SID 2 broadcast is accepted only by SID 2 gates (indices 1, 3).
+	rep2, err := stack.PushAnnouncement(t.Context(), "blue", 2, []byte("sid2-only"))
+	require.NoError(t, err)
+	require.Equal(t, []downlink.Status{
+		downlink.StatusRejected,
+		downlink.StatusQueued,
+		downlink.StatusRejected,
+		downlink.StatusQueued,
+	}, rep2.Results)
+
+	// Stopping one gate isolates failure to that gate while healthy sibling still returns queued.
+	stack.gates[0].srv.Stop()
+	_ = stack.gates[0].ln.Close()
+	repFail, err := stack.PushAnnouncement(t.Context(), "blue", 1, []byte("after-gate0-down"))
+	require.NoError(t, err)
+	require.Equal(t, downlink.StatusUnknown, repFail.Results[0])
+	require.Equal(t, downlink.StatusQueued, repFail.Results[2])
+}

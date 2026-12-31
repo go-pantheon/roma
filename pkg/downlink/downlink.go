@@ -21,9 +21,14 @@ import (
 )
 
 const (
-	BroadcastGatesEnv     = "PANTHEON_BROADCAST_GATES"
-	BroadcastDiscoveryEnv = "PANTHEON_BROADCAST_DISCOVERY"
-	MaxGates              = 16
+	BroadcastGatesEnv        = "PANTHEON_BROADCAST_GATES"
+	BroadcastDiscoveryEnv    = "PANTHEON_BROADCAST_DISCOVERY"
+	BroadcastMaxGatesEnv     = "PANTHEON_BROADCAST_MAX_GATES"
+	BroadcastDisableRedisEnv = "PANTHEON_BROADCAST_DISABLE_REDIS"
+
+	DefaultMaxGates = 16
+	MaxGates        = DefaultMaxGates
+	HardMaxGates    = 256
 
 	AnnouncementMod      int32 = int32(climod.ModuleID_Announcement)
 	AnnouncementSeq      int32 = int32(cliseq.AnnouncementSeq_PublicNotice)
@@ -96,14 +101,23 @@ func (r Report) Trailer() metadata.MD {
 // RPC error matches the per-gate statuses. Missing, malformed, or contradictory
 // trailers return ErrUnavailable joined with rpcErr without retrying.
 func ParseReport(md metadata.MD, rpcErr error) (Report, error) {
+	return ParseReportWithLimit(md, rpcErr, MaxGates)
+}
+
+// ParseReportWithLimit validates Broadcaster gRPC trailers against an explicit
+// gate limit in 1..HardMaxGates.
+func ParseReportWithLimit(md metadata.MD, rpcErr error, maxGates int) (Report, error) {
 	unavailable := errors.Join(ErrUnavailable, rpcErr)
+	if maxGates < 1 || maxGates > HardMaxGates {
+		return Report{}, unavailable
+	}
 	gateVals := md.Get(TrailerGates)
 	resultVals := md.Get(TrailerResults)
 	if len(gateVals) != 1 || len(resultVals) != 1 {
 		return Report{}, unavailable
 	}
 	gateCount, err := strconv.Atoi(gateVals[0])
-	if err != nil || gateCount < 1 || gateCount > MaxGates || strconv.Itoa(gateCount) != gateVals[0] {
+	if err != nil || gateCount < 1 || gateCount > maxGates || strconv.Itoa(gateCount) != gateVals[0] {
 		return Report{}, unavailable
 	}
 	parts := strings.Split(resultVals[0], ",")
@@ -137,8 +151,43 @@ const (
 
 // BroadcastConfig holds the validated Broadcaster direct-delivery env settings.
 type BroadcastConfig struct {
-	Mode  BroadcastMode
-	Gates []string
+	Mode     BroadcastMode
+	Gates    []string
+	MaxGates int
+}
+
+// LoadMaxGatesFromEnv reads PANTHEON_BROADCAST_MAX_GATES.
+func LoadMaxGatesFromEnv() (int, error) {
+	return ResolveMaxGates(os.LookupEnv)
+}
+
+// ResolveMaxGates resolves PANTHEON_BROADCAST_MAX_GATES using lookup.
+// Unset returns (DefaultMaxGates, nil); explicit values must be canonical
+// base-10 integers in 1..HardMaxGates.
+func ResolveMaxGates(lookup func(string) (string, bool)) (int, error) {
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	raw, ok := lookup(BroadcastMaxGatesEnv)
+	if !ok {
+		return DefaultMaxGates, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || n > HardMaxGates || strconv.Itoa(n) != raw {
+		return 0, fmt.Errorf("invalid %s: must be canonical integer in 1..%d", BroadcastMaxGatesEnv, HardMaxGates)
+	}
+	return n, nil
+}
+
+func resolveDisableRedis(lookup func(string) (string, bool)) (bool, error) {
+	raw, ok := lookup(BroadcastDisableRedisEnv)
+	if !ok || raw == "0" {
+		return false, nil
+	}
+	if raw == "1" {
+		return true, nil
+	}
+	return false, fmt.Errorf("invalid %s: must be unset, 0, or 1", BroadcastDisableRedisEnv)
 }
 
 // LoadBroadcastDiscoveryFromEnv reads PANTHEON_BROADCAST_DISCOVERY.
@@ -169,10 +218,19 @@ func LoadBroadcastConfigFromEnv() (BroadcastConfig, error) {
 	return ResolveBroadcastConfig(os.LookupEnv)
 }
 
-// ResolveBroadcastConfig validates static and discovery broadcast env variables.
+// ResolveBroadcastConfig validates static, discovery, max-gates, and legacy
+// Redis deprecation broadcast env variables.
 func ResolveBroadcastConfig(lookup func(string) (string, bool)) (BroadcastConfig, error) {
 	if lookup == nil {
 		lookup = os.LookupEnv
+	}
+	maxGates, err := ResolveMaxGates(lookup)
+	if err != nil {
+		return BroadcastConfig{}, err
+	}
+	disableRedis, err := resolveDisableRedis(lookup)
+	if err != nil {
+		return BroadcastConfig{}, err
 	}
 	discovery, err := ResolveBroadcastDiscovery(lookup)
 	if err != nil {
@@ -183,16 +241,19 @@ func ResolveBroadcastConfig(lookup func(string) (string, bool)) (BroadcastConfig
 		if discovery {
 			return BroadcastConfig{}, fmt.Errorf("invalid broadcast config: %s and %s cannot both be set", BroadcastGatesEnv, BroadcastDiscoveryEnv)
 		}
-		gates, err := ParseGates(rawGates)
+		gates, err := ParseGatesWithLimit(rawGates, maxGates)
 		if err != nil {
 			return BroadcastConfig{}, err
 		}
-		return BroadcastConfig{Mode: BroadcastModeStatic, Gates: gates}, nil
+		return BroadcastConfig{Mode: BroadcastModeStatic, Gates: gates, MaxGates: maxGates}, nil
 	}
 	if discovery {
-		return BroadcastConfig{Mode: BroadcastModeDiscovery}, nil
+		return BroadcastConfig{Mode: BroadcastModeDiscovery, MaxGates: maxGates}, nil
 	}
-	return BroadcastConfig{Mode: BroadcastModeRedis}, nil
+	if disableRedis {
+		return BroadcastConfig{}, fmt.Errorf("legacy Redis public broadcast is disabled; set %s=1 or %s", BroadcastDiscoveryEnv, BroadcastGatesEnv)
+	}
+	return BroadcastConfig{Mode: BroadcastModeRedis, MaxGates: maxGates}, nil
 }
 
 // LoadGatesFromEnv reads PANTHEON_BROADCAST_GATES.
@@ -206,14 +267,22 @@ func LoadGatesFromEnv() ([]string, error) {
 	return ParseGates(raw)
 }
 
-// ParseGates parses 1..16 unique trusted static IPv4:port endpoints in fixed order.
+// ParseGates parses 1..MaxGates unique trusted static IPv4:port endpoints in fixed order.
 func ParseGates(raw string) ([]string, error) {
+	return ParseGatesWithLimit(raw, MaxGates)
+}
+
+// ParseGatesWithLimit parses 1..maxGates unique trusted static IPv4:port endpoints in fixed order.
+func ParseGatesWithLimit(raw string, maxGates int) ([]string, error) {
+	if maxGates < 1 || maxGates > HardMaxGates {
+		return nil, fmt.Errorf("invalid %s: max gates %d out of range 1..%d", BroadcastMaxGatesEnv, maxGates, HardMaxGates)
+	}
 	if raw == "" {
 		return nil, fmt.Errorf("invalid %s: empty value", BroadcastGatesEnv)
 	}
 	parts := strings.Split(raw, ",")
-	if len(parts) > MaxGates {
-		return nil, fmt.Errorf("invalid %s: exceeds maximum of %d gates", BroadcastGatesEnv, MaxGates)
+	if len(parts) > maxGates {
+		return nil, fmt.Errorf("invalid %s: exceeds maximum of %d gates", BroadcastGatesEnv, maxGates)
 	}
 	seen := make(map[netip.AddrPort]struct{}, len(parts))
 	gates := make([]string, 0, len(parts))

@@ -5,6 +5,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"log/slog"
+	"sync"
 
 	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/roma/app/broadcaster/internal/core"
@@ -22,10 +23,11 @@ const (
 var ErrInvalidAnnouncement = stderrors.New("invalid public announcement")
 
 type PubDomain struct {
-	pubsub     *data.PubSubManager
-	routeTable *core.RouteTableManager
-	dispatcher *data.GateDispatcher
-	logger     *slog.Logger
+	pubsub         *data.PubSubManager
+	routeTable     *core.RouteTableManager
+	dispatcher     *data.GateDispatcher
+	logger         *slog.Logger
+	legacyWarnOnce sync.Once
 }
 
 func NewPubDomain(pubsub *data.PubSubManager, routeTable *core.RouteTableManager, dispatcher *data.GateDispatcher, logger *slog.Logger) *PubDomain {
@@ -65,6 +67,11 @@ func (r *PubDomain) Broadcast(ctx context.Context, color string, sid int64, bodi
 		_, err := r.BroadcastWithReport(ctx, color, sid, bodies)
 		return err
 	}
+	r.legacyWarnOnce.Do(func() {
+		if r.logger != nil {
+			r.logger.Warn("legacy Redis public broadcast is deprecated; prefer PANTHEON_BROADCAST_DISCOVERY=1")
+		}
+	})
 	msg := toBroadcastMessage(color, sid, bodies)
 	bytes, err := proto.Marshal(msg)
 	if err != nil {

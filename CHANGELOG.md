@@ -3,6 +3,13 @@
 本文件归档历史迭代变更记录、演示入口子命令与回退基线。
 现行系统结构与契约见 [docs/architecture.md](docs/architecture.md)，关键跨服务决策见 [docs/adr/](docs/adr/)。
 
+## R88（2026-12-31）
+
+- 多区服多实例与 Broadcaster 扩容复用：
+  - `pkg/downlink` 新增 `PANTHEON_BROADCAST_MAX_GATES`（默认 `16`、硬上限 `256`）与 `PANTHEON_BROADCAST_DISABLE_REDIS`（显式关闭已弃用的 Redis 公开广播）；提供 `ResolveMaxGates`/`ParseGatesWithLimit`/`ParseReportWithLimit`。
+  - `app/broadcaster/internal/data/discovery.go` 改为**先按 `(profile, color)` 过滤再严格解析**（避免异环境坏注册拖垮本环境广播，同环境坏行仍 fail-closed），并按 `pantheon.boot` 复用 gRPC 长连接、自动驱逐已下线 boot；`domain/pub.go` 对遗留 Redis 公开广播输出单次弃用告警。
+  - `pkg/localstack` 增补双 `SID`（1/2）× 四网关隔离与单网关故障隔离测试。
+
 ## R87（2026-12-31）
 
 - 本地回环集成编排：新增 `pkg/localstack`（基于 R86 `startup.DefaultTopology`/`ValidateTopology` 拉起 `127.0.0.1:0` 回环 gRPC 网关监听、`timers.Runner`+`life.Manager` 与 HTTP `/readyz` 探针，覆盖定时唤醒、双网关直推、单端 `partial` 与跨域 `rejected` 隔离及干净停机）。配合 `verification/localstack/run.py` 实现与 OrbStack k8s（`deploy/local.py`）职责分离的单命令本机回环验收。

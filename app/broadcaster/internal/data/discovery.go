@@ -58,14 +58,42 @@ type GateSnapshotSource interface {
 
 var _ GateSnapshotSource = (*clientv3.Client)(nil)
 
+type pooledGateConn struct {
+	addr string
+	cc   *grpc.ClientConn
+}
+
 type gateDiscovery struct {
 	src      GateSnapshotSource
 	profile  string
 	color    string
 	multiSID bool
 	sid      int64
+	maxGates int
 	timeout  time.Duration
 	dialOpts []grpc.DialOption
+
+	poolMu sync.Mutex
+	pool   map[string]pooledGateConn
+}
+
+func (g *gateDiscovery) effectiveMaxGates() int {
+	if g.maxGates >= 1 && g.maxGates <= downlink.HardMaxGates {
+		return g.maxGates
+	}
+	return downlink.MaxGates
+}
+
+func (g *gateDiscovery) closePool() {
+	g.poolMu.Lock()
+	conns := g.pool
+	g.pool = make(map[string]pooledGateConn)
+	g.poolMu.Unlock()
+	for _, entry := range conns {
+		if entry.cc != nil {
+			_ = entry.cc.Close()
+		}
+	}
 }
 
 type discoveredGate struct {
@@ -75,8 +103,9 @@ type discoveredGate struct {
 }
 
 // NewDiscoveryGateDispatcher constructs a GateDispatcher that reads one bounded,
-// consistent etcd prefix snapshot per Broadcast batch, dials matched gates with
-// no proxy and no retry, pushes once concurrently, and closes all batch conns.
+// consistent etcd prefix snapshot per Broadcast batch, reuses direct gRPC
+// connections keyed by pantheon.boot (closing removed/replaced boots), and
+// pushes once concurrently with no retry.
 func NewDiscoveryGateDispatcher(src GateSnapshotSource, prof, color string, multiSID bool, sid int64) (*GateDispatcher, func(), error) {
 	if isNilSnapshotSource(src) {
 		return nil, nil, errors.New("gate snapshot source is required")
@@ -95,24 +124,40 @@ func NewDiscoveryGateDispatcher(src GateSnapshotSource, prof, color string, mult
 		return nil, nil, errors.New("invalid discovery sid")
 	}
 
+	disc := &gateDiscovery{
+		src:      src,
+		profile:  prof,
+		color:    color,
+		multiSID: multiSID,
+		sid:      sid,
+		maxGates: downlink.MaxGates,
+		timeout:  defaultDiscoveryTimeout,
+		pool:     make(map[string]pooledGateConn),
+	}
 	d := &GateDispatcher{
-		timeout: downlink.DefaultGateTimeout,
-		discovery: &gateDiscovery{
-			src:      src,
-			profile:  prof,
-			color:    color,
-			multiSID: multiSID,
-			sid:      sid,
-			timeout:  defaultDiscoveryTimeout,
-		},
+		timeout:   downlink.DefaultGateTimeout,
+		discovery: disc,
 	}
 	var once sync.Once
 	cleanup := func() {
 		once.Do(func() {
 			d.closed.Store(true)
+			disc.closePool()
 		})
 	}
 	return d, cleanup, nil
+}
+
+// SetMaxGates overrides the bounded discovered-gate limit (1..downlink.HardMaxGates).
+func (d *GateDispatcher) SetMaxGates(limit int) error {
+	if d == nil || d.discovery == nil {
+		return errors.New("discovery dispatcher is not configured")
+	}
+	if limit < 1 || limit > downlink.HardMaxGates {
+		return fmt.Errorf("max gates %d out of range 1..%d", limit, downlink.HardMaxGates)
+	}
+	d.discovery.maxGates = limit
+	return nil
 }
 
 // NewGateDispatcherForBroadcaster wires static, discovery, or legacy Redis mode
@@ -134,7 +179,15 @@ func NewGateDispatcherForBroadcaster(client *clientv3.Client, label *conf.Label,
 		if err := scope.Validate(); err != nil {
 			return nil, nil, err
 		}
-		return NewDiscoveryGateDispatcher(client, label.GetProfile(), label.GetColor(), scope.MultiSID, scope.SID.Int64())
+		d, cleanup, err := NewDiscoveryGateDispatcher(client, label.GetProfile(), label.GetColor(), scope.MultiSID, scope.SID.Int64())
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := d.SetMaxGates(cfg.MaxGates); err != nil {
+			cleanup()
+			return nil, nil, err
+		}
+		return d, cleanup, nil
 	default:
 		return nil, nil, errors.New("unsupported broadcast mode")
 	}
@@ -188,34 +241,68 @@ func (d *GateDispatcher) broadcastDiscovery(ctx context.Context, color string, s
 		return downlink.Report{}, err
 	}
 
-	return d.fanoutEphemeral(ctx, targets, color, sid, body), nil
+	return d.fanoutPooled(ctx, targets, color, sid, body), nil
 }
 
-func (d *GateDispatcher) fanoutEphemeral(ctx context.Context, targets []discoveredGate, color string, sid int64, body *v1.PushBody) downlink.Report {
+func (d *GateDispatcher) fanoutPooled(ctx context.Context, targets []discoveredGate, color string, sid int64, body *v1.PushBody) downlink.Report {
+	disc := d.discovery
 	timeout := d.timeout
 	if timeout <= 0 {
 		timeout = downlink.DefaultGateTimeout
 	}
-	dialOpts := d.discovery.dialOpts
+	dialOpts := disc.dialOpts
 	conns := make([]*grpc.ClientConn, len(targets))
 	results := make([]downlink.Status, len(targets))
+	liveBoots := make(map[string]struct{}, len(targets))
+	var toClose []*grpc.ClientConn
 
-	defer func() {
-		for _, cc := range conns {
-			if cc != nil {
-				_ = cc.Close()
-			}
+	disc.poolMu.Lock()
+	if d.closed.Load() {
+		disc.poolMu.Unlock()
+		for i := range results {
+			results[i] = downlink.StatusUnknown
 		}
-	}()
-
-	var wg sync.WaitGroup
+		return downlink.Report{Results: results}
+	}
+	if disc.pool == nil {
+		disc.pool = make(map[string]pooledGateConn)
+	}
 	for i, target := range targets {
+		liveBoots[target.boot] = struct{}{}
+		if entry, ok := disc.pool[target.boot]; ok && entry.addr == target.grpcAddr && entry.cc != nil {
+			conns[i] = entry.cc
+			continue
+		} else if ok && entry.cc != nil {
+			toClose = append(toClose, entry.cc)
+			delete(disc.pool, target.boot)
+		}
 		cc, err := downlink.DialGate(target.grpcAddr, dialOpts...)
 		if err != nil {
 			results[i] = downlink.StatusUnknown
 			continue
 		}
+		disc.pool[target.boot] = pooledGateConn{addr: target.grpcAddr, cc: cc}
 		conns[i] = cc
+	}
+	for boot, entry := range disc.pool {
+		if _, keep := liveBoots[boot]; !keep {
+			if entry.cc != nil {
+				toClose = append(toClose, entry.cc)
+			}
+			delete(disc.pool, boot)
+		}
+	}
+	disc.poolMu.Unlock()
+
+	for _, cc := range toClose {
+		_ = cc.Close()
+	}
+
+	var wg sync.WaitGroup
+	for i, cc := range conns {
+		if cc == nil {
+			continue
+		}
 		wg.Add(1)
 		go func(idx int, conn *grpc.ClientConn) {
 			defer wg.Done()
@@ -268,8 +355,9 @@ func (g *gateDiscovery) snapshot(ctx context.Context) ([]discoveredGate, error) 
 			return nil, fmt.Errorf("%w: %w", ErrDiscoverySnapshot, err)
 		}
 		matched = append(matched, gate)
-		if len(matched) > downlink.MaxGates {
-			return nil, fmt.Errorf("%w: exceeds max %d gates", ErrDiscoverySnapshot, downlink.MaxGates)
+		limit := g.effectiveMaxGates()
+		if len(matched) > limit {
+			return nil, fmt.Errorf("%w: exceeds max %d gates", ErrDiscoverySnapshot, limit)
 		}
 	}
 	if err := snapshotCtxErr(ctx, readCtx); err != nil {
@@ -297,6 +385,11 @@ func snapshotCtxErr(parentCtx, readCtx context.Context) error {
 func (g *gateDiscovery) parseGateKV(kv *mvccpb.KeyValue) (discoveredGate, bool, error) {
 	if kv == nil || kv.Lease <= 0 {
 		return discoveredGate{}, false, errors.New("invalid kv or lease")
+	}
+	// Isolate foreign (profile, color) registrations BEFORE strict parsing so
+	// malformed records from another environment never block this broadcast.
+	if isForeignGateEnvelope(kv.Value, g.profile, g.color) {
+		return discoveredGate{}, false, nil
 	}
 	keyBoot, ok := parseGateKeyBoot(string(kv.Key))
 	if !ok {
@@ -337,6 +430,27 @@ func recordUniqueGate(gate discoveredGate, seenBoots, seenNodes, seenAddrs map[s
 	seenNodes[gate.node] = struct{}{}
 	seenAddrs[gate.grpcAddr] = struct{}{}
 	return nil
+}
+
+func isForeignGateEnvelope(raw []byte, wantProfile, wantColor string) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	if bytes.Count(raw, []byte(`"profile"`)) != 1 || bytes.Count(raw, []byte(`"color"`)) != 1 {
+		return false
+	}
+	var env struct {
+		Metadata map[string]string `json:"metadata"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil || env.Metadata == nil {
+		return false
+	}
+	prof, hasProf := env.Metadata[profile.ProfileKey]
+	col, hasCol := env.Metadata[profile.ColorKey]
+	if !hasProf || !hasCol {
+		return false
+	}
+	return prof != wantProfile || col != wantColor
 }
 
 func parseGateKeyBoot(key string) (string, bool) {

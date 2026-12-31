@@ -147,10 +147,37 @@ func TestResolveBroadcastDiscoveryAndConfig(t *testing.T) {
 		{BroadcastDiscoveryEnv: "1", BroadcastGatesEnv: ""},
 		{BroadcastDiscoveryEnv: "0", BroadcastGatesEnv: "127.0.0.1:9001"},
 		{BroadcastGatesEnv: ""},
+		{BroadcastMaxGatesEnv: "0"},
+		{BroadcastMaxGatesEnv: "257"},
+		{BroadcastMaxGatesEnv: "abc"},
+		{BroadcastDisableRedisEnv: "1"},
+		{BroadcastDisableRedisEnv: "true"},
 	} {
 		_, err := ResolveBroadcastConfig(lookupOf(badEnv))
 		require.Errorf(t, err, "expected ResolveBroadcastConfig(%v) to fail", badEnv)
 	}
+
+	// Configurable MaxGates > 16 works for both static parsing and report parsing.
+	twenty := make([]string, 0, 20)
+	for i := 1; i <= 20; i++ {
+		twenty = append(twenty, fmt.Sprintf("10.0.2.%d:9001", i))
+	}
+	cfg20, err := ResolveBroadcastConfig(lookupOf(map[string]string{
+		BroadcastMaxGatesEnv: "24",
+		BroadcastGatesEnv:    strings.Join(twenty, ","),
+	}))
+	require.NoError(t, err)
+	require.Equal(t, 24, cfg20.MaxGates)
+	require.Len(t, cfg20.Gates, 20)
+
+	statuses := make([]string, 20)
+	for i := range statuses {
+		statuses[i] = string(StatusQueued)
+	}
+	rep20, err := ParseReportWithLimit(metadata.Pairs(TrailerGates, "20", TrailerResults, strings.Join(statuses, ",")), nil, 24)
+	require.NoError(t, err)
+	require.Len(t, rep20.Results, 20)
+	require.True(t, rep20.AllAccepted())
 }
 
 //nolint:paralleltest // modifies process environment via t.Setenv.

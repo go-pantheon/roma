@@ -344,10 +344,6 @@ func TestGateDiscoverySnapshotValidationAndOrdering(t *testing.T) {
 				return makeGateKV(t, inst, 1)
 			}(),
 		}}, nil},
-		{"invalid deploymentID profile non-matching bad row not swallowed", &clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{
-			makeGateKV(t, makeGateInstance(bootA, "DEV", "blue", "gate-a", "10.0.0.1", 8100), 1),
-			makeGateKV(t, makeGateInstance(bootB, "-BAD", "green", "gate-b", "10.0.0.2", 8100), 1),
-		}}, nil},
 		{"trailing json", &clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{{Key: []byte(gateDiscoveryPrefix + bootA), Value: append(makeGateKV(t, makeGateInstance(bootA, "DEV", "blue", "gate-a", "10.0.0.1", 8100), 1).Value, []byte(" {}")...), Lease: 1}}}, nil},
 		{"id mismatch", func() *clientv3.GetResponse {
 			inst := makeGateInstance(bootA, "DEV", "blue", "gate-a", "10.0.0.1", 8100)
@@ -526,7 +522,7 @@ func TestDiscoveryLifecyclePerBatchCloseAndNoStall(t *testing.T) {
 	rep, err := disp.BroadcastWithError(t.Context(), "blue", 1, announcementBody("发现1"))
 	require.NoError(t, err)
 	require.Equal(t, []downlink.Status{downlink.StatusQueued}, rep.Results)
-	require.Zero(t, openConns.Load())
+	require.EqualValues(t, 1, openConns.Load())
 
 	// Round 2: A+B (returned in reverse order B,A -> sorted A,B) -> [queued, queued]
 	src.setFn(func(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
@@ -535,16 +531,16 @@ func TestDiscoveryLifecyclePerBatchCloseAndNoStall(t *testing.T) {
 	rep, err = disp.BroadcastWithError(t.Context(), "blue", 1, announcementBody("发现2"))
 	require.NoError(t, err)
 	require.Equal(t, []downlink.Status{downlink.StatusQueued, downlink.StatusQueued}, rep.Results)
-	require.Zero(t, openConns.Load())
+	require.EqualValues(t, 2, openConns.Load())
 
-	// Round 3: B only -> [queued], A does not receive
+	// Round 3: B only -> [queued], A does not receive and is evicted from pool
 	src.setFn(func(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
 		return &clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{kvB, noiseKV}}, nil
 	})
 	rep, err = disp.BroadcastWithError(t.Context(), "blue", 1, announcementBody("发现3"))
 	require.NoError(t, err)
 	require.Equal(t, []downlink.Status{downlink.StatusQueued}, rep.Results)
-	require.Zero(t, openConns.Load())
+	require.EqualValues(t, 1, openConns.Load())
 
 	// Round 4: Empty target set (only green noise) -> ErrDiscoverySnapshot, empty report
 	src.setFn(func(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
@@ -554,7 +550,7 @@ func TestDiscoveryLifecyclePerBatchCloseAndNoStall(t *testing.T) {
 	require.ErrorIs(t, err, ErrDiscoverySnapshot)
 	require.Empty(t, rep.Results)
 
-	// Round 5: A' (boot C, same addr as A) + D (unreachable) -> [queued, unknown]
+	// Round 5: A' (boot C, same addr as A) + D (unreachable) -> [queued, unknown]; B evicted
 	src.setFn(func(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
 		return &clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{kvD, kvAPrime, noiseKV}}, nil
 	})
@@ -562,7 +558,7 @@ func TestDiscoveryLifecyclePerBatchCloseAndNoStall(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []downlink.Status{downlink.StatusQueued, downlink.StatusUnknown}, rep.Results)
 	require.False(t, rep.AllAccepted())
-	require.Zero(t, openConns.Load())
+	require.EqualValues(t, 1, openConns.Load())
 
 	// Round 6: Discovery failure -> ErrDiscoverySnapshot, empty report
 	src.setFn(func(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
@@ -572,19 +568,19 @@ func TestDiscoveryLifecyclePerBatchCloseAndNoStall(t *testing.T) {
 	require.ErrorIs(t, err, ErrDiscoverySnapshot)
 	require.Empty(t, rep.Results)
 
-	// Round 7: Recover to A' -> [queued]
+	// Round 7: Recover to A' -> [queued], reuses boot C conn
 	src.setFn(func(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
 		return &clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{kvAPrime, noiseKV}}, nil
 	})
 	rep, err = disp.BroadcastWithError(t.Context(), "blue", 1, announcementBody("发现7"))
 	require.NoError(t, err)
 	require.Equal(t, []downlink.Status{downlink.StatusQueued}, rep.Results)
-	require.Zero(t, openConns.Load())
+	require.EqualValues(t, 1, openConns.Load())
 
 	require.Equal(t, []string{"发现1", "发现2", "发现5", "发现7"}, gateA.messages())
 	require.Equal(t, []string{"发现2", "发现3"}, gateB.messages())
 	require.Equal(t, 7, src.callCount())
-	require.GreaterOrEqual(t, totalConns.Load(), int32(6))
+	require.EqualValues(t, 3, totalConns.Load())
 
 	// Healthy gate receives immediately even when sibling gate stalls until per-gate timeout.
 	src.setFn(func(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
@@ -607,6 +603,7 @@ func TestDiscoveryLifecyclePerBatchCloseAndNoStall(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("stalled gate batch did not complete within timeout")
 	}
+	cleanup()
 	require.Zero(t, openConns.Load())
 
 	// All-empty gates return [empty] (accepted), distinct from empty discovery set error.

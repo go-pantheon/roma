@@ -42,7 +42,7 @@
 ## 4. 公开消息与广播
 
 - `Push` 与 `Multicast` 经专用 Redis 发布管线；`MulticastWithReport` 返回 `roma-multicast-v1` 四项统计。
-- 全服 `Broadcast` 支持三模式：默认 Redis、`PANTHEON_BROADCAST_GATES` 静态直连、`PANTHEON_BROADCAST_DISCOVERY=1` 动态发现。
+- 全服 `Broadcast` 支持三模式：默认 Redis（已弃用，可用 `PANTHEON_BROADCAST_DISABLE_REDIS=1` 禁用）、`PANTHEON_BROADCAST_GATES` 静态直连、`PANTHEON_BROADCAST_DISCOVERY=1` 动态发现；最大网关数由 `PANTHEON_BROADCAST_MAX_GATES` 配置（默认 `16`、硬上限 `256`），发现模式先按 `(profile, color)` 隔离异环境记录并按 `pantheon.boot` 复用长连接。
 - 直连与动态模式互斥，仅放行冻结公开公告（`mod=7, seq=1`），无重试不回落 Redis，HTTP `POST /broadcast` 返 501。
 - 正式 Player 不再依赖 Broadcaster 客户端。详情见 [ADR-0052](adr/0052-direct-gateway-broadcast.md)。
 
