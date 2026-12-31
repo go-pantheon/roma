@@ -42,7 +42,10 @@ CREATE TABLE IF NOT EXISTS payment_deliveries (
  cents bigint NOT NULL CHECK (cents > 0),
  prize jsonb NOT NULL,
  digest text NOT NULL CHECK (digest <> ''),
- state text NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','delivered')),
+ state text NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','delivered','blocked','quarantined')),
+ state_version bigint NOT NULL DEFAULT 1 CHECK (state_version > 0),
+ block_reason text,
+ blocked_since timestamptz,
  created_at timestamptz NOT NULL DEFAULT now(),
  delivered_at timestamptz,
  proof_version bigint,
@@ -51,9 +54,11 @@ CREATE TABLE IF NOT EXISTS payment_deliveries (
  proof_activation_id text,
  PRIMARY KEY(scope,store,trans_id),
  CHECK (
-  (state='pending' AND delivered_at IS NULL AND proof_version IS NULL AND proof_epoch IS NULL AND proof_boot_id IS NULL AND proof_activation_id IS NULL)
+  (state='pending' AND delivered_at IS NULL AND proof_version IS NULL AND proof_epoch IS NULL AND proof_boot_id IS NULL AND proof_activation_id IS NULL AND block_reason IS NULL AND blocked_since IS NULL)
   OR
-  (state='delivered' AND delivered_at IS NOT NULL AND proof_version IS NOT NULL AND proof_version > 0 AND proof_epoch IS NOT NULL AND proof_epoch > 0 AND proof_boot_id IS NOT NULL AND proof_boot_id <> '' AND proof_activation_id IS NOT NULL AND proof_activation_id <> '')
+  (state='delivered' AND delivered_at IS NOT NULL AND proof_version IS NOT NULL AND proof_version > 0 AND proof_epoch IS NOT NULL AND proof_epoch > 0 AND proof_boot_id IS NOT NULL AND proof_boot_id <> '' AND proof_activation_id IS NOT NULL AND proof_activation_id <> '' AND block_reason IS NULL AND blocked_since IS NULL)
+  OR
+  (state IN ('blocked','quarantined') AND delivered_at IS NULL AND proof_version IS NULL AND proof_epoch IS NULL AND proof_boot_id IS NULL AND proof_activation_id IS NULL AND block_reason IN ('invalid_prize','unknown_item','capacity','apply_failed','proof_conflict','corrupt_row') AND blocked_since IS NOT NULL)
  )
 );
 CREATE INDEX IF NOT EXISTS payment_deliveries_pending ON payment_deliveries(scope,uid,seq) WHERE state='pending';

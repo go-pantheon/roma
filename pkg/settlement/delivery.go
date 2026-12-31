@@ -22,10 +22,35 @@ import (
 )
 
 const (
-	DeliveryEnv     = "PANTHEON_PAYMENT_DELIVERY"
-	deliveryPending = "pending"
-	deliveryDone    = "delivered"
+	DeliveryEnv         = "PANTHEON_PAYMENT_DELIVERY"
+	deliveryPending     = "pending"
+	deliveryDone        = "delivered"
+	deliveryBlocked     = "blocked"
+	deliveryQuarantined = "quarantined"
+
+	BlockReasonInvalidPrize  = "invalid_prize"
+	BlockReasonUnknownItem   = "unknown_item"
+	BlockReasonCapacity      = "capacity"
+	BlockReasonApplyFailed   = "apply_failed"
+	BlockReasonProofConflict = "proof_conflict"
+	BlockReasonCorruptRow    = "corrupt_row"
 )
+
+// ValidBlockReason reports whether reason is one of the bounded soft-state
+// block/quarantine reasons aligned with Player delivery observability.
+func ValidBlockReason(reason string) bool {
+	switch reason {
+	case BlockReasonInvalidPrize,
+		BlockReasonUnknownItem,
+		BlockReasonCapacity,
+		BlockReasonApplyFailed,
+		BlockReasonProofConflict,
+		BlockReasonCorruptRow:
+		return true
+	default:
+		return false
+	}
+}
 
 type Delivery struct {
 	Scope   string           `json:"scope" bson:"scope"`
@@ -284,6 +309,9 @@ var expectedDeliveryColumns = map[string]deliveryColumnSpec{
 	"prize":               {dataType: "jsonb", notNull: true},
 	"digest":              {dataType: "text", notNull: true},
 	"state":               {dataType: "text", notNull: true},
+	"state_version":       {dataType: "bigint", notNull: true},
+	"block_reason":        {dataType: "text", notNull: false},
+	"blocked_since":       {dataType: "timestamp with time zone", notNull: false},
 	"created_at":          {dataType: "timestamp with time zone", notNull: true},
 	"delivered_at":        {dataType: "timestamp with time zone", notNull: false},
 	"proof_version":       {dataType: "bigint", notNull: false},

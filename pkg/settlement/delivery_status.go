@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/go-pantheon/fabrica-util/data/db/pg"
 	"github.com/jackc/pgx/v5"
@@ -14,6 +15,8 @@ const (
 	DeliveryDiagNotFound              = "not_found"
 	DeliveryDiagPending               = "pending"
 	DeliveryDiagPendingCatalogUnknown = "pending_catalog_unknown"
+	DeliveryDiagBlocked               = "blocked"
+	DeliveryDiagQuarantined           = "quarantined"
 	DeliveryDiagBlockedPrize          = "blocked_prize"
 	DeliveryDiagBlockedBehindHead     = "blocked_behind_head"
 	DeliveryDiagCorruptRow            = "corrupt_row"
@@ -64,6 +67,9 @@ type DeliveryRowSnapshot struct {
 	PrizeRaw          []byte
 	Digest            string
 	State             string
+	StateVersion      int64
+	BlockReason       *string
+	BlockedSince      *time.Time
 	DeliveredAtSet    bool
 	ProofVersion      *int64
 	ProofEpoch        *int64
@@ -80,16 +86,17 @@ func SnapshotDeliveryRow(order Delivery, delivered bool, proof *DeliveryProof) D
 		state = deliveryDone
 	}
 	snap := DeliveryRowSnapshot{
-		Seq:      order.Seq,
-		Scope:    order.Scope,
-		Store:    order.Store,
-		TransID:  order.TransID,
-		UID:      order.UID,
-		Product:  order.Product,
-		Cents:    order.Cents,
-		PrizeRaw: encodeRawPrize(order.Prize),
-		Digest:   deliveryDigest(order),
-		State:    state,
+		Seq:          order.Seq,
+		Scope:        order.Scope,
+		Store:        order.Store,
+		TransID:      order.TransID,
+		UID:          order.UID,
+		Product:      order.Product,
+		Cents:        order.Cents,
+		PrizeRaw:     encodeRawPrize(order.Prize),
+		Digest:       deliveryDigest(order),
+		State:        state,
+		StateVersion: 1,
 	}
 	if proof != nil {
 		v := proof.Version
@@ -108,18 +115,21 @@ func SnapshotDeliveryRow(order Delivery, delivered bool, proof *DeliveryProof) D
 // DeliveryRecordDiagnosis reports the sanitized diagnosis of one queue head or
 // targeted order without exposing raw transaction IDs, scopes, or node tokens.
 type DeliveryRecordDiagnosis struct {
-	Found         bool   `json:"found"`
-	Seq           *int64 `json:"seq,omitempty"`
-	State         string `json:"state,omitempty"`
-	Status        string `json:"status"`
-	Blocked       bool   `json:"blocked"`
-	BlockedByHead bool   `json:"blocked_by_head,omitempty"`
-	HeadSeq       *int64 `json:"head_seq,omitempty"`
-	FrozenOK      bool   `json:"frozen_ok"`
-	PrizeStatus   string `json:"prize_status,omitempty"`
-	ProofValid    bool   `json:"proof_valid"`
-	ProofVersion  int64  `json:"proof_version,omitempty"`
-	ProofEpoch    int64  `json:"proof_epoch,omitempty"`
+	Found         bool       `json:"found"`
+	Seq           *int64     `json:"seq,omitempty"`
+	State         string     `json:"state,omitempty"`
+	StateVersion  int64      `json:"state_version,omitempty"`
+	BlockReason   string     `json:"block_reason,omitempty"`
+	BlockedSince  *time.Time `json:"blocked_since,omitempty"`
+	Status        string     `json:"status"`
+	Blocked       bool       `json:"blocked"`
+	BlockedByHead bool       `json:"blocked_by_head,omitempty"`
+	HeadSeq       *int64     `json:"head_seq,omitempty"`
+	FrozenOK      bool       `json:"frozen_ok"`
+	PrizeStatus   string     `json:"prize_status,omitempty"`
+	ProofValid    bool       `json:"proof_valid"`
+	ProofVersion  int64      `json:"proof_version,omitempty"`
+	ProofEpoch    int64      `json:"proof_epoch,omitempty"`
 }
 
 // DeliveryStatusReport is the sanitized JSON output of read-only delivery
@@ -175,9 +185,17 @@ func diagnoseDeliveryRow(
 ) DeliveryRecordDiagnosis {
 	seqVal := row.Seq
 	diag := DeliveryRecordDiagnosis{
-		Found: true,
-		Seq:   &seqVal,
-		State: row.State,
+		Found:        true,
+		Seq:          &seqVal,
+		State:        row.State,
+		StateVersion: row.StateVersion,
+	}
+	if row.BlockReason != nil {
+		diag.BlockReason = *row.BlockReason
+	}
+	if row.BlockedSince != nil {
+		ts := row.BlockedSince.UTC()
+		diag.BlockedSince = &ts
 	}
 	prize, prizeErr := decodeRawPrize(row.PrizeRaw)
 	var d Delivery
@@ -202,6 +220,14 @@ func diagnoseDeliveryRow(
 		return diagnoseDeliveredRow(diag, row, prize, prizeErr, frozenOK)
 	case deliveryPending:
 		return diagnosePendingRow(diag, row, prize, prizeErr, frozenOK, head, itemMax)
+	case deliveryBlocked:
+		diag.Status = DeliveryDiagBlocked
+		diag.Blocked = true
+		return diag
+	case deliveryQuarantined:
+		diag.Status = DeliveryDiagQuarantined
+		diag.Blocked = true
+		return diag
 	default:
 		if prizeErr != nil {
 			diag.PrizeStatus = PrizeDiagCorruptJSON
@@ -356,7 +382,7 @@ WHERE scope=$1 AND uid=$2 AND state='pending'`, scope, query.UID).Scan(&pendingC
 	}
 
 	headRow, err := queryDeliveryRowTx(ctx, tx, `SELECT
- seq, scope, store, trans_id, uid, product, cents, prize, digest, state,
+ seq, scope, store, trans_id, uid, product, cents, prize, digest, state, state_version, block_reason, blocked_since,
  delivered_at IS NOT NULL, proof_version, proof_epoch, proof_boot_id, proof_activation_id
 FROM payment_deliveries
 WHERE scope=$1 AND uid=$2 AND state='pending'
@@ -370,7 +396,7 @@ LIMIT 1`, scope, query.UID)
 	var targetRow *DeliveryRowSnapshot
 	if targetQueried {
 		targetRow, err = queryDeliveryRowTx(ctx, tx, `SELECT
- seq, scope, store, trans_id, uid, product, cents, prize, digest, state,
+ seq, scope, store, trans_id, uid, product, cents, prize, digest, state, state_version, block_reason, blocked_since,
  delivered_at IS NOT NULL, proof_version, proof_epoch, proof_boot_id, proof_activation_id
 FROM payment_deliveries
 WHERE scope=$1 AND store=$2 AND trans_id=$3 AND uid=$4`, scope, query.Store, query.TransID, query.UID)
@@ -395,6 +421,9 @@ func queryDeliveryRowTx(ctx context.Context, tx pgx.Tx, sql string, args ...any)
 		&row.PrizeRaw,
 		&row.Digest,
 		&row.State,
+		&row.StateVersion,
+		&row.BlockReason,
+		&row.BlockedSince,
 		&row.DeliveredAtSet,
 		&row.ProofVersion,
 		&row.ProofEpoch,

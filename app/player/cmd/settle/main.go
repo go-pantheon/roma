@@ -61,6 +61,14 @@ type deliveryStatusKey struct {
 	Transaction *string `json:"transaction"`
 }
 
+type deliveryRecoverPayload struct {
+	orderKey
+	Action          string `json:"action"`
+	ExpectedVersion int64  `json:"expected_version"`
+	Reason          string `json:"reason"`
+	ScheduleWakeup  bool   `json:"schedule_wakeup"`
+}
+
 type purchase struct {
 	orderKey
 	Product int64  `json:"product"`
@@ -134,6 +142,24 @@ func decodePayment(op string, raw []byte, read func(any) bool) (any, error) {
 		}
 	case "delivery-status":
 		return decodeDeliveryStatus(raw, read)
+	case "delivery-recover":
+		var r deliveryRecoverPayload
+		if !read(&r) || !r.valid() {
+			return nil, errInput
+		}
+		req := settlement.DeliveryRecoverRequest{
+			UID:             r.UID,
+			Store:           r.Store,
+			TransID:         r.Transaction,
+			Action:          settlement.DeliveryRecoverAction(r.Action),
+			ExpectedVersion: r.ExpectedVersion,
+			Reason:          r.Reason,
+			ScheduleWakeup:  r.ScheduleWakeup,
+		}
+		if !req.Valid() {
+			return nil, errInput
+		}
+		return req, nil
 	}
 	return nil, errInput
 }
@@ -239,6 +265,13 @@ func execute(ctx context.Context, db *pg.DB, bc *conf.Bootstrap, dir, op string,
 		}
 		return settlement.InspectDeliveryStatus(ctx, db, scope, query, loadCatalogItemMaxLookup(dir))
 	}
+	if op == "delivery-recover" {
+		req, ok := cmd.(settlement.DeliveryRecoverRequest)
+		if !ok {
+			return nil, errInput
+		}
+		return settlement.RecoverDelivery(ctx, db, scope, req, loadCatalogItemMaxLookup(dir))
+	}
 	deliver, err := settlement.DeliveryEnabled()
 	if err != nil {
 		return nil, err
@@ -321,7 +354,7 @@ func validateSettleBootstrap(bc *conf.Bootstrap, op string) error {
 	if _, err := settlement.DeliveryScope(label.GetProfile(), label.GetColor(), mc.GetDatabase()); err != nil {
 		return errors.New("missing settlement scope")
 	}
-	if op != "delivery-status" {
+	if op != "delivery-status" && op != "delivery-recover" {
 		if _, err := settlement.DeliveryEnabled(); err != nil {
 			return err
 		}
@@ -419,7 +452,7 @@ func report(err error) string {
 	}
 }
 
-const settleUsage = "usage: settle [flags] init|authorize|purchase|order|cancel-order|entitlement|delivery-status|register|settle|cancel|match|recover|worker"
+const settleUsage = "usage: settle [flags] init|authorize|purchase|order|cancel-order|entitlement|delivery-status|delivery-recover|register|settle|cancel|match|recover|worker"
 
 func runCLI(args []string, in io.Reader, out io.Writer) error {
 	flags := flag.NewFlagSet("settle", flag.ContinueOnError)

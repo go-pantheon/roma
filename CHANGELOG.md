@@ -3,6 +3,11 @@
 本文件归档历史迭代变更记录、演示入口子命令与回退基线。
 现行系统结构与契约见 [docs/architecture.md](docs/architecture.md)，关键跨服务决策见 [docs/adr/](docs/adr/)。
 
+## R80（2026-12-31）
+
+- 异常订单软状态与受控管理恢复：`payment_deliveries` 新增 `state_version`、`block_reason`、`blocked_since` 及互斥 CHECK，支持 `state IN ('pending','delivered','blocked','quarantined')`；`delivery-status` 只读诊断透出脱敏状态版本与阻塞原因。
+- 新增 `settlement.RecoverDelivery` 与 `settle delivery-recover` 子命令：支持 `block`/`quarantine`/`release` 带 `expected_version` 条件转换；`release` 强制要求非空目录只读校验确认 `FrozenOK && PrizeStatus == ok`，支持同事务写入 `player_timers` 唤醒任务；严禁篡改 `delivered`、伪造 `Ack` 或回填历史旧单。
+
 ## R79（2026-12-31）
 
 - 新单离线自动兑现：`pkg/settlement/schema.sql` 同步纳入 `player_timers` 建表与部分索引；`settle purchase` 在开启 `PANTHEON_PAYMENT_DELIVERY=1` 时于同一 PostgreSQL 事务内写入 `payment_deliveries` 与 `player_timers` 唤醒任务（`kind=payment_delivery_wakeup`），关闭开关或重跑 `Init` 不插入且不回填历史旧单。

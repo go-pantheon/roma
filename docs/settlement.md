@@ -46,7 +46,8 @@ printf '%s\n' '{"match_id":7}' | bin/settle -conf "$conf" match
 | `order` | uid、store、transaction | 查询登记状态 |
 | `entitlement` | uid、store、transaction | 核对权益归属及原单摘要，读取原价格和奖品，无需当前商品表 |
 | `cancel-order` | 与 authorize 相同 | 仅撤销未决订单，已成交返回 settled，原权益不变 |
-| `delivery-status` | uid（可选成对 store、transaction） | 在单一只读快照内仅以 `SELECT` 诊断队首与指定单的阻塞、摘要与兑现证明状态，不依赖交付开关、不连 Mongo、不做任何写入 |
+| `delivery-status` | uid（可选成对 store、transaction） | 在单一只读快照内仅以 `SELECT` 诊断队首与指定单的阻塞、版本（`state_version`）、原因（`block_reason`）、摘要与兑现证明状态，不依赖交付开关、不连 Mongo、不做任何写入 |
+| `delivery-recover` | uid、store、transaction、action、expected_version（block/quarantine 须带 reason；release 可选 schedule_wakeup） | 对既有 `payment_deliveries` 行执行带版本条件的 `block`/`quarantine`/`release` 软状态转换（`release` 须经目录只读校验确认 `FrozenOK && PrizeStatus == ok` 并可选同事务写入唤醒任务），严禁改写 `delivered`、伪造 `Ack` 或回填历史旧单 |
 
 `product` 是服务端商品表的正整数 ID。`gamedata.Load` 启动加载时在重复 ID 校验后对每条 `RechargeProduct` 执行静态预检（要求 `ID > 0`、`ProductID` 与 `Price` 均在 `1..MaxInt64` 范围内以对齐运行期 `VerifyRecharge`、`Prize` 非空、每项道具 `ID > 0` 且在 `ResourceItem` 中存在、数量非零且不超过 `min(MaxInt64, item.Max())`），防止越界商品与新毒单入库；不同内部 `ID` 仍可共享同一 `ProductID`（SKU），历史已冻结订单仍原样保留，不自动改写或跳单。Apple 票据可包含多笔交易，只确认指定的一笔，刷新票据外壳不改变已验证的交易身份。Google 传入含签名购买信息的 JSON 字符串。票据通过受控管道传入，禁止写入日志、命令行和环境变量。商店验票前中断由可信订单源同键对账。已核验新成交订单的背包自动兑现由 `PANTHEON_PAYMENT_DELIVERY=1` 显式开启并经玩家单键 Worker 与不可变持久化证明完成（详述见 [architecture.md](architecture.md#结算自动兑现r51)）；本域仍未接入退款、外部钱包或真实支付渠道。
 

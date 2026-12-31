@@ -719,6 +719,111 @@ func TestDeliveryBlocksStaleQueueAfterScopeChange(t *testing.T) {
 	require.Equal(t, deliveryPending, oldState)
 }
 
+func TestDeliveryAdminRecoveryLifecycle(t *testing.T) {
+	t.Parallel()
+
+	scope, err := DeliveryScope("prod", "rec", "player_db")
+	require.NoError(t, err)
+	db, store := setupDeliveryDB(t, scope)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	poison := Delivery{
+		Scope: scope, Store: "GooglePlay", TransID: "tx-rec-1", UID: 42,
+		Product: 1, Cents: 99, Prize: map[int64]uint64{99999: 1},
+	}
+	valid := Delivery{
+		Scope: scope, Store: "AppleAppStore", TransID: "tx-rec-2", UID: 42,
+		Product: 1, Cents: 99, Prize: map[int64]uint64{1: 1000},
+	}
+	enqueueOrder(t, ctx, db, poison)
+	enqueueOrder(t, ctx, db, valid)
+
+	itemKnown := func(id int64) (uint64, bool) {
+		if id == 1 {
+			return 100000, true
+		}
+		return 0, false
+	}
+
+	diag, err := InspectDeliveryStatus(ctx, db, scope, DeliveryStatusQuery{UID: 42}, itemKnown)
+	require.NoError(t, err)
+	require.Equal(t, DeliveryDiagBlockedPrize, diag.Head.Status)
+	require.Equal(t, int64(1), diag.Head.StateVersion)
+
+	qRes, err := RecoverDelivery(ctx, db, scope, DeliveryRecoverRequest{
+		UID: 42, Store: "GooglePlay", TransID: "tx-rec-1",
+		Action: RecoverActionQuarantine, ExpectedVersion: 1, Reason: BlockReasonUnknownItem,
+	}, itemKnown)
+	require.NoError(t, err)
+	require.Equal(t, deliveryPending, qRes.PreviousState)
+	require.Equal(t, deliveryQuarantined, qRes.State)
+	require.Equal(t, int64(2), qRes.StateVersion)
+
+	next, err := store.NextPending(ctx, 42)
+	require.NoError(t, err)
+	require.NotNil(t, next)
+	require.Equal(t, "tx-rec-2", next.TransID)
+	proof2 := DeliveryProof{Order: *next, Version: 1, Epoch: 1, BootID: "b1", ActivationID: "a1"}
+	require.NoError(t, store.Ack(ctx, proof2))
+
+	qOrder := poison
+	qOrder.Seq = qRes.Seq
+	_, err = store.Get(ctx, qOrder)
+	require.ErrorIs(t, err, ErrConflict)
+	require.ErrorIs(t, store.Ack(ctx, DeliveryProof{Order: qOrder, Version: 1, Epoch: 1, BootID: "b1", ActivationID: "a1"}), ErrConflict)
+
+	_, err = RecoverDelivery(ctx, db, scope, DeliveryRecoverRequest{
+		UID: 42, Store: "AppleAppStore", TransID: "tx-rec-2",
+		Action: RecoverActionQuarantine, ExpectedVersion: 1, Reason: BlockReasonCapacity,
+	}, itemKnown)
+	require.ErrorIs(t, err, ErrConflict)
+
+	_, err = RecoverDelivery(ctx, db, scope, DeliveryRecoverRequest{
+		UID: 42, Store: "GooglePlay", TransID: "tx-rec-1",
+		Action: RecoverActionRelease, ExpectedVersion: 1,
+	}, itemKnown)
+	require.ErrorIs(t, err, ErrConflict)
+
+	_, err = RecoverDelivery(ctx, db, scope, DeliveryRecoverRequest{
+		UID: 42, Store: "GooglePlay", TransID: "tx-rec-1",
+		Action: RecoverActionRelease, ExpectedVersion: 2,
+	}, nil)
+	require.ErrorIs(t, err, ErrConflict)
+	_, err = RecoverDelivery(ctx, db, scope, DeliveryRecoverRequest{
+		UID: 42, Store: "GooglePlay", TransID: "tx-rec-1",
+		Action: RecoverActionRelease, ExpectedVersion: 2,
+	}, itemKnown)
+	require.ErrorIs(t, err, ErrConflict)
+
+	fixedCatalog := func(id int64) (uint64, bool) {
+		if id == 1 || id == 99999 {
+			return 100000, true
+		}
+		return 0, false
+	}
+	relRes, err := RecoverDelivery(ctx, db, scope, DeliveryRecoverRequest{
+		UID: 42, Store: "GooglePlay", TransID: "tx-rec-1",
+		Action: RecoverActionRelease, ExpectedVersion: 2, ScheduleWakeup: true,
+	}, fixedCatalog)
+	require.NoError(t, err)
+	require.Equal(t, deliveryQuarantined, relRes.PreviousState)
+	require.Equal(t, deliveryPending, relRes.State)
+	require.Equal(t, int64(3), relRes.StateVersion)
+	require.True(t, relRes.WakeupScheduled)
+
+	var wakeups int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM player_timers WHERE scope=$1 AND sid=1 AND uid=42 AND kind='payment_delivery_wakeup' AND task_key='GooglePlay:tx-rec-1:v3'`, scope).Scan(&wakeups))
+	require.Equal(t, 1, wakeups)
+
+	_, err = RecoverDelivery(ctx, db, scope, DeliveryRecoverRequest{
+		UID: 42, Store: "GooglePlay", TransID: "tx-never-existed",
+		Action: RecoverActionQuarantine, ExpectedVersion: 1, Reason: BlockReasonCorruptRow,
+	}, fixedCatalog)
+	require.ErrorIs(t, err, ErrNotFound)
+}
+
 func TestDeliveryHasPendingSingleQueryIndexAndScopeGuards(t *testing.T) {
 	t.Parallel()
 

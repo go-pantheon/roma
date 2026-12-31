@@ -35,6 +35,7 @@
 - `settle purchase` 在开启发货开关时于同事务向 `player_timers` 写入 `payment_delivery_wakeup` 唤醒任务，由 `biz/timers.go` 经 `timers.Runner` 触发离线排空，严禁回填历史旧单。
 - 下一轮或新主核对 PG 后幂等 `Ack`；满仓或异常奖品整单挂起，输出有界原因指标 `pantheon_player_delivery_blocked_total{reason}` 与 60s 限频脱敏 `WARN`。
 - `settle delivery-status` 通过单一 `REPEATABLE READ READ ONLY` 事务诊断阻塞与证明，不修库。
+- `settle delivery-recover` 对 `payment_deliveries` 提供带 `state_version` 条件的 `block`/`quarantine`/`release` 软状态管理（`release` 须经目录只读核验通过），严禁伪造 `Ack` 或回填历史旧单。
 - `settle purchase` 坏表输出固定 `stage=catalog_load`，不泄露路径与 DSN。
 - 详情见 [ADR-0051](adr/0051-payment-auto-delivery.md) 与 [settlement.md](settlement.md)。
 
