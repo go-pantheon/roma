@@ -47,12 +47,15 @@ type guildSlot = activation.Slot[State]
 // reliable ownership-fenced persistence, idle release, and shutdown drain via
 // the shared generic activation.Host.
 type Runtime struct {
-	store    Store
-	node     ownership.Node
-	host     *activation.Host[State]
-	health   *healthMonitor
-	drain    func()
-	drainErr error
+	store      Store
+	node       ownership.Node
+	host       *activation.Host[State]
+	health     *healthMonitor
+	dirMu      sync.RWMutex
+	directory  Directory
+	authReader func(ctx context.Context, id int64) (State, error)
+	drain      func()
+	drainErr   error
 }
 
 // Binding represents one authenticated tunnel stream attached to a guild
@@ -476,6 +479,7 @@ func (r *Runtime) commit(ctx context.Context, a *guildSlot, next State) error {
 	}
 	next.Version = a.State.Version + 1
 	a.State = next
+	r.syncDirectory(ctx, next)
 	return nil
 }
 

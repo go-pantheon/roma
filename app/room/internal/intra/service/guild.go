@@ -122,6 +122,9 @@ func (s *TunnelService) tunnelGuild(
 		s.metric().RecordRejected(sli.OpBind, sli.ReasonInvalidArgument, time.Since(bindStart))
 		return status.Error(codes.InvalidArgument, "invalid guild bind")
 	}
+	if hello.Seq == guild.SeqV2Search {
+		return s.serveGuildSearch(ctx, stream, hello, uid, oid, bindStart)
+	}
 	b, err := s.gr.Bind(ctx, oid, uid, sid, guild.IsCreateSeq(hello.Seq))
 	reply := &intrav1.TunnelResponse{
 		Obj:      oid,
@@ -314,4 +317,68 @@ func (s *TunnelService) executeGuild(ctx context.Context, stream *guildStream, i
 	}
 	s.metric().RecordOK(sli.OpOther, execDur)
 	return nil
+}
+
+func (s *TunnelService) serveGuildSearch(
+	ctx context.Context,
+	stream intrav1.TunnelService_TunnelServer,
+	hello *intrav1.TunnelRequest,
+	uid, oid int64,
+	bindStart time.Time,
+) error {
+	if oid != 1 {
+		s.metric().RecordRejected(sli.OpBind, sli.ReasonInvalidArgument, time.Since(bindStart))
+		return status.Error(codes.InvalidArgument, "guild search requires obj 1")
+	}
+	identity := ownership.Binding(uid, hello.Envelope.Session, ownership.Token{})
+	reply := &intrav1.TunnelResponse{
+		Obj:      oid,
+		Mod:      hello.Mod,
+		Seq:      hello.Seq,
+		Envelope: identity,
+	}
+	if err := stream.Send(reply); err != nil {
+		s.metric().RecordError(sli.OpBind, sli.ErrorUnavailable, time.Since(bindStart))
+		return err
+	}
+	s.metric().RecordOK(sli.OpBind, time.Since(bindStart))
+	for {
+		in, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if in == nil || in.Obj != 1 || in.Mod != guildMod || in.Seq != guild.SeqV2Search ||
+			in.DataVersion != 0 || in.FragId != 0 || in.FragCount != 0 || in.FragIndex != 0 {
+			return status.Error(codes.InvalidArgument, "invalid guild search request")
+		}
+		if len(in.Data) > maxRoomRequestBytes {
+			return status.Error(codes.ResourceExhausted, "guild search request exceeds limits")
+		}
+		deadline := in.GetEnvelope().GetDeadlineMs()
+		if deadline <= time.Now().UnixMilli() {
+			return status.Error(codes.DeadlineExceeded, "expired guild search")
+		}
+		cmdCtx, cancel := context.WithDeadline(ctx, time.UnixMilli(deadline))
+		data, err := s.gr.SearchEncoded(cmdCtx, in.Data)
+		cancel()
+		if err != nil {
+			return guildExecuteError(err)
+		}
+		resp := &intrav1.TunnelResponse{
+			Index:       in.Index,
+			ConnId:      in.ConnId,
+			Obj:         in.Obj,
+			Mod:         in.Mod,
+			Seq:         in.Seq,
+			DataVersion: 0,
+			Data:        data,
+			Envelope:    ownership.Reply(in.Envelope),
+		}
+		if err := stream.Send(resp); err != nil {
+			return err
+		}
+	}
 }

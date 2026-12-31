@@ -3,6 +3,10 @@
 本文件归档历史迭代变更记录、演示入口子命令与回退基线。
 现行系统结构与契约见 [docs/architecture.md](docs/architecture.md)，关键跨服务决策见 [docs/adr/](docs/adr/)。
 
+## R83（2026-12-31）
+
+- 公会目录搜索与投影：新增 `app/room/internal/guild/directory.go`（`MemoryDirectory` 与 Redis Hash `RedisDirectory`，零 Mongo 非 `_id` 扫描），在 `Runtime.commit` 后同步摘要，检索时按 `_id` 回查权威状态并自动剔除已关闭/不存在项；`TunnelService` 支持 `SeqV2Search`（`obj=1`）无写权查询流。
+
 ## R82（2026-12-31）
 
 - 公会角色权限与原子转让：实现 `applySetRole`（`seq=208`，仅会长可任免管理）与 `applyTransferLeader`（`seq=209`，单次 CAS 快照原子更新显式 `leader` 与 `role`，不依赖数组下标 `members[0]`）；补全管理/成员/申请者/访客权限矩阵与失败保真单测。
