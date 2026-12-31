@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/go-pantheon/fabrica-util/data/db/pg"
 	"github.com/go-pantheon/roma/app/player/internal/app/recharge/gate/data"
@@ -20,6 +21,7 @@ import (
 	dbv1 "github.com/go-pantheon/roma/gen/api/db/player/v1"
 	"github.com/go-pantheon/roma/pkg/settlement"
 	"github.com/go-pantheon/roma/pkg/startup"
+	"github.com/go-pantheon/roma/pkg/timers"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -141,7 +143,7 @@ func (p payments) InsertIfAbsent(ctx context.Context, o domain.Order) error {
 		if err != nil || !p.deliver {
 			return err
 		}
-		return settlement.EnqueueDeliveryTx(ctx, tx, settlement.Delivery{
+		if err := settlement.EnqueueDeliveryTx(ctx, tx, settlement.Delivery{
 			Scope:   p.scope,
 			Store:   string(o.Store),
 			TransID: o.TransID,
@@ -149,7 +151,20 @@ func (p payments) InsertIfAbsent(ctx context.Context, o domain.Order) error {
 			Product: o.Info.Entitlement.ProductID,
 			Cents:   o.Info.Entitlement.Cents,
 			Prize:   o.Info.Entitlement.Prize,
+		}); err != nil {
+			return err
+		}
+		_, err = timers.ScheduleTx(ctx, tx, timers.Task{
+			Key: timers.Key{
+				Scope:   p.scope,
+				SID:     startup.DefaultServerID,
+				UID:     o.UID,
+				Kind:    timers.KindPaymentDeliveryWakeup,
+				TaskKey: string(o.Store) + ":" + o.TransID,
+			},
+			DueAt: time.Now().UTC(),
 		})
+		return err
 	})
 }
 

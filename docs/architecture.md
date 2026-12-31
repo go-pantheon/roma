@@ -32,6 +32,7 @@
 - 开关 `PANTHEON_PAYMENT_DELIVERY` 默认关闭（仅接受未设置/`0`/`1`），仅覆盖新成交订单，不回填旧单。
 - 在线兑现经 `DeliveryInFlight` 单飞移出 actor 读写 PG，结果经 `EmitEventFunc` 回投并静默入包、同快照 CAS 写入单槽不可变 `DeliveryReceipt`。
 - 离线批次 `DeliverOfflineBatch` 在单次激活内逐单 `Checkpoint()` 提交，真人上线附着时提前让出。
+- `settle purchase` 在开启发货开关时于同事务向 `player_timers` 写入 `payment_delivery_wakeup` 唤醒任务，由 `biz/timers.go` 经 `timers.Runner` 触发离线排空，严禁回填历史旧单。
 - 下一轮或新主核对 PG 后幂等 `Ack`；满仓或异常奖品整单挂起，输出有界原因指标 `pantheon_player_delivery_blocked_total{reason}` 与 60s 限频脱敏 `WARN`。
 - `settle delivery-status` 通过单一 `REPEATABLE READ READ ONLY` 事务诊断阻塞与证明，不修库。
 - `settle purchase` 坏表输出固定 `stage=catalog_load`，不泄露路径与 DSN。

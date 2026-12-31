@@ -3,6 +3,11 @@
 本文件归档历史迭代变更记录、演示入口子命令与回退基线。
 现行系统结构与契约见 [docs/architecture.md](docs/architecture.md)，关键跨服务决策见 [docs/adr/](docs/adr/)。
 
+## R79（2026-12-31）
+
+- 新单离线自动兑现：`pkg/settlement/schema.sql` 同步纳入 `player_timers` 建表与部分索引；`settle purchase` 在开启 `PANTHEON_PAYMENT_DELIVERY=1` 时于同一 PostgreSQL 事务内写入 `payment_deliveries` 与 `player_timers` 唤醒任务（`kind=payment_delivery_wakeup`），关闭开关或重跑 `Init` 不插入且不回填历史旧单。
+- Player 离线唤醒处理：`biz/timers.go` 注册 `KindPaymentDeliveryWakeup` 处理器调用 `DeliverOfflineBatch(ctx, 8)`（单次激活内逐单 `Checkpoint()` 提交，真人上线附着时提前让出不卸载，满批自动重调度，毒单/空队直接完结）。
+
 ## R78（2026-12-31）
 
 - 定时任务取消、幂等与代际围栏验证：新增 `pkg/timers/fencing_recovery_test.go` 与真实 PostgreSQL 19 回归用例，覆盖未到点/在途软状态取消（不删行）、已完成任务拒绝取消、同键幂等与异载荷冲突、`owner_epoch` 围栏拒绝旧主迟到回调/`Complete`/`Reschedule`/`Cancel`，以及 `Checkpoint()` 后崩溃换主的恰一次恢复。

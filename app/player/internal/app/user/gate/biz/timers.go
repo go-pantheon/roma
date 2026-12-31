@@ -5,18 +5,26 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/go-pantheon/roma/app/player/internal/core"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/timers"
+	"github.com/go-pantheon/roma/pkg/universe/life"
 )
 
-// SetTimerStore wires the optional persistent timer store and builds the
-// per-player online next-due driver without changing Wire constructor signatures.
+const offlineDeliveryBatchMax = 8
+
+// SetTimerStore wires the optional persistent timer store, registers the
+// offline payment delivery wakeup handler, and builds the per-player online
+// next-due driver without changing Wire constructor signatures.
 func (uc *UserUseCase) SetTimerStore(store timers.Store, reg *timers.Registry) {
 	if uc == nil {
 		return
 	}
 	if reg == nil {
 		reg = timers.NewRegistry()
+	}
+	if _, exists := reg.Lookup(timers.KindPaymentDeliveryWakeup); !exists {
+		reg.Register(timers.KindPaymentDeliveryWakeup, uc.handlePaymentDeliveryWakeup)
 	}
 	uc.timerStore = store
 	uc.timerRegistry = reg
@@ -25,6 +33,20 @@ func (uc *UserUseCase) SetTimerStore(store timers.Store, reg *timers.Registry) {
 	} else {
 		uc.timerDriver = nil
 	}
+}
+
+func (uc *UserUseCase) handlePaymentDeliveryWakeup(ctx life.Context, _ timers.Task) (timers.Outcome, error) {
+	delivered, err := uc.DeliverOfflineBatch(ctx.(core.Context), offlineDeliveryBatchMax)
+	if err != nil {
+		return timers.Defer(), err
+	}
+	if ctx.HasSession() {
+		return timers.Complete(), nil
+	}
+	if delivered >= offlineDeliveryBatchMax {
+		return timers.Reschedule(ctx.Now()), nil
+	}
+	return timers.Complete(), nil
 }
 
 // ScheduleTimer persists a timer task for uid and wakes the resident online

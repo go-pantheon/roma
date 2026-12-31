@@ -42,7 +42,7 @@ printf '%s\n' '{"match_id":7}' | bin/settle -conf "$conf" match
 | 命令 | JSON 字段 | 作用 |
 | --- | --- | --- |
 | `authorize` | uid、store、transaction、product | 根据可信订单登记固定用户与商品，读取当前状态 |
-| `purchase` | 上述字段加 receipt | 生产配置下按商品表和指定交易验票，原子确认权益、摘要与发件箱；启用 `PANTHEON_PAYMENT_DELIVERY=1` 时同事务冻结写入 `payment_deliveries` |
+| `purchase` | 上述字段加 receipt | 生产配置下按商品表和指定交易验票，原子确认权益、摘要与发件箱；启用 `PANTHEON_PAYMENT_DELIVERY=1` 时同事务冻结写入 `payment_deliveries` 并向 `player_timers` 写入 `payment_delivery_wakeup` 唤醒任务（不回填历史旧单） |
 | `order` | uid、store、transaction | 查询登记状态 |
 | `entitlement` | uid、store、transaction | 核对权益归属及原单摘要，读取原价格和奖品，无需当前商品表 |
 | `cancel-order` | 与 authorize 相同 | 仅撤销未决订单，已成交返回 settled，原权益不变 |

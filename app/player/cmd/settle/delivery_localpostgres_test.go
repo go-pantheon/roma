@@ -107,12 +107,13 @@ func TestSettlePaymentDeliveryFlagOffAndNoBackfill(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, next)
 
-	var orderCount, outboxCount, deliveryCount int
+	var orderCount, outboxCount, deliveryCount, timerCount int
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT
  (SELECT count(*) FROM orders),
  (SELECT count(*) FROM settlement_outbox),
- (SELECT count(*) FROM payment_deliveries)`).Scan(&orderCount, &outboxCount, &deliveryCount))
-	require.Equal(t, []int{1, 1, 0}, []int{orderCount, outboxCount, deliveryCount})
+ (SELECT count(*) FROM payment_deliveries),
+ (SELECT count(*) FROM player_timers)`).Scan(&orderCount, &outboxCount, &deliveryCount, &timerCount))
+	require.Equal(t, []int{1, 1, 0, 0}, []int{orderCount, outboxCount, deliveryCount, timerCount})
 }
 
 func TestSettlePaymentDeliverySameTxCommitRollbackAndScope(t *testing.T) {
@@ -134,16 +135,17 @@ func TestSettlePaymentDeliverySameTxCommitRollbackAndScope(t *testing.T) {
 	require.ErrorIs(t, wrongScopePay.InsertIfAbsent(ctx, verifiedOrder(pkg.StoreGoogle, "tx-scope", 42, 1, 99, map[int64]uint64{1: 1000})), settlement.ErrConflict)
 
 	var state string
-	var orderCount, outboxCount, deliveryCount int
+	var orderCount, outboxCount, deliveryCount, timerCount int
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT
  (SELECT state FROM payment_intents WHERE trans_id='tx-scope'),
  (SELECT count(*) FROM orders),
  (SELECT count(*) FROM settlement_outbox),
- (SELECT count(*) FROM payment_deliveries)`).Scan(&state, &orderCount, &outboxCount, &deliveryCount))
+ (SELECT count(*) FROM payment_deliveries),
+ (SELECT count(*) FROM player_timers)`).Scan(&state, &orderCount, &outboxCount, &deliveryCount, &timerCount))
 	require.Equal(t, settlement.Pending, state)
-	require.Equal(t, []int{0, 0, 0}, []int{orderCount, outboxCount, deliveryCount})
+	require.Equal(t, []int{0, 0, 0, 0}, []int{orderCount, outboxCount, deliveryCount, timerCount})
 
-	// 2. Delivery table constraint failure must roll back payment_intents, orders, and settlement_outbox atomically.
+	// 2. Delivery table constraint failure must roll back payment_intents, orders, settlement_outbox, and player_timers atomically.
 	_, err = db.ExecContext(ctx, "ALTER TABLE payment_deliveries ADD CONSTRAINT fail_enqueue CHECK (trans_id <> 'tx-scope')")
 	require.NoError(t, err)
 
@@ -153,9 +155,10 @@ func TestSettlePaymentDeliverySameTxCommitRollbackAndScope(t *testing.T) {
  (SELECT state FROM payment_intents WHERE trans_id='tx-scope'),
  (SELECT count(*) FROM orders),
  (SELECT count(*) FROM settlement_outbox),
- (SELECT count(*) FROM payment_deliveries)`).Scan(&state, &orderCount, &outboxCount, &deliveryCount))
+ (SELECT count(*) FROM payment_deliveries),
+ (SELECT count(*) FROM player_timers)`).Scan(&state, &orderCount, &outboxCount, &deliveryCount, &timerCount))
 	require.Equal(t, settlement.Pending, state)
-	require.Equal(t, []int{0, 0, 0}, []int{orderCount, outboxCount, deliveryCount})
+	require.Equal(t, []int{0, 0, 0, 0}, []int{orderCount, outboxCount, deliveryCount, timerCount})
 
 	_, err = db.ExecContext(ctx, "ALTER TABLE payment_deliveries DROP CONSTRAINT fail_enqueue")
 	require.NoError(t, err)
@@ -303,6 +306,9 @@ func TestSettleInvalidPrizeFreezesAndCommitsWithoutRollback(t *testing.T) {
 		), tc.name)
 		require.Equal(t, settlement.Settled, intentState, tc.name)
 		require.Equal(t, []int{1, 1, 1}, []int{orderCount, outboxCount, deliveryCount}, tc.name)
+		var wakeupCount int
+		require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM player_timers WHERE scope=$1 AND sid=1 AND uid=$2 AND kind='payment_delivery_wakeup' AND task_key=$3`, scope, tc.uid, "GooglePlay:"+tc.transID).Scan(&wakeupCount), tc.name)
+		require.Equal(t, 1, wakeupCount, tc.name)
 		require.Equal(t, "pending", deliveryState, tc.name)
 		require.JSONEq(t, tc.wantJSON, storedPrize, tc.name)
 
