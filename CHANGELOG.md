@@ -3,6 +3,10 @@
 本文件归档历史迭代变更记录、演示入口子命令与回退基线。
 现行系统结构与契约见 [docs/architecture.md](docs/architecture.md)，关键跨服务决策见 [docs/adr/](docs/adr/)。
 
+## R81（2026-12-31）
+
+- 公会 v2 成员生命周期：在 `app/room/internal/guild` 实现 `applyReject`（`seq=205`）、`applyLeave`（`seq=206`）与 `applyKick`（`seq=207`），严格区分会长/管理/普通成员权限边界，禁止会长直接退会或自踢，保留同玩家跨 `SID`/同色允许多公会及冷重载一致。
+
 ## R80.5（2026-12-31）
 
 - 共享激活骨架 `pkg/activation`：抽取单键 `actor.Group`、冷加载限流、槽位容量预约、未知结果钉死、空闲释放与 `ReadGate`（`rd1`）读背压；`app/room/internal/guild/runtime.go` 委托给 `activation.Host[State]`，`pkg/space/runtime.go` 复用 `activation.ReadGate`。

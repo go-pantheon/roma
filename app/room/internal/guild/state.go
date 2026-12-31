@@ -161,6 +161,64 @@ func (s State) applyApprove(actorUID, targetUID int64) (State, bool, byte) {
 	return next, true, CodeOK
 }
 
+// applyReject removes a pending applicant (leader or officer only).
+func (s State) applyReject(actorUID, targetUID int64) (State, bool, byte) {
+	role := s.roleOf(actorUID)
+	if role != RoleLeader && role != RoleOfficer {
+		return s, false, CodeForbidden
+	}
+	idx := s.applicantIndex(targetUID)
+	if idx < 0 {
+		return s, false, CodeNotFound
+	}
+	next := s.clone()
+	next.Applicants = slices.Delete(next.Applicants, idx, idx+1)
+	if len(next.Applicants) == 0 {
+		next.Applicants = nil
+	}
+	return next, true, CodeOK
+}
+
+// applyLeave removes a non-leader member voluntarily. The leader must transfer
+// leadership or dissolve the guild instead of leaving.
+func (s State) applyLeave(actorUID int64) (State, bool, byte) {
+	idx := s.memberIndex(actorUID)
+	if idx < 0 {
+		return s, false, CodeNotFound
+	}
+	if s.Leader == actorUID {
+		return s, false, CodeConflict
+	}
+	next := s.clone()
+	next.Members = slices.Delete(next.Members, idx, idx+1)
+	return next, true, CodeOK
+}
+
+// applyKick removes targetUID according to role hierarchy:
+//   - Leader can kick any non-self member (member or officer).
+//   - Officer can kick regular members only (not leader or officer).
+//   - Member/Visitor/Applicant are forbidden.
+func (s State) applyKick(actorUID, targetUID int64) (State, bool, byte) {
+	actorRole := s.roleOf(actorUID)
+	if actorRole != RoleLeader && actorRole != RoleOfficer {
+		return s, false, CodeForbidden
+	}
+	if actorUID == targetUID {
+		return s, false, CodeInvalid
+	}
+	idx := s.memberIndex(targetUID)
+	if idx < 0 {
+		return s, false, CodeNotFound
+	}
+	targetRole := s.roleOf(targetUID)
+	if actorRole == RoleOfficer && (targetRole == RoleLeader || targetRole == RoleOfficer) {
+		return s, false, CodeForbidden
+	}
+	next := s.clone()
+	next.Members = slices.Delete(next.Members, idx, idx+1)
+	return next, true, CodeOK
+}
+
 func toSaveSet(s State) bson.M {
 	if s.SchemaVersion < SchemaVersionV2 {
 		return bson.M{

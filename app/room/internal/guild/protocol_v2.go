@@ -182,6 +182,24 @@ func (b *Binding) applyCommandV2(s State, seq int32, data []byte, now int64) (St
 			return State{}, false, CodeInvalid
 		}
 		return State{}, false, CodeOK
+	case SeqV2Reject:
+		var req climsg.CSGuildReject
+		if err := proto.Unmarshal(data, &req); err != nil || req.TargetUid <= 0 {
+			return State{}, false, CodeInvalid
+		}
+		return s.applyReject(b.uid, req.TargetUid)
+	case SeqV2Leave:
+		var req climsg.CSGuildLeave
+		if err := proto.Unmarshal(data, &req); err != nil {
+			return State{}, false, CodeInvalid
+		}
+		return s.applyLeave(b.uid)
+	case SeqV2Kick:
+		var req climsg.CSGuildKick
+		if err := proto.Unmarshal(data, &req); err != nil || req.TargetUid <= 0 {
+			return State{}, false, CodeInvalid
+		}
+		return s.applyKick(b.uid, req.TargetUid)
 	default:
 		return State{}, false, CodeInvalid
 	}
