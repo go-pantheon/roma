@@ -143,6 +143,9 @@ func (s *memoryStore) Save(ctx context.Context, id int64, t ownership.Token, ver
 	if !ok {
 		return ownership.ErrMissing
 	}
+	if closed, _ := doc["closed"].(bool); closed {
+		return ownership.ErrClosed
+	}
 	curV, _ := doc["version"].(int64)
 	if curV != version {
 		return ownership.ErrFenced

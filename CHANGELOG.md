@@ -3,6 +3,10 @@
 本文件归档历史迭代变更记录、演示入口子命令与回退基线。
 现行系统结构与契约见 [docs/architecture.md](docs/architecture.md)，关键跨服务决策见 [docs/adr/](docs/adr/)。
 
+## R85（2026-12-31）
+
+- 公会解散墓碑、冷恢复与代际隔离：实现 `applyDissolve`（`seq=213`，仅会长可执行），原子写入 `closed: true` 墓碑、清理目录投影并立即退役槽位；解散 ID 不可复用，同玩家其他公会不受影响；空闲卸载后冷恢复保持完整 v2 状态，旧代迟到写被 `Epoch`/墓碑围栏拒绝。
+
 ## R84（2026-12-31）
 
 - Room→Janus 带写权实体下行设计：新增 [ADR-0084](docs/adr/0084-room-janus-entity-downlink.md) 与 `guild/downlink.go`（`DownlinkEvent`/`DownlinkPublisher`/单调 `(Epoch, Version)` 水位 `DownlinkFence`），与无写权 Redis 公开广播完全隔离。

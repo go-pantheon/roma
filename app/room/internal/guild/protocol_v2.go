@@ -266,6 +266,12 @@ func (b *Binding) applyCommandV2(s State, seq int32, data []byte, now int64) (St
 			return State{}, false, CodeInvalid
 		}
 		return s.applyTransferLeader(b.uid, req.TargetUid)
+	case SeqV2Dissolve:
+		var req climsg.CSGuildDissolve
+		if err := proto.Unmarshal(data, &req); err != nil {
+			return State{}, false, CodeInvalid
+		}
+		return s.applyDissolve(b.uid)
 	default:
 		return State{}, false, CodeInvalid
 	}

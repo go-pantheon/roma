@@ -293,6 +293,24 @@ func (s State) applyPostMessage(actorUID, actorSID int64, content string, now in
 	return next, msg, true, CodeOK
 }
 
+// applyDissolve permanently closes the guild with a tombstone (leader-only).
+// Dissolved guild IDs can never be reused or reopened.
+func (s State) applyDissolve(actorUID int64) (State, bool, byte) {
+	if s.roleOf(actorUID) != RoleLeader {
+		return s, false, CodeForbidden
+	}
+	next := State{
+		ID:            s.ID,
+		Version:       s.Version,
+		SchemaVersion: SchemaVersionV2,
+		Closed:        true,
+		Leader:        s.Leader,
+		Name:          s.Name,
+		MaxMembers:    s.effectiveMaxMembers(),
+	}
+	return next, true, CodeOK
+}
+
 // applyTransferLeader atomically transfers leadership in a single CAS snapshot
 // using explicit Leader and Role fields (never relying on members[0]).
 func (s State) applyTransferLeader(actorUID, targetUID int64) (State, bool, byte) {

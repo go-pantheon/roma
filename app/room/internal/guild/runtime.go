@@ -544,6 +544,11 @@ func (b *Binding) executeV2Locked(ctx context.Context, seq int32, data []byte) (
 	if !b.Valid() {
 		return nil, ownership.ErrFenced
 	}
+	if b.a.State.Closed {
+		reply := encodeV2Reply(b.a.State, b.uid, now)
+		_ = b.rt.host.Retire(b.a, ownership.ErrClosed)
+		return reply, nil
+	}
 	return encodeV2Reply(b.a.State, b.uid, now), nil
 }
 
