@@ -100,8 +100,45 @@ def _generate_group(check, selected, root, gen_rel, protos, suffixes, plugins):
     return stale
 
 
+def _compare_proto_trees(source_root, target_root):
+    mismatches = []
+    source_files = sorted(
+        p.relative_to(source_root)
+        for p in source_root.rglob("*.proto")
+        if ".git" not in p.parts
+    )
+    target_files = sorted(
+        p.relative_to(target_root)
+        for p in target_root.rglob("*.proto")
+        if ".git" not in p.parts
+    )
+    source_set = set(source_files)
+    target_set = set(target_files)
+    for rel in sorted(source_set - target_set):
+        mismatches.append(f"missing in {target_root}: {rel}")
+    for rel in sorted(target_set - source_set):
+        mismatches.append(f"unexpected in {target_root}: {rel}")
+    for rel in sorted(source_set & target_set):
+        if (source_root / rel).read_bytes() != (target_root / rel).read_bytes():
+            mismatches.append(f"content mismatch {target_root / rel}")
+    return mismatches
+
+
+def check_submodules(selected):
+    mismatches = []
+    for app in selected:
+        mismatches.extend(_compare_proto_trees(CLIENT_ROOT, WORKSPACE / app / "api/client"))
+        mismatches.extend(_compare_proto_trees(SERVER_ROOT, WORKSPACE / app / "api/server"))
+    if set(selected) == set(APPS):
+        mismatches.extend(_compare_proto_trees(SERVER_ROOT, WORKSPACE / "lares/api/server"))
+    if mismatches:
+        raise SystemExit("Submodule proto mismatch:\n" + "\n".join(mismatches))
+
+
 def generate(check, targets=None):
     selected = tuple(targets) if targets else APPS
+    if check:
+        check_submodules(selected)
     stale = []
     stale.extend(_generate_group(
         check, selected, CLIENT_ROOT, "gen/api/client",
