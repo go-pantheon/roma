@@ -3,6 +3,10 @@
 本文件归档历史迭代变更记录、演示入口子命令与回退基线。
 现行系统结构与契约见 [docs/architecture.md](docs/architecture.md)，关键跨服务决策见 [docs/adr/](docs/adr/)。
 
+## R86（2026-12-31）
+
+- 统一拓扑配置与 Go 侧契约校验：在 `pkg/startup/topology.go` 新增 `pantheon.topology/v1`（`DefaultTopology`/`ValidateTopology`/`ValidateRedacted`/`ValidateConfigBundleJSON`），覆盖单/多 `SID`、多传输、公会 v1/v2 跨侧一致、支付与 `player_timers` 配对、禁历史回填、广播互斥与密钥脱敏检查；新增独立命令行 `cmd/topologycheck`（`generate`/`validate`/`validate-bundle`）供 `deploy` 委托校验。
+
 ## R85（2026-12-31）
 
 - 公会解散墓碑、冷恢复与代际隔离：实现 `applyDissolve`（`seq=213`，仅会长可执行），原子写入 `closed: true` 墓碑、清理目录投影并立即退役槽位；解散 ID 不可复用，同玩家其他公会不受影响；空闲卸载后冷恢复保持完整 v2 状态，旧代迟到写被 `Epoch`/墓碑围栏拒绝。

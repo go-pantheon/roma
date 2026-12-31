@@ -49,6 +49,7 @@
 ## 5. 启动、注册与多服隔离
 
 - Player、Room、Settle、Broadcaster 共用 `pkg/startup` 一次性同步快照，禁用异步 `Watch`。
+- `pkg/startup/topology.go` 与 `cmd/topologycheck` 承担 `pantheon.topology/v1` 及 `deploy/config_bundle.py` 输出的 Go 侧权威校验（跨侧开关、作用域、端口唯一性、广播互斥与脱敏）。
 - 第三方 Redis/etcd 日志被安全适配器与 `zap.NewNop()` 隔离，注册成功后才开启运行期日志。
 - `PANTHEON_ETCD_CLUSTER_ID` 控制同集群多地址 etcd 注册与防漂移（见 [ADR-0050](adr/0050-multi-etcd-registration.md)）。
 - `PANTHEON_SID` 控制本服逻辑服号与隧道元数据校验（见 [ADR-0073](adr/0073-pantheon-sid-isolation.md)）。
