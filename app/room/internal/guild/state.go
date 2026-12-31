@@ -219,6 +219,51 @@ func (s State) applyKick(actorUID, targetUID int64) (State, bool, byte) {
 	return next, true, CodeOK
 }
 
+// applySetRole updates a non-leader member's role between RoleOfficer and RoleMember.
+// Leader-only; self-targeting or unknown members are rejected.
+func (s State) applySetRole(actorUID, targetUID int64, role byte) (State, bool, byte) {
+	if s.roleOf(actorUID) != RoleLeader {
+		return s, false, CodeForbidden
+	}
+	if role != RoleOfficer && role != RoleMember {
+		return s, false, CodeInvalid
+	}
+	if actorUID == targetUID {
+		return s, false, CodeInvalid
+	}
+	idx := s.memberIndex(targetUID)
+	if idx < 0 {
+		return s, false, CodeNotFound
+	}
+	if s.Members[idx].Role == role {
+		return s, false, CodeOK
+	}
+	next := s.clone()
+	next.Members[idx].Role = role
+	return next, true, CodeOK
+}
+
+// applyTransferLeader atomically transfers leadership in a single CAS snapshot
+// using explicit Leader and Role fields (never relying on members[0]).
+func (s State) applyTransferLeader(actorUID, targetUID int64) (State, bool, byte) {
+	if s.roleOf(actorUID) != RoleLeader {
+		return s, false, CodeForbidden
+	}
+	if actorUID == targetUID {
+		return s, false, CodeInvalid
+	}
+	oldIdx := s.memberIndex(actorUID)
+	newIdx := s.memberIndex(targetUID)
+	if oldIdx < 0 || newIdx < 0 {
+		return s, false, CodeNotFound
+	}
+	next := s.clone()
+	next.Leader = targetUID
+	next.Members[oldIdx].Role = RoleMember
+	next.Members[newIdx].Role = RoleLeader
+	return next, true, CodeOK
+}
+
 func toSaveSet(s State) bson.M {
 	if s.SchemaVersion < SchemaVersionV2 {
 		return bson.M{

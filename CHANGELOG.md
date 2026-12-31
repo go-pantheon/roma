@@ -3,6 +3,10 @@
 本文件归档历史迭代变更记录、演示入口子命令与回退基线。
 现行系统结构与契约见 [docs/architecture.md](docs/architecture.md)，关键跨服务决策见 [docs/adr/](docs/adr/)。
 
+## R82（2026-12-31）
+
+- 公会角色权限与原子转让：实现 `applySetRole`（`seq=208`，仅会长可任免管理）与 `applyTransferLeader`（`seq=209`，单次 CAS 快照原子更新显式 `leader` 与 `role`，不依赖数组下标 `members[0]`）；补全管理/成员/申请者/访客权限矩阵与失败保真单测。
+
 ## R81（2026-12-31）
 
 - 公会 v2 成员生命周期：在 `app/room/internal/guild` 实现 `applyReject`（`seq=205`）、`applyLeave`（`seq=206`）与 `applyKick`（`seq=207`），严格区分会长/管理/普通成员权限边界，禁止会长直接退会或自踢，保留同玩家跨 `SID`/同色允许多公会及冷重载一致。

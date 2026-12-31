@@ -200,6 +200,18 @@ func (b *Binding) applyCommandV2(s State, seq int32, data []byte, now int64) (St
 			return State{}, false, CodeInvalid
 		}
 		return s.applyKick(b.uid, req.TargetUid)
+	case SeqV2SetRole:
+		var req climsg.CSGuildSetRole
+		if err := proto.Unmarshal(data, &req); err != nil || req.TargetUid <= 0 {
+			return State{}, false, CodeInvalid
+		}
+		return s.applySetRole(b.uid, req.TargetUid, byte(req.Role))
+	case SeqV2TransferLeader:
+		var req climsg.CSGuildTransferLeader
+		if err := proto.Unmarshal(data, &req); err != nil || req.TargetUid <= 0 {
+			return State{}, false, CodeInvalid
+		}
+		return s.applyTransferLeader(b.uid, req.TargetUid)
 	default:
 		return State{}, false, CodeInvalid
 	}
