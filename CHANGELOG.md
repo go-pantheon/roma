@@ -3,6 +3,11 @@
 本文件归档历史迭代变更记录、演示入口子命令与回退基线。
 现行系统结构与契约见 [docs/architecture.md](docs/architecture.md)，关键跨服务决策见 [docs/adr/](docs/adr/)。
 
+## R84（2026-12-31）
+
+- Room→Janus 带写权实体下行设计：新增 [ADR-0084](docs/adr/0084-room-janus-entity-downlink.md) 与 `guild/downlink.go`（`DownlinkEvent`/`DownlinkPublisher`/单调 `(Epoch, Version)` 水位 `DownlinkFence`），与无写权 Redis 公开广播完全隔离。
+- 有界公会消息与离线申请过期：实现 `SeqV2PostMessage`（`211`，上限 512 B、滚动保留最近 100 条、仅成员可读写）与 `SeqV2ListMessages`（`212`，走 `rd1` 读背压）；新增 `pruneExpiredApplicants` 惰性过期及 `SweepExpiredApplicants` 定时清理，冷卸载重载后过期申请不可审批并自动释放名额。
+
 ## R83（2026-12-31）
 
 - 公会目录搜索与投影：新增 `app/room/internal/guild/directory.go`（`MemoryDirectory` 与 Redis Hash `RedisDirectory`，零 Mongo 非 `_id` 扫描），在 `Runtime.commit` 后同步摘要，检索时按 `_id` 回查权威状态并自动剔除已关闭/不存在项；`TunnelService` 支持 `SeqV2Search`（`obj=1`）无写权查询流。

@@ -3,6 +3,8 @@ package guild
 import (
 	"fmt"
 	"slices"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -16,6 +18,8 @@ const (
 	DefaultMaxMembersV2 = 50
 	MaxMembersV2Cap     = 200
 	MaxMessages         = 100
+	MaxMessageBytes     = 512
+	DefaultMessageLimit = 50
 )
 
 // Participant identifies a guild member or applicant by globally unique UID and
@@ -241,6 +245,52 @@ func (s State) applySetRole(actorUID, targetUID int64, role byte) (State, bool, 
 	next := s.clone()
 	next.Members[idx].Role = role
 	return next, true, CodeOK
+}
+
+// pruneExpiredApplicants drops any pending applicant whose ExpireAt has passed.
+// Returns true if at least one applicant was removed.
+func (s *State) pruneExpiredApplicants(now int64) bool {
+	if now <= 0 || len(s.Applicants) == 0 {
+		return false
+	}
+	kept := slices.DeleteFunc(slices.Clone(s.Applicants), func(a Participant) bool {
+		return a.ExpireAt > 0 && now >= a.ExpireAt
+	})
+	if len(kept) == len(s.Applicants) {
+		return false
+	}
+	if len(kept) == 0 {
+		kept = nil
+	}
+	s.Applicants = kept
+	return true
+}
+
+// applyPostMessage appends one bounded UTF-8 message for an existing member
+// and retains at most the newest MaxMessages entries.
+func (s State) applyPostMessage(actorUID, actorSID int64, content string, now int64) (State, Message, bool, byte) {
+	role := s.roleOf(actorUID)
+	if role != RoleLeader && role != RoleOfficer && role != RoleMember {
+		return s, Message{}, false, CodeForbidden
+	}
+	trimmed := strings.TrimSpace(content)
+	if len(trimmed) == 0 || len(trimmed) > MaxMessageBytes || !utf8.ValidString(trimmed) {
+		return s, Message{}, false, CodeInvalid
+	}
+	next := s.clone()
+	next.NextMessageID++
+	msg := Message{
+		ID:        next.NextMessageID,
+		SenderUID: actorUID,
+		SenderSID: actorSID,
+		Content:   trimmed,
+		CreatedAt: now,
+	}
+	next.Messages = append(next.Messages, msg)
+	if len(next.Messages) > MaxMessages {
+		next.Messages = slices.Clone(next.Messages[len(next.Messages)-MaxMessages:])
+	}
+	return next, msg, true, CodeOK
 }
 
 // applyTransferLeader atomically transfers leadership in a single CAS snapshot

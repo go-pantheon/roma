@@ -124,7 +124,7 @@ func TestGuildV2LazyDualReadAndProtocolRoundTrip(t *testing.T) {
 	require.Equal(t, []byte{WireVersion, CodeInvalid}, v1Err)
 
 	// v2 reply carries all 200 members cleanly well under 4 MiB.
-	v2Big := encodeV2Reply(big, 1)
+	v2Big := encodeV2Reply(big, 1, 0)
 	require.Less(t, len(v2Big), 6000)
 	bigSC := mustUnmarshalGuildReply(t, v2Big)
 	require.Len(t, bigSC.Members, 200)

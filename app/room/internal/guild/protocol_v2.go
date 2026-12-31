@@ -45,7 +45,7 @@ func encodeV2Error(code byte) []byte {
 	return raw
 }
 
-func encodeV2Reply(s State, actorUID int64) []byte {
+func encodeV2Reply(s State, actorUID int64, now int64) []byte {
 	role := s.roleOf(actorUID)
 	reply := &climsg.SCGuildReply{
 		Code:       climsg.GuildCode_GUILD_CODE_OK,
@@ -74,14 +74,52 @@ func encodeV2Reply(s State, actorUID int64) []byte {
 		}
 	}
 	if role == RoleLeader || role == RoleOfficer {
-		reply.Applicants = make([]*climsg.GuildApplicant, len(s.Applicants))
-		for i, a := range s.Applicants {
-			reply.Applicants[i] = &climsg.GuildApplicant{
+		for _, a := range s.Applicants {
+			if now > 0 && a.ExpireAt > 0 && now >= a.ExpireAt {
+				continue
+			}
+			reply.Applicants = append(reply.Applicants, &climsg.GuildApplicant{
 				Uid:       a.UID,
 				Sid:       a.SID,
 				AppliedAt: a.AppliedAt,
 				ExpireAt:  a.ExpireAt,
-			}
+			})
+		}
+	}
+	raw, _ := proto.Marshal(reply)
+	return raw
+}
+
+func encodeV2MessagesReply(s State, actorUID, afterID int64, limit uint32) []byte {
+	role := s.roleOf(actorUID)
+	if role != RoleLeader && role != RoleOfficer && role != RoleMember {
+		raw, _ := proto.Marshal(&climsg.SCGuildMessagesReply{Code: climsg.GuildCode_GUILD_CODE_FORBIDDEN})
+		return raw
+	}
+	lim := int(limit)
+	if lim <= 0 {
+		lim = DefaultMessageLimit
+	}
+	if lim > MaxMessages {
+		lim = MaxMessages
+	}
+	reply := &climsg.SCGuildMessagesReply{
+		Code:    climsg.GuildCode_GUILD_CODE_OK,
+		Version: s.Version,
+	}
+	for _, m := range s.Messages {
+		if m.ID <= afterID {
+			continue
+		}
+		reply.Messages = append(reply.Messages, &climsg.GuildMessage{
+			Id:        m.ID,
+			SenderUid: m.SenderUID,
+			SenderSid: m.SenderSID,
+			Content:   m.Content,
+			CreatedAt: m.CreatedAt,
+		})
+		if len(reply.Messages) >= lim {
+			break
 		}
 	}
 	raw, _ := proto.Marshal(reply)
@@ -120,37 +158,42 @@ func (s State) applyCreateV2(uid, sid int64, name string, maxMembers uint32, now
 	return s, false, CodeConflict
 }
 
-func (s State) applyApplyV2(uid, sid, now int64) (State, bool, byte) {
-	if s.hasMember(uid) || s.applicantIndex(uid) >= 0 {
-		return s, false, CodeOK
+func (s State) applyApplyV2(uid, sid, now int64, ttl time.Duration) (State, bool, byte) {
+	if ttl <= 0 {
+		ttl = defaultApplicantTTL
 	}
-	if len(s.Members) >= s.effectiveMaxMembers() || len(s.Applicants) >= MaxApplicants {
+	base := s.clone()
+	pruned := base.pruneExpiredApplicants(now)
+	if base.hasMember(uid) || base.applicantIndex(uid) >= 0 {
+		return base, pruned, CodeOK
+	}
+	if len(base.Members) >= base.effectiveMaxMembers() || len(base.Applicants) >= MaxApplicants {
 		return s, false, CodeFull
 	}
-	next := s.clone()
-	if next.SchemaVersion < SchemaVersionV2 {
-		next.SchemaVersion = SchemaVersionV2
-		if next.MaxMembers <= 0 {
-			next.MaxMembers = DefaultMaxMembersV2
+	if base.SchemaVersion < SchemaVersionV2 {
+		base.SchemaVersion = SchemaVersionV2
+		if base.MaxMembers <= 0 {
+			base.MaxMembers = DefaultMaxMembersV2
 		}
-		for i := range next.Members {
-			if next.Members[i].UID == next.Leader {
-				next.Members[i].Role = RoleLeader
-			} else if next.Members[i].Role == 0 {
-				next.Members[i].Role = RoleMember
+		for i := range base.Members {
+			if base.Members[i].UID == base.Leader {
+				base.Members[i].Role = RoleLeader
+			} else if base.Members[i].Role == 0 {
+				base.Members[i].Role = RoleMember
 			}
 		}
 	}
-	next.Applicants = append(next.Applicants, Participant{
+	base.Applicants = append(base.Applicants, Participant{
 		UID:       uid,
 		SID:       sid,
 		AppliedAt: now,
-		ExpireAt:  now + int64(defaultApplicantTTL/time.Second),
+		ExpireAt:  now + max(int64(ttl/time.Second), 1),
 	})
-	return next, true, CodeOK
+	return base, true, CodeOK
 }
 
 func (b *Binding) applyCommandV2(s State, seq int32, data []byte, now int64) (State, bool, byte) {
+	ttl := b.rt.getApplicantTTL()
 	switch seq {
 	case SeqV2Create:
 		var req climsg.CSGuildCreate
@@ -163,19 +206,24 @@ func (b *Binding) applyCommandV2(s State, seq int32, data []byte, now int64) (St
 		if err := proto.Unmarshal(data, &req); err != nil {
 			return State{}, false, CodeInvalid
 		}
-		return s.applyApplyV2(b.uid, b.sid, now)
+		return s.applyApplyV2(b.uid, b.sid, now, ttl)
 	case SeqV2Approve:
 		var req climsg.CSGuildApprove
 		if err := proto.Unmarshal(data, &req); err != nil || req.TargetUid <= 0 {
 			return State{}, false, CodeInvalid
 		}
-		next, changed, code := s.applyApprove(b.uid, req.TargetUid)
+		base := s.clone()
+		pruned := base.pruneExpiredApplicants(now)
+		next, changed, code := base.applyApprove(b.uid, req.TargetUid)
 		if changed && next.SchemaVersion >= SchemaVersionV2 {
 			if idx := next.memberIndex(req.TargetUid); idx >= 0 && next.Members[idx].JoinedAt == 0 {
 				next.Members[idx].JoinedAt = now
 			}
 		}
-		return next, changed, code
+		if code != CodeOK {
+			return next, false, code
+		}
+		return next, changed || pruned, code
 	case SeqV2Detail:
 		var req climsg.CSGuildDetail
 		if err := proto.Unmarshal(data, &req); err != nil {
@@ -187,7 +235,13 @@ func (b *Binding) applyCommandV2(s State, seq int32, data []byte, now int64) (St
 		if err := proto.Unmarshal(data, &req); err != nil || req.TargetUid <= 0 {
 			return State{}, false, CodeInvalid
 		}
-		return s.applyReject(b.uid, req.TargetUid)
+		base := s.clone()
+		pruned := base.pruneExpiredApplicants(now)
+		next, changed, code := base.applyReject(b.uid, req.TargetUid)
+		if code != CodeOK {
+			return next, false, code
+		}
+		return next, changed || pruned, code
 	case SeqV2Leave:
 		var req climsg.CSGuildLeave
 		if err := proto.Unmarshal(data, &req); err != nil {

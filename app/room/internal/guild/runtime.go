@@ -9,11 +9,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	climsg "github.com/go-pantheon/roma/gen/api/client/message"
 	"github.com/go-pantheon/roma/pkg/activation"
 	"github.com/go-pantheon/roma/pkg/actor"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/sli"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -47,15 +49,68 @@ type guildSlot = activation.Slot[State]
 // reliable ownership-fenced persistence, idle release, and shutdown drain via
 // the shared generic activation.Host.
 type Runtime struct {
-	store      Store
-	node       ownership.Node
-	host       *activation.Host[State]
-	health     *healthMonitor
-	dirMu      sync.RWMutex
-	directory  Directory
-	authReader func(ctx context.Context, id int64) (State, error)
-	drain      func()
-	drainErr   error
+	store        Store
+	node         ownership.Node
+	host         *activation.Host[State]
+	health       *healthMonitor
+	dirMu        sync.RWMutex
+	directory    Directory
+	authReader   func(ctx context.Context, id int64) (State, error)
+	downlink     DownlinkPublisher
+	applicantTTL time.Duration
+	drain        func()
+	drainErr     error
+}
+
+// SetApplicantTTL configures the TTL applied to newly created v2 applications.
+func (r *Runtime) SetApplicantTTL(d time.Duration) {
+	if r == nil {
+		return
+	}
+	r.dirMu.Lock()
+	r.applicantTTL = d
+	r.dirMu.Unlock()
+}
+
+func (r *Runtime) getApplicantTTL() time.Duration {
+	r.dirMu.RLock()
+	d := r.applicantTTL
+	r.dirMu.RUnlock()
+	if d <= 0 {
+		return defaultApplicantTTL
+	}
+	return d
+}
+
+// SweepExpiredApplicants acquires/reuses guildID inside its single-key actor,
+// removes any applicants whose ExpireAt <= now, and CAS-commits if changed.
+func (r *Runtime) SweepExpiredApplicants(ctx context.Context, guildID int64, now int64) (int, error) {
+	if r == nil || guildID <= 0 {
+		return 0, ErrInvalid
+	}
+	var removed int
+	err := r.host.Do(ctx, guildID, func() error {
+		slot := r.host.Lookup(guildID)
+		if slot == nil {
+			var err error
+			slot, err = r.acquire(ctx, guildID, false)
+			if err != nil {
+				return err
+			}
+			defer r.host.StartIdle(slot)
+		}
+		if !r.validActivation(slot) {
+			return ownership.ErrFenced
+		}
+		next := slot.State.clone()
+		before := len(next.Applicants)
+		if !next.pruneExpiredApplicants(now) {
+			return nil
+		}
+		removed = before - len(next.Applicants)
+		return r.commit(context.WithoutCancel(ctx), slot, next)
+	})
+	return removed, err
 }
 
 // Binding represents one authenticated tunnel stream attached to a guild
@@ -434,7 +489,50 @@ func (b *Binding) executeV2Locked(ctx context.Context, seq int32, data []byte) (
 		return encodeV2Error(CodeNotFound), nil
 	}
 
-	next, changed, code := b.applyCommandV2(s, seq, data, time.Now().Unix())
+	now := time.Now().Unix()
+	if seq == SeqV2ListMessages {
+		var req climsg.CSGuildListMessages
+		if err := proto.Unmarshal(data, &req); err != nil {
+			raw, _ := proto.Marshal(&climsg.SCGuildMessagesReply{Code: climsg.GuildCode_GUILD_CODE_INVALID})
+			return raw, nil
+		}
+		return encodeV2MessagesReply(s, b.uid, req.AfterId, req.Limit), nil
+	}
+	if seq == SeqV2PostMessage {
+		var req climsg.CSGuildPostMessage
+		if err := proto.Unmarshal(data, &req); err != nil {
+			raw, _ := proto.Marshal(&climsg.SCGuildMessagesReply{Code: climsg.GuildCode_GUILD_CODE_INVALID})
+			return raw, nil
+		}
+		next, msg, changed, code := s.applyPostMessage(b.uid, b.sid, req.Content, now)
+		if code != CodeOK {
+			raw, _ := proto.Marshal(&climsg.SCGuildMessagesReply{Code: climsg.GuildCode(code)})
+			return raw, nil
+		}
+		if changed {
+			if err := b.rt.commit(context.WithoutCancel(ctx), b.a, next); err != nil {
+				return nil, err
+			}
+		}
+		if !b.Valid() {
+			return nil, ownership.ErrFenced
+		}
+		payload, _ := proto.Marshal(&climsg.SCGuildMessagesReply{
+			Code:    climsg.GuildCode_GUILD_CODE_OK,
+			Version: b.a.State.Version,
+			Messages: []*climsg.GuildMessage{{
+				Id:        msg.ID,
+				SenderUid: msg.SenderUID,
+				SenderSid: msg.SenderSID,
+				Content:   msg.Content,
+				CreatedAt: msg.CreatedAt,
+			}},
+		})
+		b.rt.emitGuildMessageEvent(ctx, b.a, msg, payload)
+		return payload, nil
+	}
+
+	next, changed, code := b.applyCommandV2(s, seq, data, now)
 	if code != CodeOK {
 		return encodeV2Error(code), nil
 	}
@@ -446,7 +544,7 @@ func (b *Binding) executeV2Locked(ctx context.Context, seq int32, data []byte) (
 	if !b.Valid() {
 		return nil, ownership.ErrFenced
 	}
-	return encodeV2Reply(b.a.State, b.uid), nil
+	return encodeV2Reply(b.a.State, b.uid, now), nil
 }
 
 func (b *Binding) applyCommand(s State, seq int32, targetUID int64) (State, bool, byte) {
