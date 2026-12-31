@@ -174,6 +174,17 @@ func (h *Host[S]) Lookup(id int64) *Slot[S] {
 	return h.active[id]
 }
 
+// ActiveIDs returns a snapshot of currently resident entity IDs.
+func (h *Host[S]) ActiveIDs() []int64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	ids := make([]int64, 0, len(h.active))
+	for id := range h.active {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
 // Valid reports whether slot is published, unretired, and valid per Hooks.Validate.
 func (h *Host[S]) Valid(slot *Slot[S]) bool {
 	if slot == nil || !slot.Published.Load() || slot.Retired.Load() {

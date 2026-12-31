@@ -113,6 +113,30 @@ func (r *Runtime) SweepExpiredApplicants(ctx context.Context, guildID int64, now
 	return removed, err
 }
 
+// SweepActiveExpiredApplicants sweeps expired applicants across all currently
+// resident guilds without cold-loading idle guilds.
+func (r *Runtime) SweepActiveExpiredApplicants(ctx context.Context, now int64) (int, error) {
+	if r == nil || r.host == nil {
+		return 0, nil
+	}
+	var (
+		total int
+		errs  []error
+	)
+	for _, id := range r.host.ActiveIDs() {
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err())
+			break
+		}
+		n, err := r.SweepExpiredApplicants(ctx, id, now)
+		total += n
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return total, errors.Join(errs...)
+}
+
 // Binding represents one authenticated tunnel stream attached to a guild
 // activation. Multiple bindings for the same guild share one activation and
 // ownership token.

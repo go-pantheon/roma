@@ -2,7 +2,7 @@ package biz
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"log/slog"
 	"maps"
 	"math"
@@ -38,21 +38,14 @@ const (
 // it returns (nil, nil). In multi-SID mode (PANTHEON_MULTI_SID=1, including
 // SID 1), enabling automatic payment delivery is explicitly rejected.
 func NewDeliveryStore(label *conf.Label, data *conf.Data, db *pg.DB) (settlement.DeliveryStore, error) {
-	multiSID, err := startup.MultiSIDEnabled()
+	cfg, err := startup.LoadRuntimeConfigFromEnv()
 	if err != nil {
-		return nil, err
-	}
-	enabled, err := settlement.DeliveryEnabled()
-	if err != nil {
-		return nil, err
-	}
-	if multiSID {
-		if enabled {
-			return nil, fmt.Errorf("%w: automatic payment delivery is disabled in multi-SID mode", startup.ErrMultiSIDForbidden)
+		if errors.Is(err, startup.ErrInvalidPaymentDelivery) {
+			return nil, errors.Join(settlement.ErrInvalid, err)
 		}
-		return nil, nil
+		return nil, err
 	}
-	if !enabled {
+	if !cfg.PaymentDelivery {
 		return nil, nil
 	}
 	scope, err := settlement.DeliveryScope(label.GetProfile(), label.GetColor(), data.GetMongo().GetDatabase())

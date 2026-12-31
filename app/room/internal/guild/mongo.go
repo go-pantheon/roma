@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/url"
 	"os"
@@ -12,10 +13,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-pantheon/roma/app/room/internal/conf"
 	"github.com/go-pantheon/roma/pkg/data/mongoschema"
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/sli"
 	"github.com/go-pantheon/roma/pkg/startup"
+	"github.com/redis/go-redis/v9"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -47,14 +50,11 @@ var (
 // Only unset, "0", and "1" are valid; any other value (including empty string)
 // is rejected to prevent silent misconfiguration.
 func Enabled() (bool, error) {
-	raw, ok := os.LookupEnv(EnvEnabled)
-	if !ok || raw == "0" {
-		return false, nil
+	cfg, err := startup.LoadRuntimeConfigFromEnv()
+	if err != nil {
+		return false, err
 	}
-	if raw == "1" {
-		return true, nil
-	}
-	return false, errors.New("invalid PANTHEON_GUILD")
+	return cfg.GuildEnabled, nil
 }
 
 func expectedUUID() ([16]byte, error) {
@@ -235,7 +235,45 @@ func disconnectClient(client *mongo.Client) {
 // executing DDL, and holds that connection until Drain completes before
 // bounded disconnect.
 func NewProduction(db *mongo.Database, node ownership.Node) (*Runtime, func(), error) {
-	return openProduction(db, node, nil)
+	return NewProductionWithDirectory(db, nil, nil, node)
+}
+
+// NewProductionWithDirectory initializes the guild runtime with its dedicated
+// MongoDB store, optional Redis directory projection, and periodic expired
+// applicant sweeper cancelled during shutdown cleanup.
+func NewProductionWithDirectory(db *mongo.Database, rdb redis.UniversalClient, label *conf.Label, node ownership.Node) (*Runtime, func(), error) {
+	rt, baseCleanup, err := openProduction(db, node, nil)
+	if err != nil || rt == nil {
+		return rt, baseCleanup, err
+	}
+	if rdb != nil {
+		scope := "default"
+		if label != nil && (label.GetProfile() != "" || label.GetColor() != "") {
+			scope = fmt.Sprintf("%s:%s", label.GetProfile(), label.GetColor())
+		}
+		rt.SetDirectory(NewRedisDirectory(rdb, scope))
+	}
+	sweepCtx, cancelSweep := context.WithCancel(context.Background())
+	sweepDone := make(chan struct{})
+	go func() {
+		defer close(sweepDone)
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-sweepCtx.Done():
+				return
+			case now := <-ticker.C:
+				_, _ = rt.SweepActiveExpiredApplicants(sweepCtx, now.Unix())
+			}
+		}
+	}()
+	cleanup := sync.OnceFunc(func() {
+		cancelSweep()
+		<-sweepDone
+		baseCleanup()
+	})
+	return rt, cleanup, nil
 }
 
 func openProduction(

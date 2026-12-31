@@ -6,4 +6,4 @@ import (
 	"github.com/google/wire"
 )
 
-var ProviderSet = wire.NewSet(room.ProviderSet, guild.NewProduction)
+var ProviderSet = wire.NewSet(room.ProviderSet, guild.NewProductionWithDirectory)

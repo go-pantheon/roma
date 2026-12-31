@@ -172,13 +172,24 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 		cleanup()
 		return nil, nil, err
 	}
-	bizUserUseCase := biz8.ProvideUserUseCase(manager, userDomain, storageDomain, logger, deliveryStore)
+	store, err := biz8.ProvideTimerStore(label, confData, db, serverID)
+	if err != nil {
+		cleanup6()
+		cleanup5()
+		cleanup4()
+		cleanup3()
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
+	bizUserUseCase, cleanup7 := biz8.ProvideUserUseCaseWithTimers(manager, userDomain, storageDomain, logger, deliveryStore, store, node)
 	userServiceServer := service9.NewUserService(logger, bizUserUseCase)
 	playerServices := service10.NewPlayerServices(devServiceServer, heroServiceServer, storageServiceServer, systemServiceServer, userServiceServer)
 	tunnelServiceServer := service11.NewTunnelService(logger, manager, playerServices)
 	intraRegistrar := registry6.NewIntraRegistrar(tunnelServiceServer)
 	reader, err := crossprofile.NewMongoReader(database, serverID)
 	if err != nil {
+		cleanup7()
 		cleanup6()
 		cleanup5()
 		cleanup4()
@@ -189,6 +200,7 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 	}
 	crossServerProfileServiceServer, err := service11.NewCrossServerProfileService(reader, profileSources)
 	if err != nil {
+		cleanup7()
 		cleanup6()
 		cleanup5()
 		cleanup4()
@@ -200,17 +212,7 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 	crossServerProfileRegistrar := registry6.NewCrossServerProfileRegistrar(crossServerProfileServiceServer)
 	serviceRegistrars := registry5.NewServiceRegistrars(servicelessUseCase, intraRegistrar, crossServerProfileRegistrar)
 	grpcServer := server.NewGRPCServer(confServer, logger, grpcFilter, serviceRegistrars, adminRegistrars, node, gate)
-	registryRegistrar, cleanup7, err := admission.NewRegistrar(client, gate, probe)
-	if err != nil {
-		cleanup6()
-		cleanup5()
-		cleanup4()
-		cleanup3()
-		cleanup2()
-		cleanup()
-		return nil, nil, err
-	}
-	app, err := newApp(httpServer, grpcServer, healthServer, label, registryRegistrar, node, manager, gate, serverID)
+	registryRegistrar, cleanup8, err := admission.NewRegistrar(client, gate, probe)
 	if err != nil {
 		cleanup7()
 		cleanup6()
@@ -221,7 +223,20 @@ func initApp(confServer *conf.Server, label *conf.Label, recharge *conf.Recharge
 		cleanup()
 		return nil, nil, err
 	}
+	app, err := newApp(httpServer, grpcServer, healthServer, label, registryRegistrar, node, manager, gate, serverID)
+	if err != nil {
+		cleanup8()
+		cleanup7()
+		cleanup6()
+		cleanup5()
+		cleanup4()
+		cleanup3()
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
 	return app, func() {
+		cleanup8()
 		cleanup7()
 		cleanup6()
 		cleanup5()

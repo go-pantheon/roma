@@ -78,7 +78,7 @@ func initApp(confServer *conf.Server, label *conf.Label, confRegistry *conf.Regi
 	roomUseCase, cleanup5 := biz.NewRoomUseCase(directory, node)
 	roomServiceServer := service.NewRoomService(roomUseCase)
 	roomServices := service2.NewRoomServices(roomServiceServer)
-	runtime, cleanup6, err := guild.NewProduction(database, node)
+	runtime, cleanup6, err := guild.NewProductionWithDirectory(database, universalClient, label, node)
 	if err != nil {
 		cleanup5()
 		cleanup4()
