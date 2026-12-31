@@ -51,6 +51,58 @@ func TestProgressDeadline(t *testing.T) {
 	})
 }
 
+func TestProgressAtPinnedAndAdvancing(t *testing.T) {
+	t.Parallel()
+	t.Run("pinned_oldest_retires_at_stall_limit", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			n := testBoot(t)
+			pinned := time.Now()
+			ProgressAt(n, pinned)
+			for range 11 {
+				time.Sleep(time.Second)
+				n.confirm(time.Now(), leaseSeconds)
+				ProgressAt(n, pinned)
+				if !n.Valid() {
+					t.Fatal("node retired before stall limit")
+				}
+			}
+			time.Sleep(time.Second)
+			ProgressAt(n, pinned)
+			if n.Valid() {
+				t.Fatal("pinned oldest timestamp must retire node at stall limit")
+			}
+		})
+	})
+	t.Run("advancing_progress_survives_30s", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			n := testBoot(t)
+			for range 30 {
+				time.Sleep(time.Second)
+				n.confirm(time.Now(), leaseSeconds)
+				ProgressAt(n, time.Now())
+				if !n.Valid() {
+					t.Fatal("healthy advancing progress retired node")
+				}
+			}
+		})
+	})
+	t.Run("zero_timestamp_is_ignored", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			n := testBoot(t)
+			Progress(n)
+			prev := n.progress
+			time.Sleep(time.Second)
+			ProgressAt(n, time.Time{})
+			if !n.progress.Equal(prev) {
+				t.Fatal("zero timestamp modified progress")
+			}
+		})
+	})
+}
+
 func TestIndependentProbes(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-pantheon/fabrica-kit/xcontext"
@@ -25,13 +26,17 @@ type job struct {
 }
 
 type Worker struct {
-	mgr        *Manager
-	p          Persistent
-	window     ownership.Window
-	events     chan job
-	stop, done chan struct{}
-	err        error
-	dirty      bool
+	mgr           *Manager
+	p             Persistent
+	window        ownership.Window
+	events        chan job
+	stop, done    chan struct{}
+	err           error
+	dirty         bool
+	checkpointErr error
+	opDepth       int
+	inFlightSince atomic.Int64
+	lastBeat      atomic.Int64
 
 	// mu orders stream replacement, queue admission and the start of shutdown.
 	// The actor alone executes jobs, checkpoints, drains and releases.
@@ -62,10 +67,40 @@ func (w *Worker) Referer() string {
 	return s.referer
 }
 
-func (w *Worker) ID() int64                    { return w.p.ID() }
+func (w *Worker) ID() int64 { return w.p.ID() }
+func (w *Worker) HasSession() bool {
+	w.mu.Lock()
+	has := w.session != nil
+	w.mu.Unlock()
+	return has
+}
 func (w *Worker) WaitStopped() <-chan struct{} { return w.done }
-func (s *Session) Done() <-chan struct{}       { return s.closed }
-func (s *Session) Token() ownership.Token      { return s.w.p.Token() }
+
+func (w *Worker) beginOp() func() {
+	if w.opDepth == 0 {
+		w.inFlightSince.Store(time.Now().UnixNano())
+	}
+	w.opDepth++
+	return func() {
+		w.opDepth--
+		if w.opDepth == 0 {
+			w.inFlightSince.Store(0)
+			w.lastBeat.Store(time.Now().UnixNano())
+		}
+	}
+}
+
+func (w *Worker) stallAt() time.Time {
+	if started := w.inFlightSince.Load(); started != 0 {
+		return time.Unix(0, started)
+	}
+	if beat := w.lastBeat.Load(); beat != 0 {
+		return time.Unix(0, beat)
+	}
+	return time.Time{}
+}
+func (s *Session) Done() <-chan struct{}  { return s.closed }
+func (s *Session) Token() ownership.Token { return s.w.p.Token() }
 func (s *Session) Valid() bool {
 	select {
 	case <-s.closed:
@@ -298,10 +333,10 @@ func (w *Worker) loop() error {
 }
 
 func (w *Worker) tick(f EventFunc) error {
+	defer w.beginOp()()
 	if !w.p.Valid() {
 		return ownership.ErrFenced
 	}
-	ownership.Progress(w.mgr.node)
 	w.mu.Lock()
 	s := w.session
 	if s == nil && !w.idleUntil.IsZero() && !time.Now().Before(w.idleUntil) {
@@ -315,11 +350,15 @@ func (w *Worker) tick(f EventFunc) error {
 }
 
 func (w *Worker) execute(j job) error {
+	defer w.beginOp()()
 	if !w.p.Valid() {
 		return ownership.ErrFenced
 	}
 	c := w.mgr.newContext(j.ctx, w, j.reply)
 	err := j.f(c)
+	if w.checkpointErr != nil {
+		return w.checkpointErr
+	}
 	if !w.p.Valid() {
 		return ownership.ErrFenced
 	}
@@ -339,6 +378,7 @@ func (w *Worker) execute(j job) error {
 }
 
 func (w *Worker) checkpoint() error {
+	defer w.beginOp()()
 	if !w.p.Valid() {
 		return ownership.ErrFenced
 	}
@@ -355,6 +395,9 @@ func (w *Worker) checkpoint() error {
 }
 
 func (w *Worker) drain() error {
+	if w.checkpointErr != nil {
+		return w.checkpointErr
+	}
 	for len(w.events) > 0 {
 		if err := w.execute(<-w.events); err != nil {
 			return err
@@ -367,6 +410,7 @@ func (w *Worker) drain() error {
 }
 
 func (w *Worker) release() error {
+	defer w.beginOp()()
 	if !w.p.Valid() {
 		return ownership.ErrFenced
 	}

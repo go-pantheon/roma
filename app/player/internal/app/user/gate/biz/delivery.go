@@ -8,6 +8,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/go-pantheon/fabrica-util/data/db/pg"
@@ -22,11 +23,13 @@ import (
 	"github.com/go-pantheon/roma/pkg/settlement"
 	"github.com/go-pantheon/roma/pkg/sli"
 	"github.com/go-pantheon/roma/pkg/startup"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 const (
-	deliveryOpenTimeout = 5 * time.Second
-	deliveryRPCTimeout  = 2 * time.Second
+	deliveryOpenTimeout      = 5 * time.Second
+	deliveryRPCTimeout       = 2 * time.Second
+	deliveryBlockLogInterval = time.Minute
 )
 
 // NewDeliveryStore opens the PostgreSQL payment delivery store when
@@ -82,6 +85,9 @@ func (uc *UserUseCase) SetDeliveryStore(s settlement.DeliveryStore) {
 }
 
 func (uc *UserUseCase) deliverTick(ctx core.Context) error {
+	if uc != nil && uc.mgr != nil {
+		return uc.deliverTickAsync(ctx)
+	}
 	return uc.deliverPayment(ctx, true)
 }
 
@@ -222,9 +228,12 @@ func (uc *UserUseCase) deliverPayment(ctx core.Context, fromTick bool) error {
 		return ownership.ErrFenced
 	}
 
-	if !applyDeliveryPrize(user.Storage(), order.Prize, ctx.Now) {
+	if reason := applyDeliveryPrize(user.Storage(), order.Prize, ctx.Now); reason != deliveryBlockNone {
+		uc.recordDeliveryBlocked(user, *order, reason, ctx.Now())
 		return nil
 	}
+	user.DeliveryBlockKey = ""
+	user.DeliveryBlockLoggedAt = time.Time{}
 
 	user.DeliveryPending = cloneDelivery(order)
 	ctx.ChangedImmediately(storageobj.ModuleKey)
@@ -322,23 +331,96 @@ type deliveryPrizeEntry struct {
 	amount uint64
 }
 
+type deliveryBlockReason string
+
+const (
+	deliveryBlockNone         deliveryBlockReason = ""
+	deliveryBlockInvalidPrize deliveryBlockReason = "invalid_prize"
+	deliveryBlockUnknownItem  deliveryBlockReason = "unknown_item"
+	deliveryBlockCapacity     deliveryBlockReason = "capacity"
+	deliveryBlockApplyFailed  deliveryBlockReason = "apply_failed"
+)
+
+type deliveryBlockMetrics struct {
+	counters map[deliveryBlockReason]prometheus.Counter
+}
+
+func newDeliveryBlockMetrics(reg prometheus.Registerer) *deliveryBlockMetrics {
+	vec := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "pantheon_player_delivery_blocked_total",
+		Help: "Total blocked payment delivery attempts by bounded reason.",
+	}, []string{"reason"})
+	if reg != nil {
+		reg.MustRegister(vec)
+	}
+	reasons := []deliveryBlockReason{
+		deliveryBlockInvalidPrize,
+		deliveryBlockUnknownItem,
+		deliveryBlockCapacity,
+		deliveryBlockApplyFailed,
+	}
+	m := &deliveryBlockMetrics{counters: make(map[deliveryBlockReason]prometheus.Counter, len(reasons))}
+	for _, r := range reasons {
+		m.counters[r] = vec.WithLabelValues(string(r))
+	}
+	return m
+}
+
+func (m *deliveryBlockMetrics) inc(reason deliveryBlockReason) {
+	if m == nil {
+		return
+	}
+	if c, ok := m.counters[reason]; ok {
+		c.Inc()
+	}
+}
+
+var (
+	defaultDeliveryBlockMetricsOnce sync.Once
+	defaultDeliveryBlockMetricsInst *deliveryBlockMetrics
+)
+
+func defaultDeliveryBlockMetrics() *deliveryBlockMetrics {
+	defaultDeliveryBlockMetricsOnce.Do(func() {
+		defaultDeliveryBlockMetricsInst = newDeliveryBlockMetrics(prometheus.DefaultRegisterer)
+	})
+	return defaultDeliveryBlockMetricsInst
+}
+
+func (uc *UserUseCase) recordDeliveryBlocked(user *userobj.User, order settlement.Delivery, reason deliveryBlockReason, now time.Time) {
+	m := uc.deliveryMetrics
+	if m == nil {
+		m = defaultDeliveryBlockMetrics()
+	}
+	m.inc(reason)
+
+	key := order.Scope + "\x00" + order.Store + "\x00" + order.TransID + "\x00" + string(reason)
+	if key != user.DeliveryBlockKey || user.DeliveryBlockLoggedAt.IsZero() || now.Sub(user.DeliveryBlockLoggedAt) >= deliveryBlockLogInterval {
+		user.DeliveryBlockKey = key
+		user.DeliveryBlockLoggedAt = now
+		if uc != nil && uc.log != nil {
+			uc.log.Warn("payment delivery blocked", "reason", string(reason))
+		}
+	}
+}
+
 // applyDeliveryPrize prechecks every item against gamedata and remaining
 // capacity before mutating storage silently. Invalid items or any overflow keep
 // the whole order pending with zero partial grant, zero truncation, and zero push.
-func applyDeliveryPrize(storage *storageobj.Storage, prize map[int64]uint64, now func() time.Time) bool {
+func applyDeliveryPrize(storage *storageobj.Storage, prize map[int64]uint64, now func() time.Time) deliveryBlockReason {
 	if storage == nil || len(prize) == 0 {
-		return false
+		return deliveryBlockInvalidPrize
 	}
 	ids := slices.Sorted(maps.Keys(prize))
 	entries := make([]deliveryPrizeEntry, 0, len(ids))
 	for _, id := range ids {
 		amount := prize[id]
 		if id <= 0 || amount == 0 || amount > math.MaxInt64 {
-			return false
+			return deliveryBlockInvalidPrize
 		}
 		data := gamedata.GetResourceItemData(id)
 		if data == nil {
-			return false
+			return deliveryBlockUnknownItem
 		}
 		maxAmt := data.Max()
 		var current uint64
@@ -346,7 +428,7 @@ func applyDeliveryPrize(storage *storageobj.Storage, prize map[int64]uint64, now
 			current = existing.Amount()
 		}
 		if current > maxAmt || amount > maxAmt-current {
-			return false
+			return deliveryBlockCapacity
 		}
 		entries = append(entries, deliveryPrizeEntry{id: id, data: data, amount: amount})
 	}
@@ -361,7 +443,7 @@ func applyDeliveryPrize(storage *storageobj.Storage, prize map[int64]uint64, now
 			staged.Items[e.id] = storageobj.NewItemInfo(existing.Data(), existing.Amount())
 		}
 		if err := staged.AddItemAt(e.data, e.amount, at); err != nil {
-			return false
+			return deliveryBlockApplyFailed
 		}
 	}
 
@@ -371,5 +453,5 @@ func applyDeliveryPrize(storage *storageobj.Storage, prize map[int64]uint64, now
 			storage.RecoveryInfos[id] = rec
 		}
 	}
-	return true
+	return deliveryBlockNone
 }

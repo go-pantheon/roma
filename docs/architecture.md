@@ -21,14 +21,17 @@
 - **HTTP 边界**：仅在开发环境挂载 7 条管理路由，普通玩家动作一律经 Janus 与 Player 隧道处理。
 - **库存 `AddItem`**：管理端暂不开放，内部调用返回 `Unimplemented`。
 - **建档与初始化**：启动校验英雄/等级表/资源表重复 ID 与可达性；失败同步清空双层全局配置。
+- **看门狗与检查点**：`Manager.watch` 经 `ownership.ProgressAt` 追踪最老卡死 worker/冷加载；`life.Context` 提供 `WorkerDone()`、`Checkpoint()`（失败锁存禁重试与 `Release`）与 `HasSession()`。
+- **秒级 tick**：尾回调独立执行，常规错误经 `errors.Join` 聚合；仅 `ownership.ErrFenced` 短路尾回调。
 - **退出排空**：`Manager.Stop(ctx)` 配合 `DrainReport()` 汇总 `First`/`Unknown`/`Pending`/`Complete`。
 - **失败日志**：gate/worker/room 失败路径在源头输出固定摘要与有限错误类别，不带身份与堆栈。
 
 ## 3. 结算自动兑现与只读诊断
 
 - 开关 `PANTHEON_PAYMENT_DELIVERY` 默认关闭（仅接受未设置/`0`/`1`），仅覆盖新成交订单，不回填旧单。
-- 兑现挂在 `life.Worker` 单键串行内，静默入包并同快照 CAS 写入单槽不可变 `DeliveryReceipt`。
-- 下一轮或新主核对 PG 后幂等 `Ack`；满仓或异常奖品整单挂起不拆单、不自动换奖。
+- 在线兑现经 `DeliveryInFlight` 单飞移出 actor 读写 PG，结果经 `EmitEventFunc` 回投并静默入包、同快照 CAS 写入单槽不可变 `DeliveryReceipt`。
+- 离线批次 `DeliverOfflineBatch` 在单次激活内逐单 `Checkpoint()` 提交，真人上线附着时提前让出。
+- 下一轮或新主核对 PG 后幂等 `Ack`；满仓或异常奖品整单挂起，输出有界原因指标 `pantheon_player_delivery_blocked_total{reason}` 与 60s 限频脱敏 `WARN`。
 - `settle delivery-status` 通过单一 `REPEATABLE READ READ ONLY` 事务诊断阻塞与证明，不修库。
 - `settle purchase` 坏表输出固定 `stage=catalog_load`，不泄露路径与 DSN。
 - 详情见 [ADR-0051](adr/0051-payment-auto-delivery.md) 与 [settlement.md](settlement.md)。

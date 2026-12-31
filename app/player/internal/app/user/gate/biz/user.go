@@ -24,11 +24,12 @@ const (
 )
 
 type UserUseCase struct {
-	log       *slog.Logger
-	mgr       *core.Manager
-	do        *domain.UserDomain
-	storageDo *storagedo.StorageDomain
-	delivery  settlement.DeliveryStore
+	log             *slog.Logger
+	mgr             *core.Manager
+	do              *domain.UserDomain
+	storageDo       *storagedo.StorageDomain
+	delivery        settlement.DeliveryStore
+	deliveryMetrics *deliveryBlockMetrics
 }
 
 func NewUserUseCase(mgr *core.Manager, do *domain.UserDomain, storageDo *storagedo.StorageDomain, logger *slog.Logger) *UserUseCase {

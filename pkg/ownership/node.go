@@ -397,12 +397,21 @@ func (n *boot) confirm(sent time.Time, ttl int64) {
 // Progress arms the watchdog on first call. Tick through the business queue
 // even when idle. A separate timer that bypasses the queue would mask stalls.
 func Progress(node Node) {
+	ProgressAt(node, time.Now())
+}
+
+// ProgressAt arms or updates the watchdog to the observed progress timestamp.
+// A zero timestamp is ignored so callers without a sample do not reset it.
+func ProgressAt(node Node, at time.Time) {
+	if at.IsZero() {
+		return
+	}
 	if n, ok := node.(*boot); ok {
 		n.mu.Lock()
 		defer n.mu.Unlock()
 		now := time.Now()
 		if n.valid(now) {
-			n.progress = now
+			n.progress = at
 		}
 	}
 }

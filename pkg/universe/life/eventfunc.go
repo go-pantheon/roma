@@ -1,6 +1,9 @@
 package life
 
-import "github.com/go-pantheon/fabrica-util/errors"
+import (
+	"github.com/go-pantheon/fabrica-util/errors"
+	"github.com/go-pantheon/roma/pkg/ownership"
+)
 
 type BuiltinEventFuncs struct {
 	custom              *eventFuncMap
@@ -20,7 +23,9 @@ func (tf *BuiltinEventFuncs) RegisterSecondTick(f func(ctx Context) error) {
 }
 
 // RegisterSecondTickTail appends a callback executed strictly after all regular
-// second-tick callbacks (such as storage recovery and notifications) succeed.
+// second-tick callbacks (such as storage recovery and notifications) have run.
+// Regular callback errors are aggregated and do not suppress tail callbacks
+// unless ownership has been fenced.
 func (tf *BuiltinEventFuncs) RegisterSecondTickTail(f func(ctx Context) error) {
 	tf.secondTickTailFuncs = append(tf.secondTickTailFuncs, f)
 }
@@ -47,7 +52,7 @@ func (tf *BuiltinEventFuncs) secondTick(wctx Context) (err error) {
 			err = errors.Join(err, tickErr)
 		}
 	}
-	if err != nil {
+	if errors.Is(err, ownership.ErrFenced) {
 		return err
 	}
 	for _, f := range tf.secondTickTailFuncs {

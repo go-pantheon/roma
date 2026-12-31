@@ -3,6 +3,15 @@
 本文件归档历史迭代变更记录、演示入口子命令与回退基线。
 现行系统结构与契约见 [docs/architecture.md](docs/architecture.md)，关键跨服务决策见 [docs/adr/](docs/adr/)。
 
+## R76.8（2026-12-31）
+
+- 在线支付兑现异步化（A1）：`deliverTick` 在有 `mgr` 时将 `HasPending`/`Get`/`Ack`/`NextPending` 移出 Player actor，经 `DeliveryInFlight` 单飞、`WorkerDone()` 取消与三次写权核验后通过 `EmitEventFunc` 回投。
+- 毒单与容量阻塞可观测（A2）：`applyDeliveryPrize` 返回有界 `deliveryBlockReason` 枚举，新增低基数 `pantheon_player_delivery_blocked_total{reason}` 计数与 60s 限频脱敏 `WARN` 日志。
+- 秒级 tick 尾回调隔离（A3）：`secondTick` 改为 `errors.Join` 聚合常规与尾回调错误，仅在 `ownership.ErrFenced` 时短路尾回调。
+- 按 worker 看门狗（A5）：`pkg/ownership` 新增 `ProgressAt(node, at)`，`life.Manager.watch` 扫描在途加载与各 worker 最老时间戳，防止单一卡死 worker 被健康 tick 掩盖。
+- 离线批次检查点（A6）：`life.Context` 新增 `WorkerDone()`、`Checkpoint()`（失败锁存 `checkpointErr` 禁止 `drain` 重试保存与 `Release`）与 `HasSession()`，新增 `DeliverOfflineBatch`。
+- 集中式运行配置：`pkg/startup/runtime_config.go` 汇总 `PANTHEON_SID`、`PANTHEON_MULTI_SID`、`PANTHEON_PAYMENT_DELIVERY` 与 `PANTHEON_GUILD` 校验。
+
 ## R76.5（2026-12-31）
 
 - 依赖与协议：收敛 `deps/fabrica-net`、对齐 `api/{client,server,db}` 子模块；`tools/packet.py --check` 新增离线全量 `.proto` 树一致性校验 `check_submodules`。

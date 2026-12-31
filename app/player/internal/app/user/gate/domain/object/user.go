@@ -1,6 +1,7 @@
 package userobj
 
 import (
+	"sync/atomic"
 	"time"
 
 	"github.com/go-pantheon/fabrica-kit/profile"
@@ -20,11 +21,14 @@ type User struct {
 
 	newborn bool
 
-	DevAdminInitialized bool
-	DeliveryPending     *settlement.Delivery
-	DeliveryReceipt     *settlement.DeliveryProof
-	DeliveryConfirmed   *settlement.DeliveryProof
-	DeliveryValid       func() bool
+	DevAdminInitialized   bool
+	DeliveryPending       *settlement.Delivery
+	DeliveryReceipt       *settlement.DeliveryProof
+	DeliveryConfirmed     *settlement.DeliveryProof
+	DeliveryValid         func() bool
+	DeliveryInFlight      atomic.Bool
+	DeliveryBlockKey      string
+	DeliveryBlockLoggedAt time.Time
 
 	Version       int64
 	ServerVersion string

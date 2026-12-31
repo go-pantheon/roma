@@ -58,6 +58,23 @@ func NewManager(logger *slog.Logger, node ownership.Node, newContext newContextF
 	}
 }
 
+func (m *Manager) oldestProgressAt() time.Time {
+	var oldest time.Time
+	m.flightMu.Lock()
+	for _, f := range m.flights {
+		if !f.started.IsZero() && (oldest.IsZero() || f.started.Before(oldest)) {
+			oldest = f.started
+		}
+	}
+	m.flightMu.Unlock()
+	for _, w := range m.workers.snapshot() {
+		if at := w.stallAt(); !at.IsZero() && (oldest.IsZero() || at.Before(oldest)) {
+			oldest = at
+		}
+	}
+	return oldest
+}
+
 func (m *Manager) watch() {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -70,9 +87,10 @@ func (m *Manager) watch() {
 				m.shutdown()
 				return
 			}
-			// A resident player reports progress from its event loop, including idle ticks.
-			if m.workers.SimilarCount() == 0 && len(m.cold) == 0 {
+			if oldest := m.oldestProgressAt(); oldest.IsZero() {
 				ownership.Progress(m.node)
+			} else {
+				ownership.ProgressAt(m.node, oldest)
 			}
 		}
 	}
@@ -218,6 +236,7 @@ func (m *Manager) lookup(ctx context.Context, id int64, r Responsive, create boo
 
 type workerFlight struct {
 	done    chan struct{}
+	started time.Time
 	worker  *Worker
 	skipped bool // Only cancellation before load lets a follower compete again.
 	err     error
@@ -262,7 +281,7 @@ func (m *Manager) admitWorker(ctx context.Context, id int64, r Responsive, creat
 		w, retry, err := f.wait(ctx)
 		return workerAccess{worker: w}, retry, err
 	}
-	f := &workerFlight{done: make(chan struct{})}
+	f := &workerFlight{done: make(chan struct{}), started: time.Now()}
 	m.flights[id] = f
 	m.flightMu.Unlock()
 	defer func() {
@@ -327,6 +346,7 @@ func (m *Manager) load(ctx context.Context, id int64, r Responsive, create bool)
 		return nil, err
 	}
 	w := &Worker{mgr: m, p: p, events: make(chan job, constants.WorkerEventSize), stop: make(chan struct{}), done: make(chan struct{})}
+	w.lastBeat.Store(time.Now().UnixNano())
 	err = xsync.Run(func() error {
 		if !p.Valid() {
 			return ownership.ErrFenced

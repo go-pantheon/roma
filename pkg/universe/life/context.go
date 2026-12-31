@@ -25,6 +25,9 @@ type Context interface {
 	Changed(modules ...ModuleKey)
 	ChangedImmediately(modules ...ModuleKey)
 	Changes() (dirty, immediate bool)
+	WorkerDone() <-chan struct{}
+	Checkpoint() error
+	HasSession() bool
 }
 
 var _ Context = (*workerContext)(nil)
@@ -36,7 +39,9 @@ type workerContext struct {
 
 	once sync.Once
 
+	w         *Worker
 	persister Persistent
+	stop      <-chan struct{}
 	ctime     time.Time
 	clientIP  string
 	uid       int64
@@ -51,7 +56,9 @@ func NewContext(ctx context.Context, w *Worker, r Responsive) Context {
 		Context:         ctx,
 		EventManageable: &emitter{w: w, ctx: ctx, reply: r},
 		Responsive:      r,
+		w:               w,
 		persister:       w.p,
+		stop:            w.stop,
 		clientIP:        xcontext.ClientIP(ctx),
 	}
 
@@ -102,4 +109,32 @@ func (c *workerContext) SID() int64 {
 
 func (c *workerContext) UnsafeObject() any {
 	return c.persister.UnsafeObject()
+}
+
+func (c *workerContext) WorkerDone() <-chan struct{} {
+	return c.stop
+}
+
+// Checkpoint commits dirty state mid-event using the worker's single-key CAS
+// checkpoint path. A failure latches checkpointErr so worker.execute and
+// worker.drain abort the actor immediately without retrying Save or Release.
+func (c *workerContext) Checkpoint() error {
+	if c.w.checkpointErr != nil {
+		return c.w.checkpointErr
+	}
+	if !c.dirty && !c.w.dirty {
+		return nil
+	}
+	c.w.dirty = true
+	if err := c.w.checkpoint(); err != nil {
+		c.w.checkpointErr = err
+		return err
+	}
+	c.dirty = false
+	c.changedImmediately = false
+	return nil
+}
+
+func (c *workerContext) HasSession() bool {
+	return c.w.HasSession()
 }
