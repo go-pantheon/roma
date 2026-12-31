@@ -227,7 +227,7 @@ func (r *Runtime) dependencyHealthy() bool {
 // Ready reports whether the guild runtime is active, holds valid shared node
 // authority, and has a fresh verified guild dependency probe.
 func (r *Runtime) Ready() bool {
-	return r != nil && !r.stopped.Load() && r.node != nil && r.node.Valid() && r.dependencyHealthy()
+	return r != nil && !r.host.Stopped() && r.node != nil && r.node.Valid() && r.dependencyHealthy()
 }
 
 // ReadyHTTP serves the independent /guild-readyz readiness probe (200 ready,

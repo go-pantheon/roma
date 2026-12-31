@@ -34,6 +34,20 @@ const (
 	GuildSeq_GuildApprove GuildSeq = 103
 	// Guild detail
 	GuildSeq_GuildDetail GuildSeq = 104
+	// v2 Protobuf guild operations (Packet.data_version stays 0).
+	GuildSeq_GuildV2Create         GuildSeq = 201
+	GuildSeq_GuildV2Apply          GuildSeq = 202
+	GuildSeq_GuildV2Approve        GuildSeq = 203
+	GuildSeq_GuildV2Detail         GuildSeq = 204
+	GuildSeq_GuildV2Reject         GuildSeq = 205
+	GuildSeq_GuildV2Leave          GuildSeq = 206
+	GuildSeq_GuildV2Kick           GuildSeq = 207
+	GuildSeq_GuildV2SetRole        GuildSeq = 208
+	GuildSeq_GuildV2TransferLeader GuildSeq = 209
+	GuildSeq_GuildV2Search         GuildSeq = 210
+	GuildSeq_GuildV2PostMessage    GuildSeq = 211
+	GuildSeq_GuildV2ListMessages   GuildSeq = 212
+	GuildSeq_GuildV2Dissolve       GuildSeq = 213
 )
 
 // Enum value maps for GuildSeq.
@@ -44,13 +58,39 @@ var (
 		102: "GuildApply",
 		103: "GuildApprove",
 		104: "GuildDetail",
+		201: "GuildV2Create",
+		202: "GuildV2Apply",
+		203: "GuildV2Approve",
+		204: "GuildV2Detail",
+		205: "GuildV2Reject",
+		206: "GuildV2Leave",
+		207: "GuildV2Kick",
+		208: "GuildV2SetRole",
+		209: "GuildV2TransferLeader",
+		210: "GuildV2Search",
+		211: "GuildV2PostMessage",
+		212: "GuildV2ListMessages",
+		213: "GuildV2Dissolve",
 	}
 	GuildSeq_value = map[string]int32{
-		"GuildUnspecified": 0,
-		"GuildCreate":      101,
-		"GuildApply":       102,
-		"GuildApprove":     103,
-		"GuildDetail":      104,
+		"GuildUnspecified":      0,
+		"GuildCreate":           101,
+		"GuildApply":            102,
+		"GuildApprove":          103,
+		"GuildDetail":           104,
+		"GuildV2Create":         201,
+		"GuildV2Apply":          202,
+		"GuildV2Approve":        203,
+		"GuildV2Detail":         204,
+		"GuildV2Reject":         205,
+		"GuildV2Leave":          206,
+		"GuildV2Kick":           207,
+		"GuildV2SetRole":        208,
+		"GuildV2TransferLeader": 209,
+		"GuildV2Search":         210,
+		"GuildV2PostMessage":    211,
+		"GuildV2ListMessages":   212,
+		"GuildV2Dissolve":       213,
 	}
 )
 
@@ -85,14 +125,27 @@ var File_sequence_guild_proto protoreflect.FileDescriptor
 
 const file_sequence_guild_proto_rawDesc = "" +
 	"\n" +
-	"\x14sequence/guild.proto\x12\bsequence*d\n" +
+	"\x14sequence/guild.proto\x12\bsequence*\xfb\x02\n" +
 	"\bGuildSeq\x12\x14\n" +
 	"\x10GuildUnspecified\x10\x00\x12\x0f\n" +
 	"\vGuildCreate\x10e\x12\x0e\n" +
 	"\n" +
 	"GuildApply\x10f\x12\x10\n" +
 	"\fGuildApprove\x10g\x12\x0f\n" +
-	"\vGuildDetail\x10hB\x1cZ\x1aapi/client/sequence;cliseqb\x06proto3"
+	"\vGuildDetail\x10h\x12\x12\n" +
+	"\rGuildV2Create\x10\xc9\x01\x12\x11\n" +
+	"\fGuildV2Apply\x10\xca\x01\x12\x13\n" +
+	"\x0eGuildV2Approve\x10\xcb\x01\x12\x12\n" +
+	"\rGuildV2Detail\x10\xcc\x01\x12\x12\n" +
+	"\rGuildV2Reject\x10\xcd\x01\x12\x11\n" +
+	"\fGuildV2Leave\x10\xce\x01\x12\x10\n" +
+	"\vGuildV2Kick\x10\xcf\x01\x12\x13\n" +
+	"\x0eGuildV2SetRole\x10\xd0\x01\x12\x1a\n" +
+	"\x15GuildV2TransferLeader\x10\xd1\x01\x12\x12\n" +
+	"\rGuildV2Search\x10\xd2\x01\x12\x17\n" +
+	"\x12GuildV2PostMessage\x10\xd3\x01\x12\x18\n" +
+	"\x13GuildV2ListMessages\x10\xd4\x01\x12\x14\n" +
+	"\x0fGuildV2Dissolve\x10\xd5\x01B\x1cZ\x1aapi/client/sequence;cliseqb\x06proto3"
 
 var (
 	file_sequence_guild_proto_rawDescOnce sync.Once

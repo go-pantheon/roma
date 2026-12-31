@@ -26,23 +26,30 @@ const (
 	CodeNotFound    byte = 4
 	CodeUnavailable byte = 5
 	CodeInvalid     byte = 6
+	CodeClosed      byte = 7
 
 	RoleVisitor   byte = 0
 	RoleLeader    byte = 1
 	RoleMember    byte = 2
 	RoleApplicant byte = 3
+	RoleOfficer   byte = 4
 
 	MaxMembers    = 2
 	MaxApplicants = 32
 )
 
-// ValidSeq reports whether seq is one of the four frozen guild commands.
+// IsCreateSeq reports whether seq creates a guild (v1 101 or v2 201).
+func IsCreateSeq(seq int32) bool {
+	return seq == SeqCreate || seq == SeqV2Create
+}
+
+// ValidSeq reports whether seq is a valid v1 or v2 guild command.
 func ValidSeq(seq int32) bool {
 	switch seq {
 	case SeqCreate, SeqApply, SeqApprove, SeqDetail:
 		return true
 	default:
-		return false
+		return IsV2Seq(seq)
 	}
 }
 
@@ -83,7 +90,13 @@ func encodeError(code byte) []byte {
 // Visitors and applicants see empty member and applicant lists; regular members
 // see members only and never pending applicants; only the leader sees both.
 func encodeOK(s State, actorUID int64) []byte {
+	if len(s.Members) > MaxMembers {
+		return encodeError(CodeInvalid)
+	}
 	role := s.roleOf(actorUID)
+	if role == RoleOfficer {
+		role = RoleMember
+	}
 	var visMembers, visApplicants []Participant
 	switch role {
 	case RoleLeader:

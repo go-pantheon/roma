@@ -122,7 +122,7 @@ func TestReadLimitReservesWrite(t *testing.T) {
 		if err != nil || !slices.Equal(s.Requests, []int64{2, 3}) {
 			t.Fatal(s, err)
 		}
-		if n := a.readers.Load(); n != 0 {
+		if n := a.readers.Count(); n != 0 {
 			t.Fatal("readers after drain", n)
 		}
 		if err := r.Stop(ctx); err != nil {
@@ -143,7 +143,7 @@ func TestReadCheckpointFailure(t *testing.T) {
 			if _, err := r.Load(t.Context(), a); !errors.Is(err, ownership.ErrFenced) || m.writes != 1 {
 				t.Fatal("reused retired activation", err, m.writes)
 			}
-			if n := a.readers.Load(); n != 0 {
+			if n := a.readers.Count(); n != 0 {
 				t.Fatal("readers after checkpoint failure and fencing", n)
 			}
 		}
@@ -160,8 +160,8 @@ func TestReadActorRejection(t *testing.T) {
 		_, err := r.Load(ctx, a)
 		return err
 	})
-	if !errors.Is(err, actor.ErrBusy) || errors.Is(err, ErrReadBusy) || a.readers.Load() != 0 {
-		t.Fatal("actor refusal", err, a.readers.Load())
+	if !errors.Is(err, actor.ErrBusy) || errors.Is(err, ErrReadBusy) || a.readers.Count() != 0 {
+		t.Fatal("actor refusal", err, a.readers.Count())
 	}
 	if s, err := r.Load(ctx, a); err != nil || s.ID != 42 {
 		t.Fatal(s, err)

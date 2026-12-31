@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/go-pantheon/roma/pkg/activation"
 	"github.com/go-pantheon/roma/pkg/actor"
 	"github.com/go-pantheon/roma/pkg/ownership"
 )
@@ -60,7 +61,7 @@ type Activation struct {
 	token    ownership.Token
 	Window   ownership.Window
 	retired  atomic.Bool
-	readers  atomic.Int32
+	readers  activation.ReadGate
 	refs     int
 	idle     *time.Timer
 	repair   *time.Timer
@@ -380,15 +381,7 @@ func (r *Runtime) repair(a *Activation) {
 
 // Count running and waiting reads together, leaving one slot for other work.
 func (a *Activation) admitRead() bool {
-	for {
-		n := a.readers.Load()
-		if n >= actorDepth-1 {
-			return false
-		}
-		if a.readers.CompareAndSwap(n, n+1) {
-			return true
-		}
-	}
+	return a.readers.Admit(actorDepth - 1)
 }
 
 func (r *Runtime) Load(ctx context.Context, a *Activation) (State, error) {
@@ -417,7 +410,7 @@ func (r *Runtime) load(ctx context.Context, a *Activation, uid int64) (State, er
 		}
 		return State{}, ErrReadBusy
 	}
-	defer a.readers.Add(-1)
+	defer a.readers.Release()
 
 	var out State
 	err := r.run(ctx, a, func() error {

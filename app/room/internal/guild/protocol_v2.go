@@ -1,0 +1,188 @@
+package guild
+
+import (
+	"time"
+
+	climsg "github.com/go-pantheon/roma/gen/api/client/message"
+	cliseq "github.com/go-pantheon/roma/gen/api/client/sequence"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	SeqV2Create         int32 = int32(cliseq.GuildSeq_GuildV2Create)
+	SeqV2Apply          int32 = int32(cliseq.GuildSeq_GuildV2Apply)
+	SeqV2Approve        int32 = int32(cliseq.GuildSeq_GuildV2Approve)
+	SeqV2Detail         int32 = int32(cliseq.GuildSeq_GuildV2Detail)
+	SeqV2Reject         int32 = int32(cliseq.GuildSeq_GuildV2Reject)
+	SeqV2Leave          int32 = int32(cliseq.GuildSeq_GuildV2Leave)
+	SeqV2Kick           int32 = int32(cliseq.GuildSeq_GuildV2Kick)
+	SeqV2SetRole        int32 = int32(cliseq.GuildSeq_GuildV2SetRole)
+	SeqV2TransferLeader int32 = int32(cliseq.GuildSeq_GuildV2TransferLeader)
+	SeqV2Search         int32 = int32(cliseq.GuildSeq_GuildV2Search)
+	SeqV2PostMessage    int32 = int32(cliseq.GuildSeq_GuildV2PostMessage)
+	SeqV2ListMessages   int32 = int32(cliseq.GuildSeq_GuildV2ListMessages)
+	SeqV2Dissolve       int32 = int32(cliseq.GuildSeq_GuildV2Dissolve)
+)
+
+const defaultApplicantTTL = 7 * 24 * time.Hour
+
+// IsV2Seq reports whether seq belongs to the Protobuf v2 guild contract (201..213).
+func IsV2Seq(seq int32) bool {
+	switch seq {
+	case SeqV2Create, SeqV2Apply, SeqV2Approve, SeqV2Detail,
+		SeqV2Reject, SeqV2Leave, SeqV2Kick,
+		SeqV2SetRole, SeqV2TransferLeader,
+		SeqV2Search, SeqV2PostMessage, SeqV2ListMessages,
+		SeqV2Dissolve:
+		return true
+	default:
+		return false
+	}
+}
+
+func encodeV2Error(code byte) []byte {
+	raw, _ := proto.Marshal(&climsg.SCGuildReply{Code: climsg.GuildCode(code)})
+	return raw
+}
+
+func encodeV2Reply(s State, actorUID int64) []byte {
+	role := s.roleOf(actorUID)
+	reply := &climsg.SCGuildReply{
+		Code:       climsg.GuildCode_GUILD_CODE_OK,
+		Version:    s.Version,
+		Role:       climsg.GuildRole(role),
+		LeaderUid:  s.Leader,
+		MaxMembers: uint32(s.effectiveMaxMembers()),
+		Name:       s.Name,
+		Closed:     s.Closed,
+	}
+	if role == RoleLeader || role == RoleOfficer || role == RoleMember {
+		reply.Members = make([]*climsg.GuildMember, len(s.Members))
+		for i, m := range s.Members {
+			r := m.Role
+			if m.UID == s.Leader {
+				r = RoleLeader
+			} else if r == 0 {
+				r = RoleMember
+			}
+			reply.Members[i] = &climsg.GuildMember{
+				Uid:      m.UID,
+				Sid:      m.SID,
+				Role:     climsg.GuildRole(r),
+				JoinedAt: m.JoinedAt,
+			}
+		}
+	}
+	if role == RoleLeader || role == RoleOfficer {
+		reply.Applicants = make([]*climsg.GuildApplicant, len(s.Applicants))
+		for i, a := range s.Applicants {
+			reply.Applicants[i] = &climsg.GuildApplicant{
+				Uid:       a.UID,
+				Sid:       a.SID,
+				AppliedAt: a.AppliedAt,
+				ExpireAt:  a.ExpireAt,
+			}
+		}
+	}
+	raw, _ := proto.Marshal(reply)
+	return raw
+}
+
+func (s State) applyCreateV2(uid, sid int64, name string, maxMembers uint32, now int64) (State, bool, byte) {
+	if s.Version == 0 {
+		capVal := DefaultMaxMembersV2
+		if maxMembers > 0 {
+			if maxMembers > MaxMembersV2Cap {
+				return s, false, CodeInvalid
+			}
+			capVal = int(maxMembers)
+		}
+		next := State{
+			ID:            s.ID,
+			Version:       0,
+			SchemaVersion: SchemaVersionV2,
+			Closed:        false,
+			Leader:        uid,
+			Name:          name,
+			MaxMembers:    capVal,
+			Members: []Participant{{
+				UID:      uid,
+				SID:      sid,
+				Role:     RoleLeader,
+				JoinedAt: now,
+			}},
+		}
+		return next, true, CodeOK
+	}
+	if s.Leader == uid {
+		return s, false, CodeOK
+	}
+	return s, false, CodeConflict
+}
+
+func (s State) applyApplyV2(uid, sid, now int64) (State, bool, byte) {
+	if s.hasMember(uid) || s.applicantIndex(uid) >= 0 {
+		return s, false, CodeOK
+	}
+	if len(s.Members) >= s.effectiveMaxMembers() || len(s.Applicants) >= MaxApplicants {
+		return s, false, CodeFull
+	}
+	next := s.clone()
+	if next.SchemaVersion < SchemaVersionV2 {
+		next.SchemaVersion = SchemaVersionV2
+		if next.MaxMembers <= 0 {
+			next.MaxMembers = DefaultMaxMembersV2
+		}
+		for i := range next.Members {
+			if next.Members[i].UID == next.Leader {
+				next.Members[i].Role = RoleLeader
+			} else if next.Members[i].Role == 0 {
+				next.Members[i].Role = RoleMember
+			}
+		}
+	}
+	next.Applicants = append(next.Applicants, Participant{
+		UID:       uid,
+		SID:       sid,
+		AppliedAt: now,
+		ExpireAt:  now + int64(defaultApplicantTTL/time.Second),
+	})
+	return next, true, CodeOK
+}
+
+func (b *Binding) applyCommandV2(s State, seq int32, data []byte, now int64) (State, bool, byte) {
+	switch seq {
+	case SeqV2Create:
+		var req climsg.CSGuildCreate
+		if err := proto.Unmarshal(data, &req); err != nil {
+			return State{}, false, CodeInvalid
+		}
+		return s.applyCreateV2(b.uid, b.sid, req.Name, req.MaxMembers, now)
+	case SeqV2Apply:
+		var req climsg.CSGuildApply
+		if err := proto.Unmarshal(data, &req); err != nil {
+			return State{}, false, CodeInvalid
+		}
+		return s.applyApplyV2(b.uid, b.sid, now)
+	case SeqV2Approve:
+		var req climsg.CSGuildApprove
+		if err := proto.Unmarshal(data, &req); err != nil || req.TargetUid <= 0 {
+			return State{}, false, CodeInvalid
+		}
+		next, changed, code := s.applyApprove(b.uid, req.TargetUid)
+		if changed && next.SchemaVersion >= SchemaVersionV2 {
+			if idx := next.memberIndex(req.TargetUid); idx >= 0 && next.Members[idx].JoinedAt == 0 {
+				next.Members[idx].JoinedAt = now
+			}
+		}
+		return next, changed, code
+	case SeqV2Detail:
+		var req climsg.CSGuildDetail
+		if err := proto.Unmarshal(data, &req); err != nil {
+			return State{}, false, CodeInvalid
+		}
+		return State{}, false, CodeOK
+	default:
+		return State{}, false, CodeInvalid
+	}
+}

@@ -9,7 +9,7 @@
 | 服务 | 职责 | 关键约束 |
 | --- | --- | --- |
 | `app/player` | 玩家状态、背包/英雄、支付自动兑现 | 单键 `life.Worker` 串行执行；Mongo 按 `_id` + 代际 CAS 写入 |
-| `app/room` | 大厅房间与同宿公会域（`mod=8`） | 固定分片 + 单键串行；Redis 目录 + Mongo 按 `_id` 读写 |
+| `app/room` | 大厅房间与同宿公会域（`mod=8` v1/v2） | 固定分片 + 共享 `pkg/activation` 单键串行；Redis 目录 + Mongo 按 `_id` 读写 |
 | `app/broadcaster` | 单推、多播、全服公开公告发布 | 受信内网直连 IPv4 名单；gRPC 尾部返回逐目标回执 |
 | `mercury` | 模拟客户端与公开门面 `mercury/client` | 发后失同步锁存 `client.ErrDesynced`；重连须先只读查证 |
 

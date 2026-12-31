@@ -30,6 +30,7 @@ CLIENT_CONTRACT_PROTOS = (
     ("sequence/guild.proto", "sequence", "guild"),
     ("sequence/user.proto", "sequence", "user"),
     ("message/cross_server_profile.proto", "message", "cross_server_profile"),
+    ("message/guild_service.proto", "message", "guild_service"),
 )
 CLIENT_GENERATED_SUFFIXES = (".pb.go", ".pb.validate.go", ".swagger.json")
 

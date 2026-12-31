@@ -622,22 +622,36 @@ func TestProductionStartupFailuresDisconnectSafely(t *testing.T) {
 			},
 		},
 		{
-			name: "extra_collection",
+			name: "missing_guilds_collection",
 			replies: []bson.D{
 				guildAuthReply(RuntimeUser, AuthSource, exactGuildPrivileges()),
-				guildCollectionsReply(uuid, extraColl),
+				{
+					{Key: "ok", Value: 1},
+					{Key: "cursor", Value: bson.D{
+						{Key: "id", Value: int64(0)},
+						{Key: "ns", Value: DatabaseName + ".$cmd.listCollections"},
+						{Key: "firstBatch", Value: bson.A{extraColl}},
+					}},
+				},
 			},
 		},
 		{
-			name: "extra_index",
+			name: "missing_id_index",
 			replies: []bson.D{
 				guildAuthReply(RuntimeUser, AuthSource, exactGuildPrivileges()),
 				guildCollectionsReply(uuid),
-				guildIndexesReply(bson.D{
-					{Key: "v", Value: int32(2)},
-					{Key: "key", Value: bson.D{{Key: "leader", Value: int32(1)}}},
-					{Key: "name", Value: "leader_1"},
-				}),
+				{
+					{Key: "ok", Value: 1},
+					{Key: "cursor", Value: bson.D{
+						{Key: "id", Value: int64(0)},
+						{Key: "ns", Value: DatabaseName + "." + CollectionName},
+						{Key: "firstBatch", Value: bson.A{bson.D{
+							{Key: "v", Value: int32(2)},
+							{Key: "key", Value: bson.D{{Key: "leader", Value: int32(1)}}},
+							{Key: "name", Value: "leader_1"},
+						}}},
+					}},
+				},
 			},
 		},
 		{

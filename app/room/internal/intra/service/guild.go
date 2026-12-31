@@ -33,14 +33,32 @@ func validGuildSeq(seq int32) bool {
 
 func guildOp(seq int32) string {
 	switch seq {
-	case guildSeqCreate:
+	case guildSeqCreate, guild.SeqV2Create:
 		return "guild_create"
-	case guildSeqApply:
+	case guildSeqApply, guild.SeqV2Apply:
 		return "guild_apply"
-	case guildSeqApprove:
+	case guildSeqApprove, guild.SeqV2Approve:
 		return "guild_approve"
-	case guildSeqDetail:
+	case guildSeqDetail, guild.SeqV2Detail:
 		return "guild_detail"
+	case guild.SeqV2Reject:
+		return "guild_reject"
+	case guild.SeqV2Leave:
+		return "guild_leave"
+	case guild.SeqV2Kick:
+		return "guild_kick"
+	case guild.SeqV2SetRole:
+		return "guild_set_role"
+	case guild.SeqV2TransferLeader:
+		return "guild_transfer_leader"
+	case guild.SeqV2Search:
+		return "guild_search"
+	case guild.SeqV2PostMessage:
+		return "guild_post_message"
+	case guild.SeqV2ListMessages:
+		return "guild_list_messages"
+	case guild.SeqV2Dissolve:
+		return "guild_dissolve"
 	default:
 		return sli.OpOther
 	}
@@ -104,7 +122,7 @@ func (s *TunnelService) tunnelGuild(
 		s.metric().RecordRejected(sli.OpBind, sli.ReasonInvalidArgument, time.Since(bindStart))
 		return status.Error(codes.InvalidArgument, "invalid guild bind")
 	}
-	b, err := s.gr.Bind(ctx, oid, uid, sid, hello.Seq == guildSeqCreate)
+	b, err := s.gr.Bind(ctx, oid, uid, sid, guild.IsCreateSeq(hello.Seq))
 	reply := &intrav1.TunnelResponse{
 		Obj:      oid,
 		Mod:      hello.Mod,
@@ -260,7 +278,15 @@ func (s *TunnelService) executeGuild(ctx context.Context, stream *guildStream, i
 		s.metric().RecordError(sli.OpOther, sli.ClassifyError(gerr), execDur)
 		return gerr
 	}
-	if len(data) < 2 || data[0] != 1 || (data[1] != 0 && len(data) != 2) {
+	if guild.IsV2Seq(in.Seq) {
+		if len(data) == 0 || len(data) > maxRoomRequestBytes {
+			execDur := time.Since(start)
+			gerr := status.Error(codes.Internal, "invalid guild v2 response")
+			s.log.Error("guild request failed", "operation", guildOp(in.Seq), "kind", sli.ErrorInternal)
+			s.metric().RecordError(sli.OpOther, sli.ErrorInternal, execDur)
+			return gerr
+		}
+	} else if len(data) < 2 || data[0] != 1 || (data[1] != 0 && len(data) != 2) {
 		execDur := time.Since(start)
 		gerr := status.Error(codes.Internal, "invalid guild response")
 		s.log.Error("guild request failed", "operation", guildOp(in.Seq), "kind", sli.ErrorInternal)

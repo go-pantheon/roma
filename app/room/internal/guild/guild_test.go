@@ -257,7 +257,7 @@ func TestDecodeGuildValidation(t *testing.T) {
 	}), 72)
 	require.NoError(t, err)
 	require.Equal(t, int64(17), s.Leader)
-	require.Equal(t, []Participant{{UID: 17, SID: 1}}, s.Members)
+	require.Equal(t, []Participant{{UID: 17, SID: 1, Role: RoleLeader}}, s.Members)
 	require.Nil(t, s.Applicants)
 
 	// Closed tombstone returns ownership.ErrClosed
@@ -410,7 +410,8 @@ func TestMongoCollectionAndIndexVerification(t *testing.T) {
 		{Key: "name", Value: "leader_1"},
 	})
 	require.False(t, validGuildIndexes(nil))
-	require.False(t, validGuildIndexes([]bson.Raw{validID, extraIdx}))
+	require.True(t, validGuildIndexes([]bson.Raw{validID, extraIdx}))
+	require.False(t, validGuildIndexes([]bson.Raw{validID, validID}))
 	require.False(t, validGuildIndexes([]bson.Raw{extraIdx}))
 
 	descID := mustRaw(bson.D{

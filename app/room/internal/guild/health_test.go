@@ -250,7 +250,7 @@ func TestHealthInActorRecheckBlocksQueuedCommand(t *testing.T) {
 		raw, execErr := b3.Execute(ctx, SeqDetail, []byte{1})
 		cmd2Done <- res{raw: raw, err: execErr}
 	}()
-	waitCondition(t, func() bool { return b3.a.readers.Load() == 1 }, "command 2 did not pass pre-actor check and queue")
+	waitCondition(t, func() bool { return b3.a.Count() == 1 }, "command 2 did not pass pre-actor check and queue")
 
 	// Degrade dependency while command 2 is queued inside the actor.
 	probeOK.Store(false)
@@ -833,11 +833,18 @@ func TestProductionBackgroundProbeDriftRecoveryAndSanitizedLogs(t *testing.T) {
 						dep.AddResponses(
 							guildAuthReply(RuntimeUser, AuthSource, exactGuildPrivileges()),
 							guildCollectionsReply(uuid),
-							guildIndexesReply(bson.D{
-								{Key: "v", Value: int32(2)},
-								{Key: "key", Value: bson.D{{Key: "leader", Value: int32(1)}}},
-								{Key: "name", Value: "leader_1"},
-							}),
+							bson.D{
+								{Key: "ok", Value: 1},
+								{Key: "cursor", Value: bson.D{
+									{Key: "id", Value: int64(0)},
+									{Key: "ns", Value: DatabaseName + "." + CollectionName},
+									{Key: "firstBatch", Value: bson.A{bson.D{
+										{Key: "v", Value: int32(2)},
+										{Key: "key", Value: bson.D{{Key: "leader", Value: int32(1)}}},
+										{Key: "name", Value: "leader_1"},
+									}}},
+								}},
+							},
 						)
 					}
 				}

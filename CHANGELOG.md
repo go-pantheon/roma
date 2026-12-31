@@ -3,6 +3,12 @@
 本文件归档历史迭代变更记录、演示入口子命令与回退基线。
 现行系统结构与契约见 [docs/architecture.md](docs/architecture.md)，关键跨服务决策见 [docs/adr/](docs/adr/)。
 
+## R80.5（2026-12-31）
+
+- 共享激活骨架 `pkg/activation`：抽取单键 `actor.Group`、冷加载限流、槽位容量预约、未知结果钉死、空闲释放与 `ReadGate`（`rd1`）读背压；`app/room/internal/guild/runtime.go` 委托给 `activation.Host[State]`，`pkg/space/runtime.go` 复用 `activation.ReadGate`。
+- 公会 v2 协议与模型：推进 `api/client` 至 `9fe4081` 并同步 `gen/api/client`（`packet.py` 纳入 `message/guild_service.proto`）；`state.go` 支持 `schema_version=2`、显式 `leader`/`role`/`max_members`/`joined_at`/`applied_at`/`expire_at` 与 v1 惰性双读（v1 `encodeOK` 遇 >2 成员安全拒绝防溢出）；`protocol_v2.go` 实现 `201..204` Protobuf 编解码。
+- Mongo 校验放宽：`guild/mongo.go` 的 `verifySpecs`/`validGuildIndexes` 放宽为校验 `guilds` 必需集合 UUID 与唯一合法 `_id_` 索引，允许扩展集合与二级索引，并更新相关单测与健康漂移用例。
+
 ## R80（2026-12-31）
 
 - 异常订单软状态与受控管理恢复：`payment_deliveries` 新增 `state_version`、`block_reason`、`blocked_since` 及互斥 CHECK，支持 `state IN ('pending','delivered','blocked','quarantined')`；`delivery-status` 只读诊断透出脱敏状态版本与阻塞原因。

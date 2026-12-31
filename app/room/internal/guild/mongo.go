@@ -345,26 +345,35 @@ func verifyCollection(ctx context.Context, db *mongo.Database, wantUUID [16]byte
 }
 
 func verifySpecs(specs []mongo.CollectionSpecification, wantUUID [16]byte) error {
-	if len(specs) != 1 {
-		return errCollectionFailed
-	}
-	opts, err := specs[0].Options.Elements()
-	if err != nil || len(opts) != 0 {
-		return errCollectionFailed
-	}
 	got, err := mongoschema.CollectionUUID(specs, CollectionName)
 	if err != nil || got != wantUUID {
 		return errCollectionFailed
+	}
+	for _, spec := range specs {
+		if spec.Name != CollectionName {
+			continue
+		}
+		opts, err := spec.Options.Elements()
+		if err != nil || len(opts) != 0 {
+			return errCollectionFailed
+		}
 	}
 	return nil
 }
 
 func validGuildIndexes(indexes []bson.Raw) bool {
-	if len(indexes) != 1 {
-		return false
+	foundID := false
+	for _, idx := range indexes {
+		name, _ := idx.Lookup("name").StringValueOK()
+		if name != "_id_" {
+			continue
+		}
+		if foundID || !validIDIndex(idx) {
+			return false
+		}
+		foundID = true
 	}
-	name, _ := indexes[0].Lookup("name").StringValueOK()
-	return name == "_id_" && validIDIndex(indexes[0])
+	return foundID
 }
 
 func validIDIndex(index bson.Raw) bool {
