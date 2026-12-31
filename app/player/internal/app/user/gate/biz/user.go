@@ -14,6 +14,7 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/core"
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
 	"github.com/go-pantheon/roma/pkg/settlement"
+	"github.com/go-pantheon/roma/pkg/timers"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 )
 
@@ -30,6 +31,9 @@ type UserUseCase struct {
 	storageDo       *storagedo.StorageDomain
 	delivery        settlement.DeliveryStore
 	deliveryMetrics *deliveryBlockMetrics
+	timerStore      timers.Store
+	timerRegistry   *timers.Registry
+	timerDriver     *timers.PlayerDriver
 }
 
 func NewUserUseCase(mgr *core.Manager, do *domain.UserDomain, storageDo *storagedo.StorageDomain, logger *slog.Logger) *UserUseCase {

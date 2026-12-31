@@ -28,6 +28,7 @@ type Context interface {
 	WorkerDone() <-chan struct{}
 	Checkpoint() error
 	HasSession() bool
+	OwnerEpoch() int64
 }
 
 var _ Context = (*workerContext)(nil)
@@ -137,4 +138,11 @@ func (c *workerContext) Checkpoint() error {
 
 func (c *workerContext) HasSession() bool {
 	return c.w.HasSession()
+}
+
+func (c *workerContext) OwnerEpoch() int64 {
+	if c.persister == nil {
+		return 0
+	}
+	return c.persister.Token().Epoch
 }

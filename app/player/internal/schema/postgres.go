@@ -118,11 +118,53 @@ var orders = table{
 	},
 }
 
+var playerTimers = table{
+	name: "player_timers",
+	columns: []string{
+		"scope text NOT NULL",
+		"sid bigint NOT NULL",
+		"uid bigint NOT NULL",
+		"kind text NOT NULL",
+		"task_key text NOT NULL",
+		"due_at timestamp with time zone NOT NULL",
+		"payload jsonb NOT NULL DEFAULT '{}'::jsonb",
+		"state text NOT NULL DEFAULT 'pending'::text",
+		"version bigint NOT NULL DEFAULT 1",
+		"owner_epoch bigint NOT NULL DEFAULT 0",
+		"lease_until timestamp with time zone",
+		"attempts integer NOT NULL DEFAULT 0",
+		"created_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP",
+		"updated_at timestamp with time zone NOT NULL DEFAULT CURRENT_TIMESTAMP",
+		"completed_at timestamp with time zone",
+	},
+	constraints: []string{
+		"p",
+		"(scope <> ''::text)",
+		"(sid > 0)",
+		"(uid > 0)",
+		"(kind <> ''::text)",
+		"(task_key <> ''::text)",
+		"(state = ANY (ARRAY['pending'::text, 'done'::text, 'cancelled'::text]))",
+		"(version > 0)",
+		"(owner_epoch >= 0)",
+		"(attempts >= 0)",
+		"((state = 'done'::text) = (completed_at IS NOT NULL))",
+	},
+	indexes: []string{
+		"CREATE UNIQUE INDEX player_timers_pkey ON public.player_timers USING btree (scope, sid, uid, kind, task_key)",
+		"CREATE INDEX player_timers_due ON public.player_timers USING btree (scope, sid, due_at, uid) WHERE (state = 'pending'::text)",
+		"CREATE INDEX player_timers_player ON public.player_timers USING btree (scope, sid, uid, due_at) WHERE (state = 'pending'::text)",
+	},
+}
+
 func checkPlayer(ctx context.Context, tx pgx.Tx) error {
 	if err := checkTable(ctx, tx, playerDirectory); err != nil {
 		return err
 	}
-	return checkTable(ctx, tx, orders)
+	if err := checkTable(ctx, tx, orders); err != nil {
+		return err
+	}
+	return checkTable(ctx, tx, playerTimers)
 }
 
 // Compare complete sets, including extra constraints and indexes.

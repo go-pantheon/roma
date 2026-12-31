@@ -13,6 +13,7 @@ import (
 	"github.com/go-pantheon/roma/app/player/internal/conf"
 	"github.com/go-pantheon/roma/pkg/data/mongoschema"
 	"github.com/go-pantheon/roma/pkg/startup"
+	"github.com/go-pantheon/roma/pkg/timers"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -111,8 +112,9 @@ func writeSecondaryIdentity(out io.Writer, ids mongoschema.Identity) error {
 func createPlayer(ctx context.Context, tx pgx.Tx) error {
 	const grants = `
 GRANT SELECT, INSERT, UPDATE ON public.player_directory TO pantheon;
-GRANT SELECT, INSERT, UPDATE (ack, ack_at) ON public.orders TO pantheon;`
-	if _, err := tx.Exec(ctx, directory.Schema+pkg.OrdersSchema+grants); err != nil {
+GRANT SELECT, INSERT, UPDATE (ack, ack_at) ON public.orders TO pantheon;
+GRANT SELECT, INSERT, UPDATE ON public.player_timers TO pantheon;`
+	if _, err := tx.Exec(ctx, directory.Schema+pkg.OrdersSchema+timers.Schema+grants); err != nil {
 		return errors.New("player table creation failed")
 	}
 	return checkPlayer(ctx, tx)

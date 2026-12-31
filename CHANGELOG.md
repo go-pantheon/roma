@@ -3,6 +3,12 @@
 本文件归档历史迭代变更记录、演示入口子命令与回退基线。
 现行系统结构与契约见 [docs/architecture.md](docs/architecture.md)，关键跨服务决策见 [docs/adr/](docs/adr/)。
 
+## R77（2026-12-31）
+
+- 持久化定时任务包 `pkg/timers`：在 Player 既有 PostgreSQL 建软状态表 `player_timers`（主键 `(scope, sid, uid, kind, task_key)`、部分索引 `player_timers_due`/`player_timers_player`、运行态仅授 `SELECT/INSERT/UPDATE`），同时提供同语义 `MemoryStore` 与 `ScheduleTx`。
+- 在线与离线调度：`life.Context` 新增 `OwnerEpoch()`；`PlayerDriver` 为在线玩家维护单一按需 `next-due` `time.Timer`（无自定义 `Clock` 接口，绑定 `WorkerDone()`）；`Runner` 通过 `FOR UPDATE SKIP LOCKED` 批量认领并经 `Manager.Execute` 单键串行唤醒实体。
+- 架构接入：`app/player/internal/schema` 将 `player_timers` 纳入 `Init`/`checkPlayer`；`app/player/internal/app/user/gate/biz/timers.go` 提供可选 `SetTimerStore`/`ScheduleTimer`/`StartTimerScheduler` 钩子。
+
 ## R76.8（2026-12-31）
 
 - 在线支付兑现异步化（A1）：`deliverTick` 在有 `mgr` 时将 `HasPending`/`Get`/`Ack`/`NextPending` 移出 Player actor，经 `DeliveryInFlight` 单飞、`WorkerDone()` 取消与三次写权核验后通过 `EmitEventFunc` 回投。
