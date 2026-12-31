@@ -123,7 +123,15 @@ func TestPostgresTimersLifecycleAndSkipLocked(t *testing.T) {
 	cancelled, err := store.Cancel(ctx, t1.UID, t1.Kind, t1.TaskKey, t1.Version, 2, now)
 	require.NoError(t, err)
 	require.Equal(t, StateCancelled, cancelled.State)
+	// Stale epoch cancel and reschedule rejected with ErrFenced.
+	_, err = store.Cancel(ctx, t0.UID, t0.Kind, t0.TaskKey, t0.Version, 1, now)
+	require.ErrorIs(t, err, ownership.ErrFenced)
+	require.ErrorIs(t, store.Reschedule(ctx, t0.Key, t0.Version, 1, now.Add(time.Minute), now), ownership.ErrFenced)
 	// Cannot cancel done task.
 	_, err = store.Cancel(ctx, t0.UID, t0.Kind, t0.TaskKey, t0.Version, 2, now)
 	require.ErrorIs(t, err, ErrConflict)
+	// Verify soft-state row still exists (no DELETE).
+	stillThere, err := store.Get(ctx, t1.UID, t1.Kind, t1.TaskKey)
+	require.NoError(t, err)
+	require.Equal(t, StateCancelled, stillThere.State)
 }

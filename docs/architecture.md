@@ -22,7 +22,7 @@
 - **库存 `AddItem`**：管理端暂不开放，内部调用返回 `Unimplemented`。
 - **建档与初始化**：启动校验英雄/等级表/资源表重复 ID 与可达性；失败同步清空双层全局配置。
 - **看门狗与检查点**：`Manager.watch` 经 `ownership.ProgressAt` 追踪最老卡死 worker/冷加载；`life.Context` 提供 `WorkerDone()`、`Checkpoint()`（失败锁存禁重试与 `Release`）、`HasSession()` 与 `OwnerEpoch()`。
-- **持久化定时任务**：`pkg/timers` 使用 PG `player_timers`（`(scope, sid, uid, kind, task_key)` 软状态、运行态无 `DELETE`）；在线走按需 `next-due` `time.Timer`（`PlayerDriver`），离线经 `FOR UPDATE SKIP LOCKED`（`Runner`）调 `Manager.Execute` 单键串行唤醒。
+- **持久化定时任务**：`pkg/timers` 使用 PG `player_timers`（`(scope, sid, uid, kind, task_key)` 软状态取消与幂等、运行态无 `DELETE`、`owner_epoch` 围栏）；在线走按需 `next-due` `time.Timer`（`PlayerDriver`），离线经 `FOR UPDATE SKIP LOCKED`（`Runner`）调 `Manager.Execute` 单键串行唤醒并支持换主恰一次恢复。
 - **秒级 tick**：尾回调独立执行，常规错误经 `errors.Join` 聚合；仅 `ownership.ErrFenced` 短路尾回调。
 - **退出排空**：`Manager.Stop(ctx)` 配合 `DrainReport()` 汇总 `First`/`Unknown`/`Pending`/`Complete`。
 - **失败日志**：gate/worker/room 失败路径在源头输出固定摘要与有限错误类别，不带身份与堆栈。

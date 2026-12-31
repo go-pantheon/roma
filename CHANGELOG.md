@@ -3,6 +3,10 @@
 本文件归档历史迭代变更记录、演示入口子命令与回退基线。
 现行系统结构与契约见 [docs/architecture.md](docs/architecture.md)，关键跨服务决策见 [docs/adr/](docs/adr/)。
 
+## R78（2026-12-31）
+
+- 定时任务取消、幂等与代际围栏验证：新增 `pkg/timers/fencing_recovery_test.go` 与真实 PostgreSQL 19 回归用例，覆盖未到点/在途软状态取消（不删行）、已完成任务拒绝取消、同键幂等与异载荷冲突、`owner_epoch` 围栏拒绝旧主迟到回调/`Complete`/`Reschedule`/`Cancel`，以及 `Checkpoint()` 后崩溃换主的恰一次恢复。
+
 ## R77（2026-12-31）
 
 - 持久化定时任务包 `pkg/timers`：在 Player 既有 PostgreSQL 建软状态表 `player_timers`（主键 `(scope, sid, uid, kind, task_key)`、部分索引 `player_timers_due`/`player_timers_player`、运行态仅授 `SELECT/INSERT/UPDATE`），同时提供同语义 `MemoryStore` 与 `ScheduleTx`。
