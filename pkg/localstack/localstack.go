@@ -203,7 +203,8 @@ func Start(opts startup.TopologyOptions) (*Stack, error) {
 		if svc.Role != "gate" {
 			continue
 		}
-		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		var lc net.ListenConfig
+		ln, err := lc.Listen(context.Background(), "tcp4", "127.0.0.1:0")
 		if err != nil {
 			_ = s.Shutdown(context.Background())
 			return nil, err
@@ -227,7 +228,8 @@ func Start(opts startup.TopologyOptions) (*Stack, error) {
 		})
 	}
 
-	httpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	var httpLC net.ListenConfig
+	httpLn, err := httpLC.Listen(context.Background(), "tcp4", "127.0.0.1:0")
 	if err != nil {
 		_ = s.Shutdown(context.Background())
 		return nil, err

@@ -77,7 +77,7 @@ func (r *Runtime) getDownlinkPublisher() DownlinkPublisher {
 	return p
 }
 
-func (r *Runtime) emitGuildMessageEvent(ctx context.Context, a *guildSlot, msg Message, payload []byte) {
+func (r *Runtime) emitGuildMessageEvent(ctx context.Context, a *guildSlot, payload []byte) {
 	pub := r.getDownlinkPublisher()
 	if pub == nil || !r.validActivation(a) {
 		return

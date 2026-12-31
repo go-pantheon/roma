@@ -3,7 +3,6 @@ package timers
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"time"
 
@@ -62,7 +61,7 @@ WHERE c.oid = $1::oid`, *tableOID).Scan(&schemaOK, &selOK, &insOK, &updOK, &delO
 // transaction. If a row with the same primary key exists with identical JSON
 // payload it returns (false, nil); if the payload differs it returns ErrConflict.
 func ScheduleTx(ctx context.Context, tx pgx.Tx, task Task) (bool, error) {
-	if tx == nil || !task.Key.Valid() || task.DueAt.IsZero() {
+	if tx == nil || !task.Valid() || task.DueAt.IsZero() {
 		return false, ErrInvalid
 	}
 	payload, err := CanonicalPayload(task.Payload)
@@ -123,12 +122,12 @@ func scanTask(row pgx.Row) (Task, error) {
 	if err != nil {
 		return Task{}, err
 	}
-	t.Payload = json.RawMessage(norm)
+	t.Payload = norm
 	return t, nil
 }
 
 func (s *pgStore) Schedule(ctx context.Context, task Task) (Task, bool, error) {
-	if !task.Key.Valid() || task.Scope != s.scope || task.SID != s.sid || task.DueAt.IsZero() {
+	if !task.Valid() || task.Scope != s.scope || task.SID != s.sid || task.DueAt.IsZero() {
 		return Task{}, false, ErrInvalid
 	}
 	var (

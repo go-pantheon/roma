@@ -129,7 +129,7 @@ func readInput(args []string, stdin io.Reader) ([]byte, error) {
 	if args[0] == "-" {
 		return io.ReadAll(io.LimitReader(stdin, 4<<20))
 	}
-	return os.ReadFile(args[0])
+	return os.ReadFile(args[0]) //nolint:gosec // CLI intentionally reads user-supplied config path
 }
 
 func parseSIDs(raw string) ([]int64, error) {

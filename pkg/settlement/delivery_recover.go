@@ -74,7 +74,7 @@ type DeliveryRecoverResult struct {
 //   - release: blocked|quarantined -> pending ONLY after a non-nil catalog
 //     read-only check confirms FrozenOK and PrizeStatus == ok; optionally
 //     enqueues a fresh payment_delivery_wakeup timer in the same transaction.
-func RecoverDelivery(
+func RecoverDelivery( //nolint:gocognit // transactional state-version guarded recovery state machine
 	ctx context.Context,
 	db *pg.DB,
 	scope string,

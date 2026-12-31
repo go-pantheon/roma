@@ -2,7 +2,6 @@ package guild
 
 import (
 	"context"
-	"fmt"
 	"testing"
 
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
@@ -172,7 +171,7 @@ func TestGuildMongoRelaxAcceptsExtraCollectionAndIndex(t *testing.T) {
 		guildCollectionsReply(uuid, extraColl),
 	)
 	rt, cleanup, err := openProduction(primaryDB, newFakeNode("boot-relax"), attachTrackingDeployment(dep))
-	require.NoError(t, err, fmt.Sprintf("extra collection and index must be allowed"))
+	require.NoError(t, err, "extra collection and index must be allowed")
 	require.NotNil(t, rt)
 	cleanup()
 	require.Empty(t, primaryCmds)

@@ -142,6 +142,7 @@ func TestValidateTopologyRejections(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			err := ValidateTopology(tc.spec)
 			require.ErrorIs(t, err, tc.want)
 		})

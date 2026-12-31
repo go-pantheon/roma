@@ -362,7 +362,7 @@ func toSaveSet(s State) bson.M {
 // decodeGuild decodes both v1 (missing schema_version or == 1) and v2
 // (schema_version == 2) guild snapshots lazily without requiring an ownership
 // metadata subdocument in raw.
-func decodeGuild(raw bson.Raw, id int64) (State, error) {
+func decodeGuild(raw bson.Raw, id int64) (State, error) { //nolint:gocognit,gocyclo // strict BSON v1/v2 dual-read decoder
 	invalid := fmt.Errorf("invalid guild snapshot for id %d", id)
 	if len(raw) == 0 || id <= 0 {
 		return State{}, invalid
@@ -515,7 +515,7 @@ func bsonInt64(v bson.RawValue) (int64, bool) {
 	return v.AsInt64OK()
 }
 
-func decodeParticipants(v bson.RawValue, allowNull, readV2 bool) ([]Participant, bool) {
+func decodeParticipants(v bson.RawValue, allowNull, readV2 bool) ([]Participant, bool) { //nolint:gocognit // strict participant array decoder for v1/v2
 	if allowNull && v.Type == bson.TypeNull {
 		return nil, true
 	}

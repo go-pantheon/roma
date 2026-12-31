@@ -38,7 +38,7 @@ func (m *MemoryStore) Scope() string { return m.scope }
 func (m *MemoryStore) SID() int64    { return m.sid }
 
 func (m *MemoryStore) Schedule(_ context.Context, task Task) (Task, bool, error) {
-	if !task.Key.Valid() || task.Scope != m.scope || task.SID != m.sid || task.DueAt.IsZero() {
+	if !task.Valid() || task.Scope != m.scope || task.SID != m.sid || task.DueAt.IsZero() {
 		return Task{}, false, ErrInvalid
 	}
 	payload, err := CanonicalPayload(task.Payload)

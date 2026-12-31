@@ -138,7 +138,7 @@ func (r *memoryUserRepo) Release(_ context.Context, _ int64, token ownership.Tok
 	return nil
 }
 
-func (r *memoryUserRepo) switchOwner(epoch int64, bootID, activationID string) {
+func (r *memoryUserRepo) switchOwner(epoch int64, bootID, activationID string) { //nolint:unparam // explicit owner epoch keeps failover tests readable
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.token = ownership.Token{Epoch: epoch, BootID: bootID, ActivationID: activationID}

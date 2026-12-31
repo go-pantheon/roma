@@ -528,7 +528,7 @@ func (b *Binding) executeV2Locked(ctx context.Context, seq int32, data []byte) (
 				CreatedAt: msg.CreatedAt,
 			}},
 		})
-		b.rt.emitGuildMessageEvent(ctx, b.a, msg, payload)
+		b.rt.emitGuildMessageEvent(ctx, b.a, payload)
 		return payload, nil
 	}
 

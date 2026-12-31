@@ -35,7 +35,9 @@ func TestLocalStackFullLoopbackLifecycle(t *testing.T) {
 	}()
 
 	// 1. Readiness probe returns validated topology metadata.
-	resp, err := http.Get(stack.ReadyURL)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, stack.ReadyURL, nil)
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
 	defer func() { _ = resp.Body.Close() }()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
@@ -95,7 +97,12 @@ func TestLocalStackFullLoopbackLifecycle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	require.NoError(t, stack.Shutdown(ctx))
-	_, err = http.Get(stack.ReadyURL)
+	req2, err := http.NewRequestWithContext(ctx, http.MethodGet, stack.ReadyURL, nil)
+	require.NoError(t, err)
+	resp2, err := http.DefaultClient.Do(req2)
+	if err == nil {
+		_ = resp2.Body.Close()
+	}
 	require.Error(t, err)
 }
 

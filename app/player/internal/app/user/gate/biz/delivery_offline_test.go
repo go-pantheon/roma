@@ -49,7 +49,7 @@ func (r *countingUserRepo) lifecycleCounts() (acquires, saves, releases int) {
 	return r.acquires, r.saveCount(), r.releases
 }
 
-func svcOfflineCtx(t *testing.T, uid int64) context.Context {
+func svcOfflineCtx(t *testing.T) context.Context {
 	t.Helper()
 	return xcontext.AppendToServerContext(
 		t.Context(),
@@ -87,7 +87,7 @@ func TestOfflineWakeupMultiOrderBatch(t *testing.T) {
 			uc := ProvideUserUseCase(mgr, users, storagedo.NewStorageDomain(slog.Default()), slog.Default(), store)
 
 			var delivered int
-			err := mgr.Execute(svcOfflineCtx(t, 17), 17, new(pushRecorder), func(c life.Context) error {
+			err := mgr.Execute(svcOfflineCtx(t), 17, new(pushRecorder), func(c life.Context) error {
 				var derr error
 				delivered, derr = uc.DeliverOfflineBatch(c.(core.Context), 8)
 				return derr
@@ -140,7 +140,7 @@ func TestOfflineWakeupMultiOrderBatch(t *testing.T) {
 				repo.mu.Unlock()
 			}
 
-			err := mgr1.Execute(svcOfflineCtx(t, 17), 17, new(pushRecorder), func(c life.Context) error {
+			err := mgr1.Execute(svcOfflineCtx(t), 17, new(pushRecorder), func(c life.Context) error {
 				_, derr := uc1.DeliverOfflineBatch(c.(core.Context), 8)
 				return derr
 			})
@@ -162,7 +162,7 @@ func TestOfflineWakeupMultiOrderBatch(t *testing.T) {
 			uc2 := ProvideUserUseCase(mgr2, users, storagedo.NewStorageDomain(slog.Default()), slog.Default(), store)
 
 			var delivered2 int
-			err = mgr2.Execute(svcOfflineCtx(t, 17), 17, new(pushRecorder), func(c life.Context) error {
+			err = mgr2.Execute(svcOfflineCtx(t), 17, new(pushRecorder), func(c life.Context) error {
 				var derr error
 				delivered2, derr = uc2.DeliverOfflineBatch(c.(core.Context), 8)
 				return derr
@@ -217,7 +217,7 @@ func TestOfflineWakeupMultiOrderBatch(t *testing.T) {
 			execDone := make(chan error, 1)
 			var delivered int
 			go func() {
-				execDone <- mgr.Execute(svcOfflineCtx(t, 17), 17, new(pushRecorder), func(c life.Context) error {
+				execDone <- mgr.Execute(svcOfflineCtx(t), 17, new(pushRecorder), func(c life.Context) error {
 					var derr error
 					delivered, derr = uc.DeliverOfflineBatch(c.(core.Context), 8)
 					return derr

@@ -163,7 +163,7 @@ func SettlementScope(profile, color, database string) (string, error) {
 }
 
 // DefaultTopology deterministically generates and validates a sanitized TopologySpec.
-func DefaultTopology(opts TopologyOptions) (*TopologySpec, error) {
+func DefaultTopology(opts TopologyOptions) (*TopologySpec, error) { //nolint:gocognit,gocyclo // deterministic single-pass topology builder
 	if opts.Profile == "" {
 		opts.Profile = "DEV"
 	}
@@ -458,7 +458,7 @@ func DefaultTopology(opts TopologyOptions) (*TopologySpec, error) {
 
 // ValidateTopology checks structural validity, port uniqueness, cross-side feature
 // parity, multi-SID constraints, broadcast settings, and secret redaction.
-func ValidateTopology(spec *TopologySpec) error {
+func ValidateTopology(spec *TopologySpec) error { //nolint:gocognit,gocyclo // comprehensive single-pass topology validator
 	if spec == nil {
 		return fmt.Errorf("%w: nil topology spec", ErrInvalidTopology)
 	}
@@ -670,14 +670,14 @@ func validateGuildParity(features TopologyFeatures, rooms, gates []ServiceTopolo
 	checkOne := func(svc ServiceTopology) error {
 		g, err := parseStrictBool01(svc.Env, EnvGuild, false)
 		if err != nil {
-			return fmt.Errorf("%w: %s: %v", ErrInvalidTopology, svc.Name, err)
+			return fmt.Errorf("%w: %s: %w", ErrInvalidTopology, svc.Name, err)
 		}
 		if g != features.GuildEnabled {
 			return fmt.Errorf("%w: cross-side %s mismatch on %s (got %v, want %v)", ErrInvalidTopology, EnvGuild, svc.Name, g, features.GuildEnabled)
 		}
 		v2, err := parseStrictBool01(svc.Env, EnvGuildV2, true)
 		if err != nil {
-			return fmt.Errorf("%w: %s: %v", ErrInvalidTopology, svc.Name, err)
+			return fmt.Errorf("%w: %s: %w", ErrInvalidTopology, svc.Name, err)
 		}
 		if !features.GuildEnabled {
 			if raw, ok := svc.Env[EnvGuildV2]; ok && raw == "1" {
@@ -713,7 +713,7 @@ func validatePaymentParity(payment PaymentTopology, players, settles []ServiceTo
 		for _, svc := range append(slices.Clone(players), settles...) {
 			enabled, err := parseStrictBool01(svc.Env, EnvPaymentDelivery, false)
 			if err != nil {
-				return fmt.Errorf("%w: %s: %v", ErrInvalidTopology, svc.Name, err)
+				return fmt.Errorf("%w: %s: %w", ErrInvalidTopology, svc.Name, err)
 			}
 			if enabled {
 				return fmt.Errorf("%w: %s enables %s while payment.enabled is false", ErrInvalidTopology, svc.Name, EnvPaymentDelivery)
@@ -742,7 +742,7 @@ func validatePaymentParity(payment PaymentTopology, players, settles []ServiceTo
 	return nil
 }
 
-func validateBroadcastTopology(bcast BroadcastTopology, broadcasters []ServiceTopology, gateGRPCAddrs map[string]struct{}) error {
+func validateBroadcastTopology(bcast BroadcastTopology, broadcasters []ServiceTopology, gateGRPCAddrs map[string]struct{}) error { //nolint:gocognit // explicit per-mode validation matrix
 	if bcast.Mode != BroadcastModeDiscovery && bcast.Mode != BroadcastModeStatic && bcast.Mode != BroadcastModeRedis {
 		return fmt.Errorf("%w: unsupported broadcast mode %q", ErrInvalidTopology, bcast.Mode)
 	}
@@ -769,7 +769,7 @@ func validateBroadcastTopology(bcast BroadcastTopology, broadcasters []ServiceTo
 			}
 			parsed, err := parseCanonicalGateList(gatesRaw, bcast.MaxGates)
 			if err != nil {
-				return fmt.Errorf("%w: %v", ErrInvalidTopology, err)
+				return fmt.Errorf("%w: %w", ErrInvalidTopology, err)
 			}
 			for _, addr := range parsed {
 				if _, ok := gateGRPCAddrs[addr]; !ok {
@@ -846,7 +846,7 @@ func ValidateRedacted(raw []byte, forbiddenSecrets []string) error {
 	}
 	var doc any
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return fmt.Errorf("%w: invalid json: %v", ErrInvalidTopology, err)
+		return fmt.Errorf("%w: invalid json: %w", ErrInvalidTopology, err)
 	}
 	return scanJSONForSecrets(doc)
 }
@@ -886,7 +886,7 @@ func ValidateConfigBundleJSON(raw []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	var bundle map[string]any
 	if err := dec.Decode(&bundle); err != nil {
-		return fmt.Errorf("%w: decode bundle json: %v", ErrInvalidTopology, err)
+		return fmt.Errorf("%w: decode bundle json: %w", ErrInvalidTopology, err)
 	}
 	schema, _ := bundle["schema"].(string)
 	if schema != ConfigBundleSchema {
@@ -930,7 +930,7 @@ func validateDefaultBundle(bundle map[string]any) error {
 	return nil
 }
 
-func validateExtendedBundle(bundle map[string]any) error {
+func validateExtendedBundle(bundle map[string]any) error { //nolint:gocognit,gocyclo // validates full extended bundle contract in one pass
 	servicesRaw, ok := bundle["services"].(map[string]any)
 	if !ok || len(servicesRaw) == 0 {
 		return fmt.Errorf("%w: extended bundle requires non-empty services map", ErrInvalidTopology)
@@ -994,7 +994,7 @@ func validateExtendedBundle(bundle map[string]any) error {
 			}
 			if hasGates {
 				if _, err := parseCanonicalGateList(gatesRaw, DefaultBroadcastMaxGates); err != nil {
-					return fmt.Errorf("%w: %v", ErrInvalidTopology, err)
+					return fmt.Errorf("%w: %w", ErrInvalidTopology, err)
 				}
 			}
 		}
@@ -1009,7 +1009,7 @@ func validateExtendedBundle(bundle map[string]any) error {
 		}
 		enabled, err := parseStrictBool01(staticEnvByService[svcName], EnvGuild, false)
 		if err != nil {
-			return fmt.Errorf("%w: %s: %v", ErrInvalidTopology, svcName, err)
+			return fmt.Errorf("%w: %s: %w", ErrInvalidTopology, svcName, err)
 		}
 		if guildExpected == nil {
 			v := enabled
@@ -1023,7 +1023,7 @@ func validateExtendedBundle(bundle map[string]any) error {
 	if playerEnv, ok := staticEnvByService["player"]; ok {
 		playerEnabled, err := parseStrictBool01(playerEnv, EnvPaymentDelivery, false)
 		if err != nil {
-			return fmt.Errorf("%w: player: %v", ErrInvalidTopology, err)
+			return fmt.Errorf("%w: player: %w", ErrInvalidTopology, err)
 		}
 		if playerEnabled {
 			aux, _ := bundle["auxiliary"].(map[string]any)

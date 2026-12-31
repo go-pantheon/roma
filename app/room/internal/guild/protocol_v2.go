@@ -192,7 +192,7 @@ func (s State) applyApplyV2(uid, sid, now int64, ttl time.Duration) (State, bool
 	return base, true, CodeOK
 }
 
-func (b *Binding) applyCommandV2(s State, seq int32, data []byte, now int64) (State, bool, byte) {
+func (b *Binding) applyCommandV2(s State, seq int32, data []byte, now int64) (State, bool, byte) { //nolint:gocognit,gocyclo // flat Mod 8 v2 command dispatch table
 	ttl := b.rt.getApplicantTTL()
 	switch seq {
 	case SeqV2Create:

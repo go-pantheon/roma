@@ -14,7 +14,6 @@ import (
 	"github.com/go-pantheon/roma/pkg/ownership"
 	"github.com/go-pantheon/roma/pkg/universe/life"
 	"github.com/stretchr/testify/require"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 type testNode struct {
@@ -37,7 +36,6 @@ type testPersister struct {
 	epoch int64
 	state *testPlayerState
 	saves atomic.Int64
-	doc   bson.M
 }
 
 func (p *testPersister) ID() int64 { return p.id }

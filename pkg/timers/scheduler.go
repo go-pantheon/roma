@@ -166,7 +166,7 @@ func (d *PlayerDriver) Notify(uid int64) {
 
 // Attach starts the per-player next-due timer goroutine bound to ctx.WorkerDone().
 // It returns a stop function that guarantees the goroutine exits cleanly.
-func (d *PlayerDriver) Attach(ctx life.Context) func() {
+func (d *PlayerDriver) Attach(ctx life.Context) func() { //nolint:gocognit,gocyclo // event-driven next-due timer loop with clean exit
 	if d == nil || d.store == nil || d.registry == nil || ctx == nil {
 		return func() {}
 	}

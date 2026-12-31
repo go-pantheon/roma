@@ -20,7 +20,7 @@ type deliveryAsyncOutcome struct {
 	order            *settlement.Delivery
 }
 
-func (uc *UserUseCase) deliverTickAsync(ctx core.Context) error {
+func (uc *UserUseCase) deliverTickAsync(ctx core.Context) error { //nolint:gocognit // coordinates async singleflight delivery lifecycle
 	if uc == nil || uc.delivery == nil {
 		return nil
 	}
@@ -129,7 +129,7 @@ func (uc *UserUseCase) deliverTickAsync(ctx core.Context) error {
 	return nil
 }
 
-func (uc *UserUseCase) fetchDeliveryOffActor(
+func (uc *UserUseCase) fetchDeliveryOffActor( //nolint:gocognit,gocyclo // off-actor PG fetch with 3x owner fencing checks
 	ctx context.Context,
 	uid int64,
 	ownerValid func() bool,
