@@ -3,6 +3,10 @@
 本文件归档历史迭代变更记录、演示入口子命令与回退基线。
 现行系统结构与契约见 [docs/architecture.md](docs/architecture.md)，关键跨服务决策见 [docs/adr/](docs/adr/)。
 
+## R87（2026-12-31）
+
+- 本地回环集成编排：新增 `pkg/localstack`（基于 R86 `startup.DefaultTopology`/`ValidateTopology` 拉起 `127.0.0.1:0` 回环 gRPC 网关监听、`timers.Runner`+`life.Manager` 与 HTTP `/readyz` 探针，覆盖定时唤醒、双网关直推、单端 `partial` 与跨域 `rejected` 隔离及干净停机）。配合 `verification/localstack/run.py` 实现与 OrbStack k8s（`deploy/local.py`）职责分离的单命令本机回环验收。
+
 ## R86（2026-12-31）
 
 - 统一拓扑配置与 Go 侧契约校验：在 `pkg/startup/topology.go` 新增 `pantheon.topology/v1`（`DefaultTopology`/`ValidateTopology`/`ValidateRedacted`/`ValidateConfigBundleJSON`），覆盖单/多 `SID`、多传输、公会 v1/v2 跨侧一致、支付与 `player_timers` 配对、禁历史回填、广播互斥与密钥脱敏检查；新增独立命令行 `cmd/topologycheck`（`generate`/`validate`/`validate-bundle`）供 `deploy` 委托校验。
