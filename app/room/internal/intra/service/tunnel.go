@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/go-pantheon/fabrica-kit/profile"
@@ -43,6 +44,9 @@ type TunnelService struct {
 	gr  *guild.Runtime
 	sli *sli.Recorder
 	sid startup.ServerID
+
+	guildMu      sync.RWMutex
+	guildStreams map[int64]map[*guildStream]struct{}
 }
 
 func NewTunnelService(logger *slog.Logger, svc *service.RoomServices, uc *biz.RoomUseCase) intrav1.TunnelServiceServer {
@@ -61,12 +65,17 @@ func NewGuildTunnelServiceWithSID(logger *slog.Logger, svc *service.RoomServices
 	if !sid.Valid() {
 		panic("room intra tunnel: invalid server id")
 	}
-	return &TunnelService{
+	s := &TunnelService{
 		log: logger.With("module", "room/intra/tunnel"),
 		svc: svc, uc: uc, gr: gr,
-		sli: sli.DefaultRoom(),
-		sid: sid,
+		sli:          sli.DefaultRoom(),
+		sid:          sid,
+		guildStreams: make(map[int64]map[*guildStream]struct{}),
 	}
+	if gr != nil {
+		gr.SetDownlinkPublisher(s.guildDownlinkPublisher())
+	}
+	return s
 }
 
 func (s *TunnelService) serverID() int64 {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/go-pantheon/fabrica-util/xsync"
@@ -170,8 +172,18 @@ func (s *TunnelService) tunnelGuild(
 		binding:                    b,
 		identity:                   reply.Envelope,
 		oid:                        oid,
+		uid:                        uid,
 		firstSeq:                   hello.Seq,
+		pushCh:                     make(chan *intrav1.TunnelResponse, 32),
+		pushDone:                   make(chan struct{}),
 	}
+	s.registerGuildStream(&session)
+	go session.pumpPush()
+	defer func() {
+		s.unregisterGuildStream(&session)
+		session.closePush()
+		<-session.pushDone
+	}()
 	return s.serveGuild(ctx, &session)
 }
 
@@ -180,7 +192,134 @@ type guildStream struct {
 	binding  *guild.Binding
 	identity *bindingv1.Envelope
 	oid      int64
+	uid      int64
 	firstSeq int32
+	sendMu   sync.Mutex
+	pushMu   sync.Mutex
+	closed   bool
+	pushCh   chan *intrav1.TunnelResponse
+	pushDone chan struct{}
+}
+
+func (s *guildStream) enqueuePush(resp *intrav1.TunnelResponse) {
+	s.pushMu.Lock()
+	defer s.pushMu.Unlock()
+	if s.closed {
+		return
+	}
+	select {
+	case s.pushCh <- resp:
+	default:
+		// Slow client drops push rather than blocking the guild actor.
+	}
+}
+
+func (s *guildStream) closePush() {
+	s.pushMu.Lock()
+	if !s.closed {
+		s.closed = true
+		close(s.pushCh)
+	}
+	s.pushMu.Unlock()
+}
+
+func (s *guildStream) send(resp *intrav1.TunnelResponse) error {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	return s.Send(resp)
+}
+
+func (s *guildStream) pumpPush() {
+	defer close(s.pushDone)
+	var idx int32
+	for resp := range s.pushCh {
+		if !s.binding.Valid() {
+			return
+		}
+		idx++
+		resp.Index = idx
+		if err := s.send(resp); err != nil {
+			return
+		}
+	}
+}
+
+type guildDownlinkFunc func(ctx context.Context, evt guild.DownlinkEvent) error
+
+func (f guildDownlinkFunc) Publish(ctx context.Context, evt guild.DownlinkEvent) error {
+	return f(ctx, evt)
+}
+
+func (s *TunnelService) registerGuildStream(gs *guildStream) {
+	s.guildMu.Lock()
+	defer s.guildMu.Unlock()
+	if s.guildStreams == nil {
+		s.guildStreams = make(map[int64]map[*guildStream]struct{})
+	}
+	set := s.guildStreams[gs.oid]
+	if set == nil {
+		set = make(map[*guildStream]struct{})
+		s.guildStreams[gs.oid] = set
+	}
+	set[gs] = struct{}{}
+}
+
+func (s *TunnelService) unregisterGuildStream(gs *guildStream) {
+	s.guildMu.Lock()
+	defer s.guildMu.Unlock()
+	set := s.guildStreams[gs.oid]
+	if set == nil {
+		return
+	}
+	delete(set, gs)
+	if len(set) == 0 {
+		delete(s.guildStreams, gs.oid)
+	}
+}
+
+func (s *TunnelService) guildDownlinkPublisher() guild.DownlinkPublisher {
+	return guildDownlinkFunc(func(_ context.Context, evt guild.DownlinkEvent) error {
+		if evt.GuildID <= 0 || len(evt.TargetUIDs) == 0 {
+			return nil
+		}
+		targets := make(map[int64]struct{}, len(evt.TargetUIDs))
+		for _, uid := range evt.TargetUIDs {
+			targets[uid] = struct{}{}
+		}
+		s.guildMu.RLock()
+		set := s.guildStreams[evt.GuildID]
+		streams := make([]*guildStream, 0, len(set))
+		for gs := range set {
+			streams = append(streams, gs)
+		}
+		s.guildMu.RUnlock()
+
+		for _, gs := range streams {
+			if _, ok := targets[gs.uid]; !ok || !gs.binding.Valid() {
+				continue
+			}
+			tok := gs.binding.Token()
+			if tok.Epoch != evt.Epoch || tok.BootID != evt.BootID {
+				continue
+			}
+			resp := &intrav1.TunnelResponse{
+				Obj:         evt.GuildID,
+				Mod:         guildMod,
+				Seq:         evt.Seq,
+				DataVersion: 0,
+				Data:        slices.Clone(evt.Payload),
+				Envelope: &bindingv1.Envelope{
+					Uid:          gs.uid,
+					Session:      gs.identity.GetSession(),
+					Epoch:        tok.Epoch,
+					BootId:       tok.BootID,
+					ActivationId: tok.ActivationID,
+				},
+			}
+			gs.enqueuePush(resp)
+		}
+		return nil
+	})
 }
 
 func (s *guildStream) receive() (*intrav1.TunnelRequest, error) {
@@ -311,7 +450,7 @@ func (s *TunnelService) executeGuild(ctx context.Context, stream *guildStream, i
 		Envelope:    ownership.Reply(in.Envelope),
 	}
 	execDur := time.Since(start)
-	if sendErr := stream.Send(resp); sendErr != nil {
+	if sendErr := stream.send(resp); sendErr != nil {
 		s.metric().RecordError(sli.OpOther, sli.ErrorUnavailable, execDur)
 		return sendErr
 	}
