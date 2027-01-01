@@ -351,6 +351,26 @@ func toSaveSet(s State) bson.M {
 	return toSaveSetForMode(s, false)
 }
 
+func (s State) upgradeToV2() State {
+	if s.SchemaVersion >= SchemaVersionV2 {
+		return s
+	}
+	next := s.clone()
+	next.SchemaVersion = SchemaVersionV2
+	if next.MaxMembers <= 0 {
+		next.MaxMembers = DefaultMaxMembersV2
+	}
+	for i := range next.Members {
+		switch {
+		case next.Members[i].UID == next.Leader:
+			next.Members[i].Role = RoleLeader
+		case next.Members[i].Role == 0:
+			next.Members[i].Role = RoleMember
+		}
+	}
+	return next
+}
+
 func toSaveSetForMode(s State, writeV1 bool) bson.M {
 	if writeV1 {
 		members := make(bson.A, 0, len(s.Members))
@@ -362,8 +382,10 @@ func toSaveSetForMode(s State, writeV1 bool) bson.M {
 			applicants = append(applicants, bson.M{"uid": a.UID, "sid": a.SID})
 		}
 		return bson.M{
+			"leader":     s.Leader,
 			"members":    members,
 			"applicants": applicants,
+			"closed":     false,
 		}
 	}
 	if s.SchemaVersion < SchemaVersionV2 {

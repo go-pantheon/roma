@@ -482,6 +482,9 @@ func (b *Binding) executeLocked(ctx context.Context, seq int32, targetUID int64)
 		}
 		return encodeError(CodeUnavailable), nil
 	}
+	if b.rt.writeV1.Load() && seq != SeqDetail && s.SchemaVersion >= SchemaVersionV2 {
+		return encodeError(CodeUnavailable), nil
+	}
 	if s.Version == 0 && seq != SeqCreate {
 		return encodeError(CodeNotFound), nil
 	}
@@ -546,6 +549,7 @@ func (b *Binding) executeV2Locked(ctx context.Context, seq int32, data []byte) (
 			return raw, nil
 		}
 		if changed {
+			next = next.upgradeToV2()
 			if err := b.rt.commit(context.WithoutCancel(ctx), b.a, next); err != nil {
 				return nil, err
 			}
@@ -573,6 +577,7 @@ func (b *Binding) executeV2Locked(ctx context.Context, seq int32, data []byte) (
 		return encodeV2Error(code), nil
 	}
 	if changed {
+		next = next.upgradeToV2()
 		if err := b.rt.commit(context.WithoutCancel(ctx), b.a, next); err != nil {
 			return nil, err
 		}

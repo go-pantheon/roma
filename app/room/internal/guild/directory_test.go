@@ -2,6 +2,7 @@ package guild
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	climsg "github.com/go-pantheon/roma/gen/api/client/message"
@@ -71,4 +72,51 @@ func TestGuildDirectorySearchAndAuthoritativeVerify(t *testing.T) {
 	remaining, err := dir.Search(t.Context(), "ghost", 10)
 	require.NoError(t, err)
 	require.Empty(t, remaining)
+}
+
+func TestGuildDirectorySearchConcurrentMutations(t *testing.T) {
+	t.Parallel()
+
+	node := newFakeNode("boot-r89-race")
+	store := newMemoryStore(node)
+	dir := NewMemoryDirectory()
+	rt := New(store, node)
+	rt.SetDirectory(dir)
+	defer func() { require.NoError(t, rt.Stop(t.Context())) }()
+
+	leader, err := rt.Bind(t.Context(), 801, 10, 1, true)
+	require.NoError(t, err)
+	defer leader.Close()
+	require.Equal(t, climsg.GuildCode_GUILD_CODE_OK, execV2(t, leader, SeqV2Create, mustMarshalProto(t, &climsg.CSGuildCreate{Name: "RaceGuild"})).Code)
+
+	member, err := rt.Bind(t.Context(), 801, 20, 1, false)
+	require.NoError(t, err)
+	defer member.Close()
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_, _ = rt.Search(t.Context(), "race", 10)
+				}
+			}
+		}()
+	}
+
+	require.Equal(t, climsg.GuildCode_GUILD_CODE_OK, execV2(t, member, SeqV2Apply, mustMarshalProto(t, &climsg.CSGuildApply{})).Code)
+	require.Equal(t, climsg.GuildCode_GUILD_CODE_OK, execV2(t, leader, SeqV2Approve, mustMarshalProto(t, &climsg.CSGuildApprove{TargetUid: 20})).Code)
+	require.Equal(t, climsg.GuildCode_GUILD_CODE_OK, execV2(t, leader, SeqV2TransferLeader, mustMarshalProto(t, &climsg.CSGuildTransferLeader{TargetUid: 20})).Code)
+	_, err = member.Execute(t.Context(), SeqV2PostMessage, mustMarshalProto(t, &climsg.CSGuildPostMessage{Content: "ping"}))
+	require.NoError(t, err)
+	require.Equal(t, climsg.GuildCode_GUILD_CODE_OK, execV2(t, member, SeqV2Dissolve, mustMarshalProto(t, &climsg.CSGuildDissolve{})).Code)
+
+	close(stop)
+	wg.Wait()
 }

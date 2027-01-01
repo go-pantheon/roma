@@ -63,7 +63,11 @@
 | `PANTHEON_MULTI_SID` | Player / Room / Broadcaster | 未设单服；仅接受 `"1"` |
 | `PANTHEON_ETCD_CLUSTER_ID` | Player / Room / Broadcaster | 未设仅单地址；设置后 1–16 去重规范地址 |
 | `PANTHEON_PAYMENT_DELIVERY` | Player / Settle | 未设/`0` 关闭；`"1"` 开启新单自动兑现 |
+| `PANTHEON_TIMERS` | Player / Settle | 未设/`0` 关闭；`"1"` 启用 PG `player_timers` 持久化定时器 |
 | `PANTHEON_GUILD` | Room | 未设/`0` 关闭；`"1"` 启用同宿公会域 |
+| `PANTHEON_GUILD_WRITE_V1` | Room | 未设/`0` 写 v2；`"1"` 阶段 1 滚动兼容（写 v1 禁写 v2） |
 | `PANTHEON_BROADCAST_CALLERS` | Broadcaster | 直连调用方 IPv4 白名单 |
-| `PANTHEON_BROADCAST_GATES` | Broadcaster | 1–16 静态 `IPv4:port`（与发现模式互斥） |
+| `PANTHEON_BROADCAST_GATES` | Broadcaster | 1–`MaxGates` 静态 `IPv4:port`（与发现模式互斥） |
+| `PANTHEON_BROADCAST_MAX_GATES` | Broadcaster | 默认 `16`，硬上限 `256`（仅规范十进制整数） |
+| `PANTHEON_BROADCAST_DISABLE_REDIS` | Broadcaster | 未设/`0` 允许遗留；`"1"` 禁用 Redis 公开广播 |
 | `PANTHEON_BROADCAST_DISCOVERY` | Broadcaster | 未设关闭；`"1"` 启用动态网关快照直推 |

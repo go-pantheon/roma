@@ -34,6 +34,8 @@ const (
 
 	// DefaultBroadcastMaxGates mirrors downlink.MaxGates default capacity.
 	DefaultBroadcastMaxGates = 16
+	// HardMaxBroadcastGates mirrors downlink.HardMaxGates upper bound.
+	HardMaxBroadcastGates = 256
 	// DefaultTimersTable matches roma/pkg/timers.TableName qualified with schema.
 	DefaultTimersTable = "public.player_timers"
 
@@ -986,6 +988,10 @@ func validateExtendedBundle(bundle map[string]any) error { //nolint:gocognit,goc
 		if role == "broadcaster" {
 			discRaw, hasDisc := envMap[EnvBroadcastDiscovery]
 			gatesRaw, hasGates := envMap[EnvBroadcastGates]
+			maxGates, err := parseBroadcastMaxGates(envMap)
+			if err != nil {
+				return fmt.Errorf("%w: %w", ErrInvalidTopology, err)
+			}
 			if hasDisc && hasGates {
 				return fmt.Errorf("%w: %s cannot set both %s and %s", ErrInvalidTopology, svcName, EnvBroadcastDiscovery, EnvBroadcastGates)
 			}
@@ -993,7 +999,7 @@ func validateExtendedBundle(bundle map[string]any) error { //nolint:gocognit,goc
 				return fmt.Errorf("%w: %s %s must be 1", ErrInvalidTopology, svcName, EnvBroadcastDiscovery)
 			}
 			if hasGates {
-				if _, err := parseCanonicalGateList(gatesRaw, DefaultBroadcastMaxGates); err != nil {
+				if _, err := parseCanonicalGateList(gatesRaw, maxGates); err != nil {
 					return fmt.Errorf("%w: %w", ErrInvalidTopology, err)
 				}
 			}
@@ -1085,6 +1091,18 @@ func parseStrictBool01(env map[string]string, key string, defaultWhenUnset bool)
 	default:
 		return false, fmt.Errorf("invalid %s=%q", key, raw)
 	}
+}
+
+func parseBroadcastMaxGates(env map[string]string) (int, error) {
+	raw, ok := env[EnvBroadcastMaxGates]
+	if !ok {
+		return DefaultBroadcastMaxGates, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || n > HardMaxBroadcastGates || strconv.Itoa(n) != raw {
+		return 0, fmt.Errorf("invalid %s=%q", EnvBroadcastMaxGates, raw)
+	}
+	return n, nil
 }
 
 func parseCanonicalGateList(raw string, maxGates int) ([]string, error) {

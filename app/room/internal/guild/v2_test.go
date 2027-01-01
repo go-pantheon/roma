@@ -198,12 +198,10 @@ func TestGuildRollingWriteV1ToV2Transition(t *testing.T) {
 	store := newMemoryStore(node)
 	rt := New(store, node)
 	rt.SetWriteV1(true)
-	defer func() { require.NoError(t, rt.Stop(t.Context())) }()
 
-	// Stage 1: v1 create writes v1-only BSON (no schema_version).
+	// Stage 1: v1 create writes v1-only BSON (no schema_version) with leader and closed fields.
 	g, err := rt.Bind(t.Context(), 991, 1, 1, true)
 	require.NoError(t, err)
-	defer g.Close()
 	rawV1, err := g.Execute(t.Context(), SeqCreate, []byte{1})
 	require.NoError(t, err)
 	require.Equal(t, CodeOK, rawV1[1])
@@ -220,9 +218,24 @@ func TestGuildRollingWriteV1ToV2Transition(t *testing.T) {
 	require.Equal(t, climsg.GuildCode_GUILD_CODE_OK, det.Code)
 	require.Equal(t, int64(1), det.LeaderUid)
 
+	// Stage 1 cold reload: stop rt and reload via a fresh Runtime over the same store.
+	g.Close()
+	require.NoError(t, rt.Stop(t.Context()))
+
+	rt2 := New(store, node)
+	rt2.SetWriteV1(true)
+	defer func() { require.NoError(t, rt2.Stop(t.Context())) }()
+	reloaded, err := rt2.Bind(t.Context(), 991, 1, 1, false)
+	require.NoError(t, err)
+	defer reloaded.Close()
+	detReloaded := execV2(t, reloaded, SeqV2Detail, mustMarshalProto(t, &climsg.CSGuildDetail{}))
+	require.Equal(t, climsg.GuildCode_GUILD_CODE_OK, detReloaded.Code)
+	require.Equal(t, int64(1), detReloaded.LeaderUid)
+	require.Len(t, detReloaded.Members, 1)
+
 	// Stage 2: flip writeV1 off -> v2 mutations succeed and persist schema_version=2.
-	rt.SetWriteV1(false)
-	app, err := rt.Bind(t.Context(), 991, 2, 1, false)
+	rt2.SetWriteV1(false)
+	app, err := rt2.Bind(t.Context(), 991, 2, 1, false)
 	require.NoError(t, err)
 	defer app.Close()
 	okApp := execV2(t, app, SeqV2Apply, mustMarshalProto(t, &climsg.CSGuildApply{}))
@@ -233,4 +246,114 @@ func TestGuildRollingWriteV1ToV2Transition(t *testing.T) {
 	store.mu.Unlock()
 	require.True(t, hasSchemaVer)
 	require.Equal(t, SchemaVersionV2, sv)
+
+	// Rollback safety: re-enabling writeV1 rejects v1 mutations on v2 docs without corrupting them.
+	rt2.SetWriteV1(true)
+	app3, err := rt2.Bind(t.Context(), 991, 3, 1, false)
+	require.NoError(t, err)
+	defer app3.Close()
+	rejV1, err := app3.Execute(t.Context(), SeqApply, []byte{1})
+	require.NoError(t, err)
+	require.Equal(t, CodeUnavailable, rejV1[1])
+	readV1, err := app3.Execute(t.Context(), SeqDetail, []byte{1})
+	require.NoError(t, err)
+	require.Equal(t, CodeOK, readV1[1])
+}
+
+func TestGuildV1ToV2MutationsColdReload(t *testing.T) {
+	t.Parallel()
+	node := newFakeNode("boot-v1-to-v2")
+	store := newMemoryStore(node)
+
+	seedV1Guild := func(id int64) {
+		t.Helper()
+		rt := New(store, node)
+		rt.SetWriteV1(true)
+		leader, err := rt.Bind(t.Context(), id, 1, 1, true)
+		require.NoError(t, err)
+		raw, err := leader.Execute(t.Context(), SeqCreate, []byte{1})
+		require.NoError(t, err)
+		require.Equal(t, CodeOK, raw[1])
+		member, err := rt.Bind(t.Context(), id, 2, 1, false)
+		require.NoError(t, err)
+		raw, err = member.Execute(t.Context(), SeqApply, []byte{1})
+		require.NoError(t, err)
+		require.Equal(t, CodeOK, raw[1])
+		approve := make([]byte, 9)
+		approve[0] = WireVersion
+		approve[8] = 2
+		raw, err = leader.Execute(t.Context(), SeqApprove, approve)
+		require.NoError(t, err)
+		require.Equal(t, CodeOK, raw[1])
+		member.Close()
+		leader.Close()
+		require.NoError(t, rt.Stop(t.Context()))
+	}
+
+	// Guild A: v1 -> SeqV2SetRole -> cold reload preserves officer role.
+	seedV1Guild(1001)
+	rtA := New(store, node)
+	bA, err := rtA.Bind(t.Context(), 1001, 1, 1, false)
+	require.NoError(t, err)
+	require.Equal(t, climsg.GuildCode_GUILD_CODE_OK, execV2(t, bA, SeqV2SetRole, mustMarshalProto(t, &climsg.CSGuildSetRole{
+		TargetUid: 2,
+		Role:      climsg.GuildRole_GUILD_ROLE_OFFICER,
+	})).Code)
+	bA.Close()
+	require.NoError(t, rtA.Stop(t.Context()))
+
+	rtA2 := New(store, node)
+	defer func() { require.NoError(t, rtA2.Stop(t.Context())) }()
+	bA2, err := rtA2.Bind(t.Context(), 1001, 1, 1, false)
+	require.NoError(t, err)
+	defer bA2.Close()
+	detA := execV2(t, bA2, SeqV2Detail, mustMarshalProto(t, &climsg.CSGuildDetail{}))
+	require.Equal(t, climsg.GuildCode_GUILD_CODE_OK, detA.Code)
+	require.Len(t, detA.Members, 2)
+	require.Equal(t, climsg.GuildRole_GUILD_ROLE_OFFICER, detA.Members[1].Role)
+
+	// Guild B: v1 -> SeqV2PostMessage -> cold reload preserves message history.
+	seedV1Guild(1002)
+	rtB := New(store, node)
+	bB, err := rtB.Bind(t.Context(), 1002, 1, 1, false)
+	require.NoError(t, err)
+	rawMsg, err := bB.Execute(t.Context(), SeqV2PostMessage, mustMarshalProto(t, &climsg.CSGuildPostMessage{Content: "hello-v2"}))
+	require.NoError(t, err)
+	var postResp climsg.SCGuildMessagesReply
+	require.NoError(t, proto.Unmarshal(rawMsg, &postResp))
+	require.Equal(t, climsg.GuildCode_GUILD_CODE_OK, postResp.Code)
+	bB.Close()
+	require.NoError(t, rtB.Stop(t.Context()))
+
+	rtB2 := New(store, node)
+	defer func() { require.NoError(t, rtB2.Stop(t.Context())) }()
+	bB2, err := rtB2.Bind(t.Context(), 1002, 1, 1, false)
+	require.NoError(t, err)
+	defer bB2.Close()
+	rawList, err := bB2.Execute(t.Context(), SeqV2ListMessages, mustMarshalProto(t, &climsg.CSGuildListMessages{}))
+	require.NoError(t, err)
+	var listResp climsg.SCGuildMessagesReply
+	require.NoError(t, proto.Unmarshal(rawList, &listResp))
+	require.Equal(t, climsg.GuildCode_GUILD_CODE_OK, listResp.Code)
+	require.Len(t, listResp.Messages, 1)
+	require.Equal(t, "hello-v2", listResp.Messages[0].Content)
+
+	// Guild C: v1 -> SeqV2TransferLeader -> cold reload preserves new leader without members[0] corruption.
+	seedV1Guild(1003)
+	rtC := New(store, node)
+	bC, err := rtC.Bind(t.Context(), 1003, 1, 1, false)
+	require.NoError(t, err)
+	require.Equal(t, climsg.GuildCode_GUILD_CODE_OK, execV2(t, bC, SeqV2TransferLeader, mustMarshalProto(t, &climsg.CSGuildTransferLeader{TargetUid: 2})).Code)
+	bC.Close()
+	require.NoError(t, rtC.Stop(t.Context()))
+
+	rtC2 := New(store, node)
+	defer func() { require.NoError(t, rtC2.Stop(t.Context())) }()
+	bC2, err := rtC2.Bind(t.Context(), 1003, 2, 1, false)
+	require.NoError(t, err)
+	defer bC2.Close()
+	detC := execV2(t, bC2, SeqV2Detail, mustMarshalProto(t, &climsg.CSGuildDetail{}))
+	require.Equal(t, climsg.GuildCode_GUILD_CODE_OK, detC.Code)
+	require.Equal(t, int64(2), detC.LeaderUid)
+	require.Equal(t, climsg.GuildRole_GUILD_ROLE_LEADER, detC.Role)
 }

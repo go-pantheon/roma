@@ -146,6 +146,49 @@ func TestOnlineNextDueTimerFiresWithoutPolling(t *testing.T) {
 	})
 }
 
+func TestPlayerDriverReattachCancelsPreviousWithoutDeadlock(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		store := NewMemoryStore("dev/blue/pantheon", 1)
+		reg := NewRegistry()
+		fired := 0
+		reg.Register("remind", func(_ life.Context, _ Task) (Outcome, error) {
+			fired++
+			return Complete(), nil
+		})
+		_, _, err := store.Schedule(t.Context(), Task{
+			Key:   Key{Scope: store.Scope(), SID: 1, UID: 19, Kind: "remind", TaskKey: "once"},
+			DueAt: time.Now().UTC().Add(time.Minute),
+		})
+		require.NoError(t, err)
+
+		node := new(testNode)
+		states := make(map[int64]*testPlayerState)
+		mgr, stop, _ := newTestManager(t, node, 1, states)
+		defer func() { require.NoError(t, stop()) }()
+
+		driver := NewPlayerDriver(store, reg, slog.Default())
+		gateCtx := xcontext.AppendToServerContext(t.Context(), xcontext.CtxStatus, "1", xcontext.CtxUID, "19", xcontext.CtxOID, "19", xcontext.CtxSID, "1")
+		session, err := mgr.Connect(gateCtx, 19, nil)
+		require.NoError(t, err)
+
+		var detach1, detach2 func()
+		require.NoError(t, session.Call(func(c life.Context, _ *ownership.Window) error {
+			detach1 = driver.Attach(c)
+			detach2 = driver.Attach(c)
+			return nil
+		}))
+
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		require.Equal(t, 1, fired)
+
+		detach1()
+		detach2()
+		session.Close()
+	})
+}
+
 func TestOfflineRunnerWakesEntityAndSurvivesRestart(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

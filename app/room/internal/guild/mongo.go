@@ -338,11 +338,13 @@ func openProductionWithHealth(
 		return nil, nil, err
 	}
 	guildDB := client.Database(DatabaseName)
-	store := ownership.NewStore(guildDB.Collection(CollectionName), "_id", node)
+	guildColl := guildDB.Collection(CollectionName)
+	store := ownership.NewStore(guildColl, "_id", node)
 	probe := func(pctx context.Context) error {
 		return verifyDependency(pctx, client, wantUUID)
 	}
 	rt := NewWithProbe(store, node, probe, healthOpts)
+	rt.SetAuthoritativeReader(newMongoAuthoritativeReader(guildColl))
 	writeV1, err := WriteV1Enabled()
 	if err != nil {
 		disconnectClient(client)
@@ -354,6 +356,19 @@ func openProductionWithHealth(
 		disconnectClient(client)
 	})
 	return rt, cleanup, nil
+}
+
+func newMongoAuthoritativeReader(coll *mongo.Collection) func(context.Context, int64) (State, error) {
+	return func(ctx context.Context, id int64) (State, error) {
+		raw, err := coll.FindOne(ctx, bson.M{"_id": id}).Raw()
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return State{}, ownership.ErrMissing
+		}
+		if err != nil {
+			return State{}, err
+		}
+		return decodeGuild(raw, id)
+	}
 }
 
 func verifyDependency(ctx context.Context, client *mongo.Client, wantUUID [16]byte) error {

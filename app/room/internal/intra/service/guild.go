@@ -481,6 +481,7 @@ func (s *TunnelService) serveGuildSearch(
 		return err
 	}
 	s.metric().RecordOK(sli.OpBind, time.Since(bindStart))
+	var window ownership.Window
 	for {
 		in, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
@@ -495,6 +496,16 @@ func (s *TunnelService) serveGuildSearch(
 		}
 		if len(in.Data) > maxRoomRequestBytes {
 			return status.Error(codes.ResourceExhausted, "guild search request exceeds limits")
+		}
+		if err := window.Accept(in, identity); err != nil {
+			switch {
+			case errors.Is(err, ownership.ErrDuplicate):
+				return status.Error(codes.AlreadyExists, "duplicate guild search command")
+			case errors.Is(err, ownership.ErrWindowFull), errors.Is(err, ownership.ErrReadWindowFull):
+				return status.Error(codes.ResourceExhausted, "guild search command window full")
+			default:
+				return status.Error(codes.InvalidArgument, "invalid guild search envelope")
+			}
 		}
 		deadline := in.GetEnvelope().GetDeadlineMs()
 		if deadline <= time.Now().UnixMilli() {

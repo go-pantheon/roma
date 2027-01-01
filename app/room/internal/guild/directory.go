@@ -231,6 +231,26 @@ func (r *Runtime) syncDirectory(ctx context.Context, s State) {
 	}
 }
 
+func (r *Runtime) lookupResidentDirectoryEntry(ctx context.Context, id int64) (entry DirectoryEntry, resident, stale bool, err error) {
+	if r.host.Lookup(id) == nil {
+		return DirectoryEntry{}, false, false, nil
+	}
+	err = r.host.Do(ctx, id, func() error {
+		slot := r.host.Lookup(id)
+		if slot == nil || !r.validActivation(slot) {
+			return nil
+		}
+		resident = true
+		if slot.State.Closed || slot.State.Version == 0 {
+			stale = true
+			return nil
+		}
+		entry = entryFromState(slot.State)
+		return nil
+	})
+	return entry, resident, stale, err
+}
+
 // Search queries the directory projection and verifies each candidate against
 // authoritative state strictly by _id (pruning stale or closed entries).
 func (r *Runtime) Search(ctx context.Context, query string, limit int) ([]DirectoryEntry, error) {
@@ -245,14 +265,18 @@ func (r *Runtime) Search(ctx context.Context, query string, limit int) ([]Direct
 	reader := r.getAuthoritativeReader()
 	results := make([]DirectoryEntry, 0, len(candidates))
 	for _, c := range candidates {
-		// Check resident authoritative slot first (zero I/O).
-		if slot := r.host.Lookup(c.ID); slot != nil && r.validActivation(slot) {
-			if slot.State.Closed || slot.State.Version == 0 {
+		// Check resident authoritative slot inside its actor (zero I/O, race-free).
+		entry, resident, stale, doErr := r.lookupResidentDirectoryEntry(ctx, c.ID)
+		if doErr == nil && resident {
+			if stale {
 				_ = dir.Remove(ctx, c.ID)
 				continue
 			}
-			results = append(results, entryFromState(slot.State))
+			results = append(results, entry)
 			continue
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 		if reader == nil {
 			results = append(results, c)

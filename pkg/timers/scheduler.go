@@ -123,6 +123,11 @@ func ExecuteTask(ctx life.Context, store Store, reg *Registry, task Task) error 
 	return err
 }
 
+type playerDriverEntry struct {
+	wake   chan struct{}
+	cancel func()
+}
+
 // PlayerDriver runs a single standard time.Timer per resident online player,
 // waking strictly at the earliest pending due_at without polling the database.
 type PlayerDriver struct {
@@ -131,7 +136,7 @@ type PlayerDriver struct {
 	log      *slog.Logger
 
 	mu      sync.Mutex
-	signals map[int64]chan struct{}
+	signals map[int64]playerDriverEntry
 }
 
 func NewPlayerDriver(store Store, registry *Registry, logger *slog.Logger) *PlayerDriver {
@@ -142,7 +147,7 @@ func NewPlayerDriver(store Store, registry *Registry, logger *slog.Logger) *Play
 		store:    store,
 		registry: registry,
 		log:      logger,
-		signals:  make(map[int64]chan struct{}),
+		signals:  make(map[int64]playerDriverEntry),
 	}
 }
 
@@ -153,7 +158,7 @@ func (d *PlayerDriver) Notify(uid int64) {
 		return
 	}
 	d.mu.Lock()
-	ch := d.signals[uid]
+	ch := d.signals[uid].wake
 	d.mu.Unlock()
 	if ch == nil {
 		return
@@ -165,6 +170,8 @@ func (d *PlayerDriver) Notify(uid int64) {
 }
 
 // Attach starts the per-player next-due timer goroutine bound to ctx.WorkerDone().
+// Re-attaching for the same uid cancels the prior driver non-blockingly so calling
+// Attach from inside the player actor cannot deadlock.
 // It returns a stop function that guarantees the goroutine exits cleanly.
 func (d *PlayerDriver) Attach(ctx life.Context) func() { //nolint:gocognit,gocyclo // event-driven next-due timer loop with clean exit
 	if d == nil || d.store == nil || d.registry == nil || ctx == nil {
@@ -176,21 +183,23 @@ func (d *PlayerDriver) Attach(ctx life.Context) func() { //nolint:gocognit,gocyc
 	done := make(chan struct{})
 	workerDone := ctx.WorkerDone()
 
-	d.mu.Lock()
-	if prev, ok := d.signals[uid]; ok {
-		select {
-		case prev <- struct{}{}:
-		default:
-		}
+	var closeOnce sync.Once
+	cancelStop := func() {
+		closeOnce.Do(func() { close(stopCh) })
 	}
-	d.signals[uid] = wake
+
+	d.mu.Lock()
+	if prev, ok := d.signals[uid]; ok && prev.cancel != nil {
+		prev.cancel()
+	}
+	d.signals[uid] = playerDriverEntry{wake: wake, cancel: cancelStop}
 	d.mu.Unlock()
 
 	go func() {
 		defer close(done)
 		defer func() {
 			d.mu.Lock()
-			if d.signals[uid] == wake {
+			if d.signals[uid].wake == wake {
 				delete(d.signals, uid)
 			}
 			d.mu.Unlock()
@@ -301,12 +310,9 @@ func (d *PlayerDriver) Attach(ctx life.Context) func() { //nolint:gocognit,gocyc
 		}
 	}()
 
-	var once sync.Once
 	return func() {
-		once.Do(func() {
-			close(stopCh)
-			<-done
-		})
+		cancelStop()
+		<-done
 	}
 }
 

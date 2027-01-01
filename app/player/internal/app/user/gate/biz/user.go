@@ -155,6 +155,9 @@ func (uc *UserUseCase) Login(ctx core.Context, cs *climsg.CSLogin) (*climsg.SCLo
 	if err := uc.deliverPayment(ctx, false); err != nil {
 		return nil, err
 	}
+	if uc.timerDriver != nil {
+		uc.timerDriver.Attach(ctx)
+	}
 	return sc, nil
 }
 

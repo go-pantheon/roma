@@ -8,6 +8,7 @@
 - 正式服务启动接线：`app/player` Wire 接入 `ProvideTimerStore` / `ProvideUserUseCaseWithTimers`（受 `cleanup` 优雅停止）并收敛 `NewDeliveryStore` 至 `startup.LoadRuntimeConfigFromEnv()`；`app/room` Wire 接入 `guild.NewProductionWithDirectory`（注入 `RedisDirectory` 与 `SweepActiveExpiredApplicants` 周期扫描）并收敛 `guild.Enabled()` 至 `LoadRuntimeConfigFromEnv()`。
 - Room→Janus 双向公会下行：`app/room/internal/intra/service` 实现线程安全 `guildStreams` hub 与有界 `pushCh` 泵协程（在发送泵内单调分配 `Index`），注入 `guild.Runtime.SetDownlinkPublisher`，配合 Janus `base/link.go` 围栏校验接收 `GuildV2SeqPostMessage` 主动下推帧。
 - 依赖与骨架收口：同步 `deps/fabrica-util` 至 `ec74a16`（含 `compress.DecompressLimit` 与 64 KiB 池上限）；公会新增 `PANTHEON_GUILD_WRITE_V1` 阶段 1 滚动写入兼容开关；`pkg/space/runtime.go` 全面迁入共享泛型 `pkg/activation.Host`。
+- 独立复审修复（R89.5）：`writeV1` 保存补齐 `leader`/`closed` 并拒绝覆写既有 v2 文档；任意 v2 写变更前统一执行 `upgradeToV2()`；`guild.Runtime.Search` 经 actor 消除锁外读竞争并由 `openProductionWithHealth` 注入 `_id` 权威读回调；`PlayerDriver` 在 `Login` 挂接（重挂非阻塞取消旧协程）；`serveGuildSearch` 补齐 `ownership.Window.Accept`；`topologycheck` 按 `PANTHEON_BROADCAST_MAX_GATES` 校验静态网关上限。
 
 ## R88（2026-12-31）
 

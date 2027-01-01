@@ -192,4 +192,8 @@ func TestValidateConfigBundleJSON(t *testing.T) {
 
 	badPEM := strings.Replace(extendedJSON, `"PANTHEON_GUILD", "value": "1"`, `"PANTHEON_GUILD", "value": "-----BEGIN KEY"`, 1)
 	require.ErrorIs(t, ValidateConfigBundleJSON([]byte(badPEM)), ErrSecretLeak)
+
+	badMaxGates := strings.Replace(extendedJSON, `"PANTHEON_BROADCAST_GATES", "value": "10.42.0.31:9100"`,
+		`"PANTHEON_BROADCAST_MAX_GATES", "value": "999"},{"name": "PANTHEON_BROADCAST_GATES", "value": "10.42.0.31:9100"`, 1)
+	require.ErrorIs(t, ValidateConfigBundleJSON([]byte(badMaxGates)), ErrInvalidTopology)
 }
