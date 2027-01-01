@@ -103,9 +103,9 @@ func TestLifecycle(t *testing.T) {
 		prior := m.value.Version
 		_, err := r.Execute(t.Context(), a, Command{ID: 42, Actor: actor, Target: target, Action: op, Kind: 1}, 100)
 		if err == nil {
-			err = r.group.Do(t.Context(), roomAddress(42), func() error {
-				if a.pending != nil {
-					return r.commit(t.Context(), a, a.state)
+			err = r.host.Do(t.Context(), 42, func() error {
+				if a.slot.State.pending != nil {
+					return r.commit(t.Context(), a, a.slot.State.state)
 				}
 				return nil
 			})

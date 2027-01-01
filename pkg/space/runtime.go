@@ -5,7 +5,6 @@ import (
 	"errors"
 	"math/rand/v2"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -43,38 +42,88 @@ type Store interface {
 	Project(context.Context, ownership.Token, State)
 }
 
+type spaceData struct {
+	owner    *Activation
+	state    State
+	pending  *checkpoint
+	deadline time.Time
+	repair   *time.Timer
+}
+
+func (d *spaceData) cancelCheckpoint() {
+	if d.pending != nil {
+		d.pending.timer.Stop()
+		d.pending.cancel()
+		d.pending = nil
+	}
+}
+
+// Activation represents a resident room space backed by activation.Host.
+type Activation struct {
+	slot   *activation.Slot[spaceData]
+	Window ownership.Window
+}
+
+// Token returns the ownership token associated with this room activation.
+func (a *Activation) Token() ownership.Token {
+	if a == nil || a.slot == nil {
+		return ownership.Token{}
+	}
+	return a.slot.Token
+}
+
+// Runtime manages single-key room activations via the shared activation.Host.
 type Runtime struct {
 	store     Store
-	group     *actor.Group[address]
+	host      *activation.Host[spaceData]
 	report    func(int64, error)
-	cold      chan struct{}
-	mu        sync.Mutex
-	active    map[int64]*Activation
 	running   atomic.Int64
 	completed atomic.Uint64
 }
 
-// Only the actor touches the snapshot and checkpoint. References and idle
-// callbacks span streams, so they use the runtime mutex.
-type Activation struct {
-	id       int64
-	token    ownership.Token
-	Window   ownership.Window
-	retired  atomic.Bool
-	readers  activation.ReadGate
-	refs     int
-	idle     *time.Timer
-	repair   *time.Timer
-	state    State
-	pending  *checkpoint
-	deadline time.Time
-}
-
-func (a *Activation) Token() ownership.Token { return a.token }
-
 func NewRuntime(store Store, report func(int64, error)) *Runtime {
-	return &Runtime{store: store, group: actor.New[address](maxActive, actorDepth), report: report,
-		cold: make(chan struct{}, 64), active: make(map[int64]*Activation)}
+	r := &Runtime{
+		store:  store,
+		report: report,
+	}
+	r.host = activation.New(activation.Config{
+		Scope:        spaceScope,
+		Kind:         "room",
+		MaxActive:    maxActive,
+		ActorDepth:   actorDepth,
+		ColdLimit:    64,
+		WriteTimeout: writeTimeout,
+		StopTimeout:  stopCheckpointTimeout,
+		IdleDelay:    idleDelay,
+	}, activation.Hooks[spaceData]{
+		Validate: func(slot *activation.Slot[spaceData]) bool {
+			return r.store.Valid(slot.Token)
+		},
+		OnRetire: func(slot *activation.Slot[spaceData], _ error) {
+			if slot.State.repair != nil {
+				slot.State.repair.Stop()
+				slot.State.repair = nil
+			}
+			slot.State.cancelCheckpoint()
+		},
+		Release: func(ctx context.Context, slot *activation.Slot[spaceData]) error {
+			if slot.State.pending != nil {
+				if err := r.commit(ctx, slot.State.owner, slot.State.state); err != nil {
+					return err
+				}
+			}
+			relCtx, cancel := context.WithTimeout(ctx, writeTimeout)
+			defer cancel()
+			return r.store.Release(relCtx, slot.ID, slot.Token, slot.State.state.Version)
+		},
+		OnIdleError: func(id int64, err error) {
+			r.report(id, err)
+		},
+		OnStopError: func(id int64, err error) {
+			r.report(id, err)
+		},
+	})
+	return r
 }
 
 func (s State) clone() State {
@@ -96,7 +145,7 @@ func (s State) projectDetail(uid int64) State {
 }
 
 func (r *Runtime) Valid(a *Activation) bool {
-	return a != nil && !a.retired.Load() && r.store.Valid(a.token)
+	return a != nil && r.host.Valid(a.slot)
 }
 
 func (r *Runtime) Bind(ctx context.Context, id int64, create bool) (*Activation, error) {
@@ -104,26 +153,23 @@ func (r *Runtime) Bind(ctx context.Context, id int64, create bool) (*Activation,
 		return nil, ErrInvalid
 	}
 	var a *Activation
-	err := r.do(ctx, roomAddress(id), func() error {
-		r.mu.Lock()
-		a = r.active[id]
-		r.mu.Unlock()
-		if a == nil {
+	err := r.do(ctx, id, func() error {
+		if slot := r.host.Lookup(id); slot != nil {
+			if slot.Retired.Load() {
+				return ownership.ErrUnknown
+			}
+			a = slot.State.owner
+		} else {
 			var err error
 			a, err = r.acquire(ctx, id, create)
 			if err != nil {
 				return err
 			}
-		} else if a.retired.Load() {
-			return ownership.ErrUnknown
 		}
 		if !r.Valid(a) {
 			return ownership.ErrFenced
 		}
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		a.cancelIdleLocked()
-		a.refs++
+		r.host.Attach(a.slot)
 		return nil
 	})
 	if err != nil {
@@ -133,149 +179,76 @@ func (r *Runtime) Bind(ctx context.Context, id int64, create bool) (*Activation,
 }
 
 func (r *Runtime) acquire(ctx context.Context, id int64, create bool) (*Activation, error) {
-	select {
-	case r.cold <- struct{}{}:
-		defer func() { <-r.cold }()
-	default:
+	if !r.host.TryAcquireCold() {
 		return nil, actor.ErrBusy
 	}
-	// Reserve capacity before I/O. Only this key's actor may publish the slot.
-	r.mu.Lock()
-	if len(r.active) >= maxActive {
-		r.mu.Unlock()
+	defer r.host.ReleaseCold()
+
+	slot, ok := r.host.ReserveSlot(id)
+	if !ok {
 		return nil, actor.ErrBusy
 	}
-	a := &Activation{id: id}
-	r.active[id] = a
-	r.mu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	a := &Activation{slot: slot}
+	slot.State.owner = a
+	slot.Published.Store(true)
+
+	writeCtx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
-	t, s, err := r.store.Acquire(ctx, id, create)
+	t, s, err := r.store.Acquire(writeCtx, id, create)
 	if err != nil {
 		if errors.Is(err, ownership.ErrUnknown) {
-			a.retired.Store(true)
+			r.host.PinRetired(slot)
 		} else {
-			r.mu.Lock()
-			delete(r.active, id)
-			r.mu.Unlock()
+			r.host.DeleteSlot(slot)
 		}
 		return nil, err
 	}
-	a.token, a.state = t, s
+	slot.Token = t
+	slot.State.state = s
 	if s.ID != id || s.Version < 0 || s.Closed || !r.Valid(a) {
-		return nil, r.retire(a, ownership.ErrFenced)
+		return nil, r.host.Retire(slot, ownership.ErrFenced)
 	}
 	if s.Version > 0 {
-		r.project(ctx, a)
+		r.project(writeCtx, a)
 	}
-	if err := ctx.Err(); err != nil {
-		r.mu.Lock()
-		r.startIdle(a)
-		r.mu.Unlock()
+	if err := writeCtx.Err(); err != nil {
+		r.host.StartIdle(slot)
 		return nil, err
 	}
 	return a, nil
 }
 
 func (r *Runtime) Unbind(a *Activation) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	a.refs--
-	if a.refs == 0 && !a.retired.Load() {
-		r.startIdle(a)
-	}
-}
-
-func (r *Runtime) startIdle(a *Activation) {
-	var timer *time.Timer
-	timer = time.AfterFunc(idleDelay, func() {
-		entered := false
-		err := r.do(context.Background(), roomAddress(a.id), func() error {
-			entered = true
-			r.mu.Lock()
-			current := a.idle == timer && a.refs == 0 && r.active[a.id] == a
-			r.mu.Unlock()
-			if !current {
-				return nil
-			}
-			return r.unload(context.Background(), a)
-		})
-		if err == nil || (!entered && errors.Is(err, actor.ErrStopped)) {
-			return
-		}
-		if entered || !errors.Is(err, actor.ErrBusy) {
-			r.report(a.id, err)
-			return
-		}
-		r.mu.Lock()
-		if a.idle == timer {
-			timer.Reset(time.Second)
-		}
-		r.mu.Unlock()
-	})
-	a.idle = timer
-}
-
-func (r *Runtime) retire(a *Activation, err error) error {
-	a.retired.Store(true)
-	if a.repair != nil {
-		a.repair.Stop()
-		a.repair = nil
-	}
-	a.cancelCheckpoint()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	a.cancelIdleLocked()
-	// Keep unconfirmed operations pinned. Only the owner store can resolve them.
-	resolved := err == nil || errors.Is(err, ownership.ErrFenced) || errors.Is(err, ownership.ErrClosed)
-	if resolved && r.active[a.id] == a {
-		delete(r.active, a.id)
-	}
-	return err
-}
-
-func (a *Activation) cancelIdleLocked() {
-	if a.idle != nil {
-		a.idle.Stop()
-		a.idle = nil
-	}
-}
-
-func (a *Activation) cancelCheckpoint() {
-	if a.pending != nil {
-		a.pending.timer.Stop()
-		a.pending.cancel()
-		a.pending = nil
-	}
+	r.host.Unbind(a.slot)
 }
 
 func (r *Runtime) commit(ctx context.Context, a *Activation, next State) error {
-	a.cancelCheckpoint()
+	a.slot.State.cancelCheckpoint()
 	if !r.Valid(a) {
-		return r.retire(a, ownership.ErrFenced)
+		return r.host.Retire(a.slot, ownership.ErrFenced)
 	}
-	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	writeCtx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
-	if err := r.store.Save(ctx, a.token, next); err != nil {
-		return r.retire(a, err)
+	if err := r.store.Save(writeCtx, a.slot.Token, next); err != nil {
+		return r.host.Retire(a.slot, err)
 	}
 	if !r.Valid(a) {
-		return r.retire(a, ownership.ErrFenced)
+		return r.host.Retire(a.slot, ownership.ErrFenced)
 	}
 	next.Version++
-	a.state = next
+	a.slot.State.state = next
 	return nil
 }
 
 func (r *Runtime) stage(a *Activation, s State) {
-	a.state = s
-	if a.pending != nil {
+	a.slot.State.state = s
+	if a.slot.State.pending != nil {
 		return
 	}
-	a.deadline = time.Now().Add(checkpointDelay)
+	a.slot.State.deadline = time.Now().Add(checkpointDelay)
 	pending := new(checkpoint)
 	pending.wake, pending.cancel = context.WithCancel(context.Background())
-	a.pending = pending
+	a.slot.State.pending = pending
 	pending.timer = time.AfterFunc(checkpointDelay, func() { r.checkpoint(a, pending) })
 }
 
@@ -288,13 +261,12 @@ type checkpoint struct {
 func (r *Runtime) checkpoint(a *Activation, p *checkpoint) {
 	for {
 		entered := false
-		err := r.do(p.wake, roomAddress(a.id), func() error {
+		err := r.do(p.wake, a.slot.ID, func() error {
 			entered = true
-			if a.pending != p {
+			if a.slot.State.pending != p {
 				return nil
 			}
-			// Commit cancels this wakeup before saving.
-			return r.commit(context.Background(), a, a.state)
+			return r.commit(context.Background(), a, a.slot.State.state)
 		})
 		if err == nil {
 			return
@@ -303,13 +275,12 @@ func (r *Runtime) checkpoint(a *Activation, p *checkpoint) {
 			return
 		}
 		if entered || !errors.Is(err, actor.ErrBusy) {
-			r.report(a.id, err)
+			r.report(a.slot.ID, err)
 			return
 		}
-		if a.retired.Load() {
+		if a.slot.Retired.Load() {
 			return
 		}
-		// An occupied queue also checks the deadline before each command.
 		select {
 		case <-p.wake.Done():
 			return
@@ -319,15 +290,15 @@ func (r *Runtime) checkpoint(a *Activation, p *checkpoint) {
 }
 
 func (r *Runtime) run(ctx context.Context, a *Activation, fn func() error) error {
-	if a == nil {
+	if a == nil || a.slot == nil {
 		return ownership.ErrFenced
 	}
-	return r.do(ctx, roomAddress(a.id), func() error {
+	return r.do(ctx, a.slot.ID, func() error {
 		if !r.Valid(a) {
 			return ownership.ErrFenced
 		}
-		if a.pending != nil && !time.Now().Before(a.deadline) {
-			if err := r.commit(context.Background(), a, a.state); err != nil {
+		if a.slot.State.pending != nil && !time.Now().Before(a.slot.State.deadline) {
+			if err := r.commit(context.Background(), a, a.slot.State.state); err != nil {
 				return err
 			}
 		}
@@ -342,54 +313,45 @@ func (r *Runtime) run(ctx context.Context, a *Activation, fn func() error) error
 	})
 }
 
-// Projection needs only committed room identity and open/closed status.
 func (r *Runtime) project(ctx context.Context, a *Activation) {
-	if !r.Valid(a) || a.state.Version == 0 {
+	if !r.Valid(a) || a.slot.State.state.Version == 0 {
 		return
 	}
-	r.store.Project(ctx, a.token, State{ID: a.id, Version: a.state.Version, Closed: a.state.Closed})
-	if a.state.Closed {
-		if a.repair != nil {
-			a.repair.Stop()
-			a.repair = nil
+	r.store.Project(ctx, a.slot.Token, State{ID: a.slot.ID, Version: a.slot.State.state.Version, Closed: a.slot.State.state.Closed})
+	if a.slot.State.state.Closed {
+		if a.slot.State.repair != nil {
+			a.slot.State.repair.Stop()
+			a.slot.State.repair = nil
 		}
 		return
 	}
-	if a.repair == nil {
-		// Spread repair attempts across 30 seconds even after a mass reconnect.
+	if a.slot.State.repair == nil {
 		delay := time.Minute + rand.N(30*time.Second)
-		a.repair = time.AfterFunc(delay, func() { r.repair(a) })
+		a.slot.State.repair = time.AfterFunc(delay, func() { r.repair(a) })
 	}
 }
 
 func (r *Runtime) repair(a *Activation) {
 	for {
-		err := r.do(context.Background(), roomAddress(a.id), func() error {
-			if !r.Valid(a) || a.state.Closed {
+		err := r.do(context.Background(), a.slot.ID, func() error {
+			if !r.Valid(a) || a.slot.State.state.Closed {
 				return nil
 			}
-			a.repair = nil
+			a.slot.State.repair = nil
 			r.project(context.Background(), a)
 			return nil
 		})
-		if !errors.Is(err, actor.ErrBusy) || a.retired.Load() {
+		if !errors.Is(err, actor.ErrBusy) || a.slot.Retired.Load() {
 			return
 		}
 		time.Sleep(time.Second)
 	}
 }
 
-// Count running and waiting reads together, leaving one slot for other work.
-func (a *Activation) admitRead() bool {
-	return a.readers.Admit(actorDepth - 1)
-}
-
 func (r *Runtime) Load(ctx context.Context, a *Activation) (State, error) {
 	return r.load(ctx, a, 0)
 }
 
-// LoadDetail projects a room detail snapshot for uid before cloning slices.
-// It is intended only for Detail reads after caller identity and binding are verified.
 func (r *Runtime) LoadDetail(ctx context.Context, a *Activation, uid int64) (State, error) {
 	if uid <= 0 {
 		return State{}, ErrInvalid
@@ -398,26 +360,26 @@ func (r *Runtime) LoadDetail(ctx context.Context, a *Activation, uid int64) (Sta
 }
 
 func (r *Runtime) load(ctx context.Context, a *Activation, uid int64) (State, error) {
-	if a == nil {
+	if a == nil || a.slot == nil {
 		return State{}, ownership.ErrFenced
 	}
 	if err := ctx.Err(); err != nil {
 		return State{}, err
 	}
-	if !a.admitRead() {
+	if !a.slot.Admit(actorDepth - 1) {
 		if !r.Valid(a) {
 			return State{}, ownership.ErrFenced
 		}
 		return State{}, ErrReadBusy
 	}
-	defer a.readers.Release()
+	defer a.slot.Release()
 
 	var out State
 	err := r.run(ctx, a, func() error {
-		if a.state.Version == 0 {
+		if a.slot.State.state.Version == 0 {
 			return ErrMissing
 		}
-		s := a.state
+		s := a.slot.State.state
 		if uid > 0 {
 			s = s.projectDetail(uid)
 		}
@@ -428,12 +390,12 @@ func (r *Runtime) load(ctx context.Context, a *Activation, uid int64) (State, er
 }
 
 func (r *Runtime) Execute(ctx context.Context, a *Activation, c Command, now int64) (State, error) {
-	if a == nil || c.ID != a.id || c.Actor <= 0 {
+	if a == nil || a.slot == nil || c.ID != a.slot.ID || c.Actor <= 0 {
 		return State{}, ErrInvalid
 	}
 	var out State
 	err := r.run(ctx, a, func() error {
-		s := a.state
+		s := a.slot.State.state
 		if s.Version == 0 && c.Action != Create {
 			return ErrMissing
 		}
@@ -442,9 +404,8 @@ func (r *Runtime) Execute(ctx context.Context, a *Activation, c Command, now int
 			return err
 		}
 		if changed {
-			s.Version = a.state.Version
+			s.Version = a.slot.State.state.Version
 			if c.Action == Create || c.Action == Close {
-				// Finish admitted critical writes even when the stream disappears.
 				if err := r.commit(context.WithoutCancel(ctx), a, s); err != nil {
 					return err
 				}
@@ -455,46 +416,18 @@ func (r *Runtime) Execute(ctx context.Context, a *Activation, c Command, now int
 		if c.Action == Create || c.Action == Close {
 			r.project(ctx, a)
 		}
-		out = a.state.clone()
+		out = a.slot.State.state.clone()
 		return nil
 	})
 	return out, err
 }
 
-func (r *Runtime) unload(ctx context.Context, a *Activation) error {
-	if a.retired.Load() {
-		return ownership.ErrUnknown
-	}
-	if !r.Valid(a) {
-		return r.retire(a, ownership.ErrFenced)
-	}
-	if a.pending != nil {
-		if err := r.commit(ctx, a, a.state); err != nil {
-			return err
-		}
-	}
-	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
-	defer cancel()
-	return r.retire(a, r.store.Release(ctx, a.id, a.token, a.state.Version))
-}
-
-// Stop closes admission, waits for accepted work, then starts the final budget.
 func (r *Runtime) Stop(ctx context.Context) error {
-	r.group.Stop()
-	ctx, cancel := context.WithTimeout(ctx, stopCheckpointTimeout)
-	defer cancel()
-	var result error
-	for _, a := range r.active {
-		if err := r.unload(ctx, a); err != nil {
-			r.report(a.id, err)
-			result = errors.Join(result, err)
-		}
-	}
-	return result
+	return r.host.Stop(ctx)
 }
 
-func (r *Runtime) do(ctx context.Context, addr address, fn func() error) error {
-	return r.group.Do(ctx, addr, func() error {
+func (r *Runtime) do(ctx context.Context, id int64, fn func() error) error {
+	return r.host.Do(ctx, id, func() error {
 		r.running.Add(1)
 		defer r.running.Add(-1)
 		defer r.completed.Add(1)
@@ -502,16 +435,22 @@ func (r *Runtime) do(ctx context.Context, addr address, fn func() error) error {
 	})
 }
 
-// Directory requests share shutdown admission but never occupy a room key.
+func (r *Runtime) doAddr(ctx context.Context, addr address, fn func() error) error {
+	return r.host.DoScoped(ctx, addr.Scope, addr.Kind, addr.Key, func() error {
+		r.running.Add(1)
+		defer r.running.Add(-1)
+		defer r.completed.Add(1)
+		return fn()
+	})
+}
+
 func (r *Runtime) List(ctx context.Context, uid int64, fn func() error) error {
 	if uid <= 0 {
 		return ErrInvalid
 	}
-	return r.do(ctx, address{Scope: spaceScope, Kind: "directory", Key: uid}, fn)
+	return r.doAddr(ctx, address{Scope: spaceScope, Kind: "directory", Key: uid}, fn)
 }
 
-// Probe the same admission path when idle. With work in flight require a
-// completed callback before reporting progress to the lease watchdog.
 func (r *Runtime) Watch(ctx context.Context, node ownership.Node) {
 	probe := address{Scope: spaceScope, Kind: "watchdog", Key: 1}
 	ticker := time.NewTicker(time.Second)
@@ -525,7 +464,7 @@ func (r *Runtime) Watch(ctx context.Context, node ownership.Node) {
 			if !node.Valid() {
 				return
 			}
-			err := r.group.Do(ctx, probe, func() error {
+			err := r.host.DoScoped(ctx, probe.Scope, probe.Kind, probe.Key, func() error {
 				n := r.completed.Load()
 				if r.running.Load() == 0 || n != previous {
 					ownership.Progress(node)

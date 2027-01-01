@@ -204,22 +204,22 @@ func TestLoadDetailInvalidUIDRejectedBeforeEnqueue(t *testing.T) {
 		defer release()
 		blocked := make(chan error, 1)
 		go func() {
-			blocked <- r.group.Do(ctx, roomAddress(a.id), func() error {
+			blocked <- r.host.Do(ctx, a.slot.ID, func() error {
 				<-hold
 				return nil
 			})
 		}()
 		synctest.Wait()
 
-		a.readers.Store(actorDepth - 1)
+		a.slot.Store(actorDepth - 1)
 		for _, badUID := range []int64{0, -1, -99} {
 			got, err := r.LoadDetail(ctx, a, badUID)
 			if !errors.Is(err, ErrInvalid) || got.ID != 0 {
 				t.Fatalf("uid=%d: got (%+v, %v), want ErrInvalid", badUID, got, err)
 			}
 		}
-		if a.readers.Load() != actorDepth-1 || m.writes != 0 {
-			t.Fatalf("invalid uid touched admission or checkpoint: readers=%d writes=%d", a.readers.Load(), m.writes)
+		if a.slot.Load() != actorDepth-1 || m.writes != 0 {
+			t.Fatalf("invalid uid touched admission or checkpoint: readers=%d writes=%d", a.slot.Load(), m.writes)
 		}
 		if _, err := r.LoadDetail(ctx, nil, 0); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("nil activation with invalid uid: got %v, want ErrInvalid", err)
@@ -230,7 +230,7 @@ func TestLoadDetailInvalidUIDRejectedBeforeEnqueue(t *testing.T) {
 			t.Fatalf("canceled ctx with invalid uid: got %v, want ErrInvalid", err)
 		}
 
-		a.readers.Store(0)
+		a.slot.Store(0)
 		release()
 		if err := <-blocked; err != nil {
 			t.Fatalf("blocker: %v", err)
@@ -254,8 +254,8 @@ func TestLoadDetailCancellation(t *testing.T) {
 
 		canceled, cancel := context.WithCancel(ctx)
 		cancel()
-		if _, err := r.LoadDetail(canceled, a, 2); !errors.Is(err, context.Canceled) || a.readers.Load() != 0 {
-			t.Fatalf("pre-canceled: err=%v readers=%d", err, a.readers.Load())
+		if _, err := r.LoadDetail(canceled, a, 2); !errors.Is(err, context.Canceled) || a.slot.Load() != 0 {
+			t.Fatalf("pre-canceled: err=%v readers=%d", err, a.slot.Load())
 		}
 
 		hold := make(chan struct{})
@@ -263,7 +263,7 @@ func TestLoadDetailCancellation(t *testing.T) {
 		defer release()
 		blocker := make(chan error, 1)
 		go func() {
-			blocker <- r.group.Do(ctx, roomAddress(a.id), func() error {
+			blocker <- r.host.Do(ctx, a.slot.ID, func() error {
 				<-hold
 				return nil
 			})
@@ -285,8 +285,8 @@ func TestLoadDetailCancellation(t *testing.T) {
 		if err := <-blocker; err != nil {
 			t.Fatalf("blocker: %v", err)
 		}
-		if a.readers.Load() != 0 {
-			t.Fatalf("readers leaked after cancel: %d", a.readers.Load())
+		if a.slot.Load() != 0 {
+			t.Fatalf("readers leaked after cancel: %d", a.slot.Load())
 		}
 		if err := r.Stop(ctx); err != nil {
 			t.Fatalf("stop: %v", err)
@@ -310,7 +310,7 @@ func TestLoadDetailFencingPriority(t *testing.T) {
 			t.Fatalf("nil activation: got %v, want ErrFenced", err)
 		}
 
-		a.readers.Store(actorDepth - 1)
+		a.slot.Store(actorDepth - 1)
 		if _, err := r.LoadDetail(ctx, a, 2); !errors.Is(err, ErrReadBusy) || errors.Is(err, actor.ErrBusy) {
 			t.Fatalf("saturated valid activation: got %v, want ErrReadBusy", err)
 		}
@@ -320,9 +320,9 @@ func TestLoadDetailFencingPriority(t *testing.T) {
 		if _, err := r.LoadDetail(ctx, a, 2); !errors.Is(err, ownership.ErrFenced) {
 			t.Fatalf("saturated fenced activation: got %v, want ErrFenced", err)
 		}
-		a.readers.Store(0)
-		if _, err := r.LoadDetail(ctx, a, 2); !errors.Is(err, ownership.ErrFenced) || a.readers.Load() != 0 {
-			t.Fatalf("fenced activation: err=%v readers=%d", err, a.readers.Load())
+		a.slot.Store(0)
+		if _, err := r.LoadDetail(ctx, a, 2); !errors.Is(err, ownership.ErrFenced) || a.slot.Load() != 0 {
+			t.Fatalf("fenced activation: err=%v readers=%d", err, a.slot.Load())
 		}
 		if err := r.Stop(ctx); !errors.Is(err, ownership.ErrFenced) {
 			t.Fatalf("stop fenced runtime: got %v, want ErrFenced", err)
@@ -376,8 +376,8 @@ func TestLoadAndLoadDetailPostFenceSemantics(t *testing.T) {
 		if !errors.Is(err, ownership.ErrFenced) {
 			t.Fatalf("detail=%v post-fence err = %v, want ErrFenced", detail, err)
 		}
-		if got.ID != 42 || pa.readers.Load() != 0 {
-			t.Fatalf("detail=%v post-fence id=%d readers=%d", detail, got.ID, pa.readers.Load())
+		if got.ID != 42 || pa.slot.Load() != 0 {
+			t.Fatalf("detail=%v post-fence id=%d readers=%d", detail, got.ID, pa.slot.Load())
 		}
 		if detail {
 			assertStateLists(t, "detail post-fence", got, []Member{{UID: 1, JoinedAt: 100}, {UID: 2, JoinedAt: 101}}, nil, nil)

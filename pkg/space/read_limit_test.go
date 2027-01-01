@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/go-pantheon/roma/pkg/activation"
 	"github.com/go-pantheon/roma/pkg/actor"
 	"github.com/go-pantheon/roma/pkg/ownership"
 )
@@ -21,7 +22,7 @@ func dueRead(t *testing.T, store Store) (*Runtime, *Activation) {
 	if _, err := r.Execute(t.Context(), a, Command{ID: 42, Actor: 2, Action: Request}, 2); err != nil {
 		t.Fatal(err)
 	}
-	a.deadline = time.Now()
+	a.slot.State.deadline = time.Now()
 	return r, a
 }
 
@@ -56,7 +57,10 @@ func checkReadRefusal(t *testing.T, r *Runtime, a *Activation) {
 	default:
 		t.Fatal("64th read queued instead of being refused")
 	}
-	other := &Activation{id: 43, state: New(43, 1, 4, 1)}
+	otherSlot := &activation.Slot[spaceData]{ID: 43, State: spaceData{state: New(43, 1, 4, 1)}}
+	other := &Activation{slot: otherSlot}
+	otherSlot.State.owner = other
+	otherSlot.Published.Store(true)
 	if s, err := r.Load(t.Context(), other); err != nil || s.ID != 43 {
 		t.Fatal("read limit crossed activations", s, err)
 	}
@@ -122,7 +126,7 @@ func TestReadLimitReservesWrite(t *testing.T) {
 		if err != nil || !slices.Equal(s.Requests, []int64{2, 3}) {
 			t.Fatal(s, err)
 		}
-		if n := a.readers.Count(); n != 0 {
+		if n := a.slot.Count(); n != 0 {
 			t.Fatal("readers after drain", n)
 		}
 		if err := r.Stop(ctx); err != nil {
@@ -143,7 +147,7 @@ func TestReadCheckpointFailure(t *testing.T) {
 			if _, err := r.Load(t.Context(), a); !errors.Is(err, ownership.ErrFenced) || m.writes != 1 {
 				t.Fatal("reused retired activation", err, m.writes)
 			}
-			if n := a.readers.Count(); n != 0 {
+			if n := a.slot.Count(); n != 0 {
 				t.Fatal("readers after checkpoint failure and fencing", n)
 			}
 		}
@@ -154,14 +158,27 @@ func TestReadActorRejection(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	r := NewRuntime(&memory{value: New(42, 1, 4, 1)}, func(_ int64, err error) { t.Error(err) })
-	r.group = actor.New[address](1, 1)
+	r.host = activation.New(activation.Config{
+		Scope:        spaceScope,
+		Kind:         "room",
+		MaxActive:    1,
+		ActorDepth:   1,
+		ColdLimit:    64,
+		WriteTimeout: writeTimeout,
+		StopTimeout:  stopCheckpointTimeout,
+		IdleDelay:    idleDelay,
+	}, activation.Hooks[spaceData]{
+		Validate: func(slot *activation.Slot[spaceData]) bool {
+			return r.store.Valid(slot.Token)
+		},
+	})
 	a := mustBind(t, r, 42)
-	err := r.group.Do(ctx, roomAddress(a.id), func() error {
+	err := r.host.Do(ctx, a.slot.ID, func() error {
 		_, err := r.Load(ctx, a)
 		return err
 	})
-	if !errors.Is(err, actor.ErrBusy) || errors.Is(err, ErrReadBusy) || a.readers.Count() != 0 {
-		t.Fatal("actor refusal", err, a.readers.Count())
+	if !errors.Is(err, actor.ErrBusy) || errors.Is(err, ErrReadBusy) || a.slot.Count() != 0 {
+		t.Fatal("actor refusal", err, a.slot.Count())
 	}
 	if s, err := r.Load(ctx, a); err != nil || s.ID != 42 {
 		t.Fatal(s, err)

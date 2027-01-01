@@ -1,7 +1,9 @@
 package guild
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -332,7 +334,38 @@ func (s State) applyTransferLeader(actorUID, targetUID int64) (State, bool, byte
 	return next, true, CodeOK
 }
 
+// WriteV1Enabled reports whether stage-1 rolling-upgrade mode is enabled
+// (read v2 lazily, write v1-compatible BSON, reject v2 mutations).
+func WriteV1Enabled() (bool, error) {
+	raw, ok := os.LookupEnv(EnvWriteV1)
+	if !ok || raw == "0" {
+		return false, nil
+	}
+	if raw == "1" {
+		return true, nil
+	}
+	return false, errors.New("invalid PANTHEON_GUILD_WRITE_V1")
+}
+
 func toSaveSet(s State) bson.M {
+	return toSaveSetForMode(s, false)
+}
+
+func toSaveSetForMode(s State, writeV1 bool) bson.M {
+	if writeV1 {
+		members := make(bson.A, 0, len(s.Members))
+		for _, m := range s.Members {
+			members = append(members, bson.M{"uid": m.UID, "sid": m.SID})
+		}
+		applicants := make(bson.A, 0, len(s.Applicants))
+		for _, a := range s.Applicants {
+			applicants = append(applicants, bson.M{"uid": a.UID, "sid": a.SID})
+		}
+		return bson.M{
+			"members":    members,
+			"applicants": applicants,
+		}
+	}
 	if s.SchemaVersion < SchemaVersionV2 {
 		return bson.M{
 			"leader":     s.Leader,

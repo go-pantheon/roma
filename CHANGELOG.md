@@ -3,6 +3,12 @@
 本文件归档历史迭代变更记录、演示入口子命令与回退基线。
 现行系统结构与契约见 [docs/architecture.md](docs/architecture.md)，关键跨服务决策见 [docs/adr/](docs/adr/)。
 
+## R89.1–R89.3（2027-01-01）
+
+- 正式服务启动接线：`app/player` Wire 接入 `ProvideTimerStore` / `ProvideUserUseCaseWithTimers`（受 `cleanup` 优雅停止）并收敛 `NewDeliveryStore` 至 `startup.LoadRuntimeConfigFromEnv()`；`app/room` Wire 接入 `guild.NewProductionWithDirectory`（注入 `RedisDirectory` 与 `SweepActiveExpiredApplicants` 周期扫描）并收敛 `guild.Enabled()` 至 `LoadRuntimeConfigFromEnv()`。
+- Room→Janus 双向公会下行：`app/room/internal/intra/service` 实现线程安全 `guildStreams` hub 与有界 `pushCh` 泵协程（在发送泵内单调分配 `Index`），注入 `guild.Runtime.SetDownlinkPublisher`，配合 Janus `base/link.go` 围栏校验接收 `GuildV2SeqPostMessage` 主动下推帧。
+- 依赖与骨架收口：同步 `deps/fabrica-util` 至 `ec74a16`（含 `compress.DecompressLimit` 与 64 KiB 池上限）；公会新增 `PANTHEON_GUILD_WRITE_V1` 阶段 1 滚动写入兼容开关；`pkg/space/runtime.go` 全面迁入共享泛型 `pkg/activation.Host`。
+
 ## R88（2026-12-31）
 
 - 多区服多实例与 Broadcaster 扩容复用：

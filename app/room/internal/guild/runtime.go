@@ -58,8 +58,17 @@ type Runtime struct {
 	authReader   func(ctx context.Context, id int64) (State, error)
 	downlink     DownlinkPublisher
 	applicantTTL time.Duration
+	writeV1      atomic.Bool
 	drain        func()
 	drainErr     error
+}
+
+// SetWriteV1 enables or disables stage-1 rolling-upgrade mode (write v1 BSON,
+// reject v2 mutations, lazily read v2 documents).
+func (r *Runtime) SetWriteV1(v bool) {
+	if r != nil {
+		r.writeV1.Store(v)
+	}
 }
 
 // SetApplicantTTL configures the TTL applied to newly created v2 applications.
@@ -492,7 +501,7 @@ func (b *Binding) executeLocked(ctx context.Context, seq int32, targetUID int64)
 	return encodeOK(b.a.State, b.uid), nil
 }
 
-func (b *Binding) executeV2Locked(ctx context.Context, seq int32, data []byte) ([]byte, error) {
+func (b *Binding) executeV2Locked(ctx context.Context, seq int32, data []byte) ([]byte, error) { //nolint:gocognit // v2 dispatch, rolling write-v1 guard, and downlink emission
 	if !b.Valid() {
 		return nil, ownership.ErrFenced
 	}
@@ -507,6 +516,9 @@ func (b *Binding) executeV2Locked(ctx context.Context, seq int32, data []byte) (
 		if !b.Valid() {
 			return nil, ownership.ErrFenced
 		}
+		return encodeV2Error(CodeUnavailable), nil
+	}
+	if b.rt.writeV1.Load() && seq != SeqV2Detail && seq != SeqV2ListMessages {
 		return encodeV2Error(CodeUnavailable), nil
 	}
 	if s.Version == 0 && seq != SeqV2Create {
@@ -596,7 +608,7 @@ func (r *Runtime) commit(ctx context.Context, a *guildSlot, next State) error {
 		return r.host.Retire(a, ownership.ErrFenced)
 	}
 	writeCtx, cancel := context.WithTimeout(ctx, r.host.WriteTimeout())
-	err := r.store.Save(writeCtx, a.ID, a.Token, a.State.Version, toSaveSet(next))
+	err := r.store.Save(writeCtx, a.ID, a.Token, a.State.Version, toSaveSetForMode(next, r.writeV1.Load()))
 	cancel()
 	if err != nil {
 		return r.host.Retire(a, err)

@@ -51,7 +51,7 @@ func checkIdleStoreError(t *testing.T, op string, cause error) {
 	a := mustBind(t, r, 42)
 	// Let an admitted command finish after disconnect, just before idle expiry.
 	done := make(chan error, 1)
-	err := r.group.Do(ctx, roomAddress(42), func() error {
+	err := r.host.Do(ctx, 42, func() error {
 		go func() {
 			_, err := r.Execute(ctx, a, Command{ID: 42, Actor: 2, Action: Request}, 2)
 			done <- err
@@ -173,7 +173,7 @@ func TestIdleFullQueueRetriesOnlyHotRoom(t *testing.T) {
 		r := NewRuntime(m, func(_ int64, err error) { t.Error(err) })
 		hot := mustBind(t, r, 42)
 		reads := make(chan error, actorDepth-1)
-		err := r.group.Do(ctx, roomAddress(42), func() error {
+		err := r.host.Do(ctx, 42, func() error {
 			for range actorDepth - 1 {
 				go func() {
 					_, err := r.LoadDetail(ctx, hot, 1)
@@ -182,15 +182,16 @@ func TestIdleFullQueueRetriesOnlyHotRoom(t *testing.T) {
 			}
 			expectQueued(t, reads)
 			r.Unbind(hot)
-			timer := hot.idle
+			_, timer := r.host.SlotState(hot.slot)
 			time.Sleep(30 * time.Second)
 			synctest.Wait()
-			require.Same(t, timer, hot.idle)
+			_, timerAfter := r.host.SlotState(hot.slot)
+			require.Same(t, timer, timerAfter)
 			_, err := r.Bind(ctx, 42, false)
 			require.ErrorIs(t, err, actor.ErrBusy)
 			other := roomAddress(42)
 			other.Scope = "other"
-			require.NoError(t, r.do(ctx, other, func() error { return nil }))
+			require.NoError(t, r.doAddr(ctx, other, func() error { return nil }))
 			require.NoError(t, r.List(ctx, 42, func() error { return nil }))
 			cold, err := r.Bind(ctx, 43, false)
 			require.NoError(t, err)
@@ -221,7 +222,7 @@ func TestIdleStoppedQueueLeavesReleaseToStop(t *testing.T) {
 		m := &memory{value: New(42, 1, 1, 1)}
 		r := NewRuntime(m, func(_ int64, err error) { t.Error(err) })
 		r.Unbind(mustBind(t, r, 42))
-		r.group.Stop()
+		r.host.StopGroup()
 		time.Sleep(idleDelay + time.Second)
 		synctest.Wait()
 		assertMemoryCounts(t, m, 1, 1, 0, 0)

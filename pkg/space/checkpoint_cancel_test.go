@@ -135,7 +135,7 @@ func checkCheckpointBindSlot(t *testing.T, queued bool) {
 		go read()
 	}
 	synctest.Wait()
-	require.EqualValues(t, 63, a.readers.Load())
+	require.EqualValues(t, 63, a.slot.Load())
 	require.Empty(t, reads)
 
 	type binding struct {
@@ -170,7 +170,7 @@ func checkCheckpointBindSlot(t *testing.T, queued bool) {
 		time.Sleep(10 * time.Millisecond)
 		synctest.Wait()
 	}
-	require.EqualValues(t, 63, a.readers.Load())
+	require.EqualValues(t, 63, a.slot.Load())
 	waiting := bind()
 	select {
 	case early := <-waiting:

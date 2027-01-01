@@ -59,13 +59,13 @@ func newBindCancelStore() *bindCancelStore {
 }
 
 func snapshotRuntimeSlot(r *Runtime) (a *Activation, activeCount, refs int, hasIdle bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	a = r.active[bindCancelRoomID]
-	activeCount = len(r.active)
-	if a != nil {
-		refs = a.refs
-		hasIdle = a.idle != nil
+	slot := r.host.Lookup(bindCancelRoomID)
+	activeCount = r.host.ActiveCount()
+	if slot != nil {
+		a = slot.State.owner
+		var idle *time.Timer
+		refs, idle = r.host.SlotState(slot)
+		hasIdle = idle != nil
 	}
 	return a, activeCount, refs, hasIdle
 }
@@ -73,8 +73,8 @@ func snapshotRuntimeSlot(r *Runtime) (a *Activation, activeCount, refs int, hasI
 func activationHasRepair(t *testing.T, r *Runtime, a *Activation) bool {
 	t.Helper()
 	var hasRepair bool
-	err := r.group.Do(t.Context(), roomAddress(a.id), func() error {
-		hasRepair = a.repair != nil
+	err := r.host.Do(t.Context(), a.slot.ID, func() error {
+		hasRepair = a.slot.State.repair != nil
 		return nil
 	})
 	require.NoError(t, err)
@@ -109,7 +109,7 @@ func setupProjectCancel(t *testing.T) (*Runtime, *bindCancelStore, *Activation, 
 	require.Equal(t, 1, activeCount)
 	require.Zero(t, refs)
 	require.True(t, hasIdle)
-	require.Empty(t, r.cold)
+	require.Zero(t, r.host.ColdLen())
 	require.True(t, activationHasRepair(t, r, resident))
 
 	origToken := resident.Token()
@@ -171,7 +171,7 @@ func testBindCancelAcquireCanceled(t *testing.T) {
 	got, activeCount, _, _ := snapshotRuntimeSlot(r)
 	require.Nil(t, got)
 	require.Zero(t, activeCount)
-	require.Empty(t, r.cold)
+	require.Zero(t, r.host.ColdLen())
 
 	rebound, err := r.Bind(t.Context(), bindCancelRoomID, false)
 	require.NoError(t, err)
@@ -211,9 +211,9 @@ func testBindCancelAcquireUnknown(t *testing.T) {
 
 	pinned, activeCount, _, _ := snapshotRuntimeSlot(r)
 	require.NotNil(t, pinned)
-	require.True(t, pinned.retired.Load())
+	require.True(t, pinned.slot.Retired.Load())
 	require.Equal(t, 1, activeCount)
-	require.Empty(t, r.cold)
+	require.Zero(t, r.host.ColdLen())
 
 	again, err := r.Bind(t.Context(), bindCancelRoomID, false)
 	require.Nil(t, again)

@@ -191,3 +191,46 @@ func TestGuildV2ContextCancelledReturnsError(t *testing.T) {
 	_, err = b.Execute(ctx, SeqV2Create, mustMarshalProto(t, &climsg.CSGuildCreate{}))
 	require.ErrorIs(t, err, context.Canceled)
 }
+
+func TestGuildRollingWriteV1ToV2Transition(t *testing.T) {
+	t.Parallel()
+	node := newFakeNode("boot-write-v1")
+	store := newMemoryStore(node)
+	rt := New(store, node)
+	rt.SetWriteV1(true)
+	defer func() { require.NoError(t, rt.Stop(t.Context())) }()
+
+	// Stage 1: v1 create writes v1-only BSON (no schema_version).
+	g, err := rt.Bind(t.Context(), 991, 1, 1, true)
+	require.NoError(t, err)
+	defer g.Close()
+	rawV1, err := g.Execute(t.Context(), SeqCreate, []byte{1})
+	require.NoError(t, err)
+	require.Equal(t, CodeOK, rawV1[1])
+
+	store.mu.Lock()
+	_, hasSchemaVer := store.docs[991]["schema_version"]
+	store.mu.Unlock()
+	require.False(t, hasSchemaVer)
+
+	// Stage 1: v2 mutation is rejected with UNAVAILABLE, v2 Detail read still works.
+	bad := execV2(t, g, SeqV2Apply, mustMarshalProto(t, &climsg.CSGuildApply{}))
+	require.Equal(t, climsg.GuildCode_GUILD_CODE_UNAVAILABLE, bad.Code)
+	det := execV2(t, g, SeqV2Detail, mustMarshalProto(t, &climsg.CSGuildDetail{}))
+	require.Equal(t, climsg.GuildCode_GUILD_CODE_OK, det.Code)
+	require.Equal(t, int64(1), det.LeaderUid)
+
+	// Stage 2: flip writeV1 off -> v2 mutations succeed and persist schema_version=2.
+	rt.SetWriteV1(false)
+	app, err := rt.Bind(t.Context(), 991, 2, 1, false)
+	require.NoError(t, err)
+	defer app.Close()
+	okApp := execV2(t, app, SeqV2Apply, mustMarshalProto(t, &climsg.CSGuildApply{}))
+	require.Equal(t, climsg.GuildCode_GUILD_CODE_OK, okApp.Code)
+
+	store.mu.Lock()
+	sv, hasSchemaVer := store.docs[991]["schema_version"]
+	store.mu.Unlock()
+	require.True(t, hasSchemaVer)
+	require.Equal(t, SchemaVersionV2, sv)
+}

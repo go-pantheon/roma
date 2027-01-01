@@ -113,6 +113,7 @@ type Hooks[S any] struct {
 	Release     func(ctx context.Context, slot *Slot[S]) error
 	OnRetire    func(slot *Slot[S], err error)
 	OnIdleError func(id int64, err error)
+	OnStopError func(id int64, err error)
 }
 
 type address = actor.Address[string, int64]
@@ -165,6 +166,39 @@ func (h *Host[S]) Stopped() bool {
 // Do runs fn serialized under the actor queue for id.
 func (h *Host[S]) Do(ctx context.Context, id int64, fn func() error) error {
 	return h.group.Do(ctx, h.addr(id), fn)
+}
+
+// DoScoped runs fn serialized under an arbitrary (scope, kind, key) address
+// sharing this Host's actor group and Stop drain admission.
+func (h *Host[S]) DoScoped(ctx context.Context, scope, kind string, key int64, fn func() error) error {
+	return h.group.Do(ctx, address{Scope: scope, Kind: kind, Key: key}, fn)
+}
+
+// ActiveCount returns the current number of resident (including pinned) slots.
+func (h *Host[S]) ActiveCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.active)
+}
+
+// ColdLen returns the current number of in-flight cold loads.
+func (h *Host[S]) ColdLen() int {
+	return len(h.cold)
+}
+
+// StopGroup closes actor group admission without yet unloading active slots.
+func (h *Host[S]) StopGroup() {
+	h.group.Stop()
+}
+
+// SlotState returns the current ref count and idle timer pointer for slot.
+func (h *Host[S]) SlotState(slot *Slot[S]) (refs int, idle *time.Timer) {
+	if slot == nil {
+		return 0, nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slot.Refs, slot.idle
 }
 
 // Lookup returns the current slot pointer for id (or nil).
@@ -352,6 +386,9 @@ func (h *Host[S]) Stop(ctx context.Context) error {
 	var result error
 	for _, slot := range pending {
 		if err := h.Unload(stopCtx, slot); err != nil {
+			if h.hooks.OnStopError != nil {
+				h.hooks.OnStopError(slot.ID, err)
+			}
 			result = errors.Join(result, err)
 		}
 	}

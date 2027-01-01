@@ -27,6 +27,7 @@ import (
 
 const (
 	EnvEnabled          = "PANTHEON_GUILD"
+	EnvWriteV1          = "PANTHEON_GUILD_WRITE_V1"
 	EnvMongoSource      = "PANTHEON_GUILD_MONGO_SOURCE"
 	EnvCollectionUUID   = "PANTHEON_GUILD_UUID"
 	PrimaryDatabaseName = "pantheon"
@@ -342,6 +343,12 @@ func openProductionWithHealth(
 		return verifyDependency(pctx, client, wantUUID)
 	}
 	rt := NewWithProbe(store, node, probe, healthOpts)
+	writeV1, err := WriteV1Enabled()
+	if err != nil {
+		disconnectClient(client)
+		return nil, nil, err
+	}
+	rt.SetWriteV1(writeV1)
 	cleanup := sync.OnceFunc(func() {
 		rt.Drain()
 		disconnectClient(client)

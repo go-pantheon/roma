@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/go-pantheon/roma/pkg/activation"
 	"github.com/go-pantheon/roma/pkg/actor"
 	"github.com/go-pantheon/roma/pkg/ownership"
 )
@@ -18,11 +19,16 @@ func TestRoomAndDirectoryAddresses(t *testing.T) {
 	ctx := t.Context()
 	m := new(memory)
 	r := NewRuntime(m, func(_ int64, err error) { t.Error(err) })
-	r.group = actor.New[address](3, 1)
+	r.host = activation.New(activation.Config{
+		Scope: spaceScope, Kind: "room", MaxActive: 3, ActorDepth: 1,
+		ColdLimit: 64, WriteTimeout: writeTimeout, StopTimeout: stopCheckpointTimeout, IdleDelay: idleDelay,
+	}, activation.Hooks[spaceData]{
+		Validate: func(slot *activation.Slot[spaceData]) bool { return r.store.Valid(slot.Token) },
+	})
 	a := mustBind(t, r, 42)
 	err := r.run(ctx, a, func() error {
 		room := address{Scope: "space", Kind: "room", Key: 42}
-		if err := r.group.Do(ctx, room, func() error { return nil }); !errors.Is(err, actor.ErrBusy) {
+		if err := r.host.Do(ctx, room.Key, func() error { return nil }); !errors.Is(err, actor.ErrBusy) {
 			t.Fatalf("room did not occupy its ID: %v", err)
 		}
 		if _, err := r.Bind(ctx, 42, false); !errors.Is(err, actor.ErrBusy) {
@@ -30,14 +36,14 @@ func TestRoomAndDirectoryAddresses(t *testing.T) {
 		}
 		return r.List(ctx, 42, func() error {
 			dir := address{Scope: "space", Kind: "directory", Key: 42}
-			if err := r.group.Do(ctx, dir, func() error { return nil }); !errors.Is(err, actor.ErrBusy) {
+			if err := r.host.DoScoped(ctx, dir.Scope, dir.Kind, dir.Key, func() error { return nil }); !errors.Is(err, actor.ErrBusy) {
 				t.Fatalf("directory did not occupy its UID: %v", err)
 			}
 			return nil
 		})
 	})
-	if err != nil || m.value.ID != 42 || len(r.active) != 1 || r.active[42] != a || r.completed.Load() != 3 {
-		t.Fatal(err, m.value.ID, len(r.active), r.completed.Load())
+	if err != nil || m.value.ID != 42 || r.host.ActiveCount() != 1 || r.host.Lookup(42) != a.slot || r.completed.Load() != 3 {
+		t.Fatal(err, m.value.ID, r.host.ActiveCount(), r.completed.Load())
 	}
 	if err := r.Stop(ctx); err != nil {
 		t.Fatal(err)
@@ -62,7 +68,7 @@ func TestWatchUsesProbeWithoutCountingWork(t *testing.T) {
 		r := NewRuntime(nil, nil)
 		node := new(watchNode)
 		probe := address{Scope: "space", Kind: "watchdog", Key: 1}
-		err := r.group.Do(ctx, probe, func() error {
+		err := r.host.DoScoped(ctx, probe.Scope, probe.Kind, probe.Key, func() error {
 			go r.Watch(ctx, node)
 			time.Sleep(2500 * time.Millisecond)
 			synctest.Wait()
@@ -183,7 +189,7 @@ func TestStopStartsCheckpointBudgetAfterDrain(t *testing.T) {
 		r := NewRuntime(store, func(int64, error) {})
 		running := make(chan error, 1)
 		go func() {
-			running <- r.group.Do(t.Context(), roomAddress(1), func() error {
+			running <- r.host.Do(t.Context(), 1, func() error {
 				time.Sleep(drainTime)
 				return nil
 			})
@@ -191,10 +197,12 @@ func TestStopStartsCheckpointBudgetAfterDrain(t *testing.T) {
 		synctest.Wait()
 		queued := make(chan error, 1)
 		go func() {
-			queued <- r.group.Do(t.Context(), roomAddress(1), func() error {
+			queued <- r.host.Do(t.Context(), 1, func() error {
 				for id := int64(1); id <= 6; id++ {
-					a := &Activation{id: id}
-					r.active[id] = a
+					slot, _ := r.host.ReserveSlot(id)
+					a := &Activation{slot: slot}
+					slot.State.owner = a
+					slot.Published.Store(true)
 					r.stage(a, State{ID: id, Version: 1})
 				}
 				return nil
@@ -204,7 +212,8 @@ func TestStopStartsCheckpointBudgetAfterDrain(t *testing.T) {
 		stopped := make(chan error, 1)
 		go func() { stopped <- r.Stop(t.Context()) }()
 		synctest.Wait()
-		if _, err := r.Load(t.Context(), &Activation{id: 7}); !errors.Is(err, actor.ErrStopped) {
+		dummySlot := &activation.Slot[spaceData]{ID: 7}
+		if _, err := r.Load(t.Context(), &Activation{slot: dummySlot}); !errors.Is(err, actor.ErrStopped) {
 			t.Errorf("admission during drain: %v", err)
 		}
 		if err := <-running; err != nil {
@@ -229,8 +238,10 @@ func TestStopHonorsParentCancellation(t *testing.T) {
 			return ctx.Err()
 		}}
 		r := NewRuntime(store, func(int64, error) {})
-		a := &Activation{id: 1}
-		r.active[1] = a
+		slot, _ := r.host.ReserveSlot(1)
+		a := &Activation{slot: slot}
+		slot.State.owner = a
+		slot.Published.Store(true)
 		r.stage(a, State{ID: 1, Version: 1})
 		if err := r.Stop(ctx); !errors.Is(err, context.Canceled) {
 			t.Fatalf("stop error = %v, want canceled", err)
@@ -294,7 +305,7 @@ func (tc recoveryCase) run(t *testing.T) {
 		t.Fatal(err)
 	}
 	if tc.expired {
-		a.deadline = time.Now()
+		a.slot.State.deadline = time.Now()
 	}
 	if tc.winner.Action != 0 {
 		// A different owner has taken over. Never execute this retry on the winner.
@@ -310,8 +321,8 @@ func (tc recoveryCase) run(t *testing.T) {
 		if _, err := r.Execute(ctx, a, tc.winner, 3); err != nil {
 			t.Fatal(err)
 		}
-		if a.pending != nil {
-			a.deadline = time.Now()
+		if a.slot.State.pending != nil {
+			a.slot.State.deadline = time.Now()
 		}
 	}
 	store.listedVersion.Store(0)
@@ -370,7 +381,7 @@ func TestIdleReleaseAndStaleCallback(t *testing.T) {
 			t.Fatal(err)
 		}
 		var timer *checkpoint
-		if err := r.group.Do(ctx, roomAddress(42), func() error { timer = first.pending; return nil }); err != nil {
+		if err := r.host.Do(ctx, 42, func() error { timer = first.slot.State.pending; return nil }); err != nil {
 			t.Fatal(err)
 		}
 		r.Unbind(first)
@@ -385,7 +396,7 @@ func TestIdleReleaseAndStaleCallback(t *testing.T) {
 		r.Unbind(second)
 		time.Sleep(idleDelay + time.Second)
 		synctest.Wait()
-		if len(r.active) != 0 || m.releases != 1 || r.Valid(first) {
+		if r.host.ActiveCount() != 0 || m.releases != 1 || r.Valid(first) {
 			t.Fatal("idle activation retained", m.releases)
 		}
 		next := mustBind(t, r, 42)
@@ -445,7 +456,7 @@ func checkUnknown(t *testing.T, release bool) {
 	r.Unbind(a)
 	time.Sleep(idleDelay + time.Second)
 	synctest.Wait()
-	if !errors.Is(reported, ownership.ErrUnknown) || r.Valid(a) || r.active[1] != a {
+	if !errors.Is(reported, ownership.ErrUnknown) || r.Valid(a) || r.host.Lookup(1) != a.slot {
 		t.Fatal("unknown operation forgotten", reported)
 	}
 	if _, err := r.Bind(ctx, 1, true); err == nil {
@@ -481,7 +492,7 @@ func TestLostLeaseRejectsQueuedCloseAndDrain(t *testing.T) {
 		}
 		resume := make(chan struct{})
 		running := make(chan error, 1)
-		go func() { running <- r.group.Do(ctx, roomAddress(42), func() error { <-resume; return nil }) }()
+		go func() { running <- r.host.Do(ctx, 42, func() error { <-resume; return nil }) }()
 		synctest.Wait()
 		queued := make(chan error, 1)
 		go func() { _, err := r.Execute(ctx, a, Command{ID: 42, Actor: 1, Action: Close}, 3); queued <- err }()
@@ -611,7 +622,7 @@ func TestClosedDocumentReleasesSlot(t *testing.T) {
 	if !errors.Is(err, ownership.ErrClosed) {
 		t.Fatalf("expected a confirmed tombstone, got %v", err)
 	}
-	if r.Valid(a) || len(r.active) != 0 {
+	if r.Valid(a) || r.host.ActiveCount() != 0 {
 		t.Fatal("confirmed tombstone still holds an activation slot")
 	}
 	if err := r.Stop(t.Context()); err != nil {

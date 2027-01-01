@@ -220,9 +220,7 @@ func TestLastSlotCheckpointUnknown(t *testing.T) {
 		synctest.Wait()
 		require.ErrorIs(t, recvBounded(t, reported, "checkpoint error report"), ownership.ErrUnknown)
 
-		r.mu.Lock()
-		pinned := r.active[lastSlotRoomID] == a
-		r.mu.Unlock()
+		pinned := r.host.Lookup(lastSlotRoomID) == a.slot
 		require.True(t, pinned)
 		require.False(t, r.Valid(a))
 
